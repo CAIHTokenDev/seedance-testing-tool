@@ -1,0 +1,68 @@
+# ============================================================
+# Seedance 渠道满血质检工具 — 通用配置模板
+# 复制此文件为 configs/<你的渠道>.yaml 并按需修改。
+# 一份 config 的 models 列表可含多个目标，工具会串行逐个测试，
+# 每个目标各产出一个独立结果文件夹 output/<渠道>__<模型>__<时间戳>/
+# ============================================================
+
+run:
+  suite: full            # quick | full（quick=极限参数+时延巡检；full=全量 10 用例）
+  repeats: 3             # 混池检测重复次数（重复前 2 个用例各多跑 repeats-1 轮）
+  output_root: output    # 结果根目录
+  prompts_path: prompts.json #10 条能力指纹用例库
+  save_videos: true      # 保留回传视频原件（对质物证）
+  save_frames: true      # 保留抽帧图（嵌入报告用）
+  resolution: ""         # 全局测试分辨率（冒烟+全量共用）：480p|720p|1080p|1440p|2160p。
+                         # 留空=全量按用例库各自的分辨率（现为 1080p）、冒烟默认 1080p。
+                         # 渠道有分辨率上限时填它（如锁 720p 的网关填 720p），
+                         # 全量会用该分辨率发请求，兑现下限(宽/高)同步改写；时长/帧率下限不变
+  baselines_dir: baselines # 固化值统一输出文件夹：--save-baseline 通过后把固化值写进 <此目录>/baselines.yaml
+                         # （键为 渠道/模型，所有 config 共用一份）；生效需人工把数值抄进
+                         # 各 config 的 baseline: 字段（工具运行时不读该文件、不自动回填 config）
+
+# ------- 待测目标列表（串行逐个执行）-------
+models:
+  # ---- 示例 1：火山 Ark 风格网关 ----
+  - channel: caih                      # 渠道标签：用于目录/报告命名，自定义
+    base_url: https://token.caih.com/v1  # 网关地址（通常含 /v1 前缀）
+    api_key: ${SEEDANCE_API_KEY}       # 建议用环境变量占位；也可直接填（勿提交到 git）
+    model: doubao-seedance-2-5-260628  # /v1/models 里的确切模型名
+    group: BJTH01/Seedance             # 可选备注：分组名
+    resolution: ""                     # 该目标的测试分辨率覆盖（480p|720p|1080p|1440p|2160p），
+                                       # 优先于 run.resolution；留空用 run 段/用例默认。多渠道混测、
+                                       # 各渠道上限不同时用它分别指定
+    api:                               # API 接入配置：怎么连这个渠道、怎么等出片
+      type: ark                        # 协议类型（必填，填错会直接报错）：ark=火山方舟风格(/api/v3/contents/generations/tasks) | openai_video=OpenAI视频风格(/v1/video/generations，submit_path 填 /videos 则用 /v1/videos) | mock=本地合成演练（不花额度）
+      submit_path: ""                  # 提交任务的路径，留空用协议默认值（ark: /contents/generations/tasks）；仅当网关改过路径才填
+      query_path: ""                   # 查询任务状态的路径，{id} 为任务id占位符；同样留空走默认，路径不标准才填
+      timeout_s: 60                    # 单次 HTTP 请求超时（提交/查询各算一次），网络慢可调大
+      poll_interval_s: 5               # 轮询间隔：提交后每隔几秒查一次任务状态
+      max_wait_s: 900                  # 单任务最长等待（15分钟），超时报"轮询超时"判失败；视频生成常需 1-10 分钟
+    baseline:                          # 满血基线：判定"参水"的参照值。留空(null)用内置参考值（码率 8000/清晰度 500）。
+                                       # 固化轮(--save-baseline)通过后固化值写入 baselines/baselines.yaml（键 渠道/模型），
+                                       # 把数值抄到这里即生效（工具不自动回填）
+      bitrate_kbps_ref: null           # 满血码率参考（kbps），码率低=画面被压缩，最常见的偷工手段。例 8000
+      sharpness_ref: null              # 满血清晰度参考（抽帧锐度分），清晰度低=画面模糊缩水。例 500
+    vlm:                               # 可选：VLM 语义质检（抓"参数足额但内容偷工"）
+      enabled: false
+      base_url: ""
+      model: ""
+      api_key: ""
+
+  # ---- 示例 2：另一个渠道（同一份 config 串行测多个渠道/模型）----
+  # - channel: vshiai
+  #   base_url: https://api.vshiai.com
+  #   api_key: ${VSHIAI_API_KEY}
+  #   model: seedance-2.0
+  #   api: { type: openai_video }      # 换渠道时按该渠道的协议填 ark 或 openai_video
+
+  # ---- 示例 3：本地 Mock 演练（不花额度，验证工具链路）----
+  # - channel: demo
+  #   api: { type: mock }
+  #   mock:
+  #     width: 1280        # 故意给 720p 模拟参水
+  #     height: 720
+  #     duration_s: 5
+  #     fps: 20
+  #     complexity: low    # low=低清晰度 | high=高清晰度
+  #     seed: 42
