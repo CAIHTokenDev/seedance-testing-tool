@@ -1,0 +1,535 @@
+"""离线回归测试：本地 mock 网关 + 显式协议类型客户端 + 评分 + 配置加载。
+
+运行：python -X utf8 _test/test_offline.py
+"""
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, ".")
+sys.path.insert(0, "_test")
+
+PASS, FAIL = [], []
+
+
+def check(name, cond, detail=""):
+    (PASS if cond else FAIL).append(name)
+    print(("  ✅ " if cond else "  ❌ ") + name + (f"  {detail}" if detail and not cond else ""))
+
+
+def wait_port(port, timeout=15):
+    import socket
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.5):
+                return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def run_gateway(mode, port):
+    env = dict(os.environ, MOCK_MODE=mode)
+    p = subprocess.Popen([sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(port)],
+                         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert wait_port(port), f"gateway {mode} not up"
+    return p
+
+
+def mk_target(port, api_type, submit_path=""):
+    from seedance_tester.config import Target, ApiConf
+    return Target(channel="t", base_url=f"http://127.0.0.1:{port}/v1",
+                  model="doubao-seedance-2-5-260628", api_key="sk-test",
+                  api=ApiConf(type=api_type, submit_path=submit_path,
+                              poll_interval_s=1, max_wait_s=30))
+
+
+def test_config():
+    print("[config]")
+    from seedance_tester.config import load_config
+    os.environ["SEEDANCE_API_KEY"] = "sk-envtest"
+    cfg = load_config("configs/caih.yaml")
+    check("caih.yaml loads with 1 target", len(cfg.targets) == 1)
+    t = cfg.targets[0]
+    check("env var expansion for api_key", t.api_key == "sk-envtest")
+    check("base_url keeps /v1", t.base_url.endswith("/v1"))
+    check("model name", t.model == "doubao-seedance-2-5-260628")
+    check("explicit api.type ark", t.api.type == "ark")
+    cfg2 = load_config("configs/demo.yaml")
+    check("demo.yaml loads 2 mock targets",
+          len(cfg2.targets) == 2 and all(t.api.type == "mock" for t in cfg2.targets))
+    cfg3 = load_config("configs/config.example.yaml")
+    check("example.yaml loads", len(cfg3.targets) >= 1)
+    check("example target has caih sample", cfg3.targets[0].channel == "caih")
+    del os.environ["SEEDANCE_API_KEY"]
+
+    # api.type 缺失/非法 → 明确报错
+    import tempfile, yaml
+    bad = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
+    bad.write("models:\n- channel: x\n  base_url: http://x/v1\n  model: m\n  api: {type: auto}\n")
+    bad.close()
+    try:
+        load_config(bad.name)
+        check("invalid api.type rejected", False, "no error raised")
+    except ValueError as e:
+        check("invalid api.type rejected w/ hint", "ark" in str(e) and "openai_video" in str(e))
+    os.unlink(bad.name)
+
+    # resolution：run 段全局 + 目标级覆盖 + 非法值明确报错
+    res = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
+    res.write("run:\n  resolution: 720p\n"
+              "models:\n"
+              "- channel: a\n  base_url: http://a/v1\n  model: m1\n  api: {type: ark}\n"
+              "  resolution: 1080p\n"
+              "- channel: b\n  base_url: http://b/v1\n  model: m2\n  api: {type: ark}\n")
+    res.close()
+    cfg4 = load_config(res.name)
+    check("run.resolution 解析", cfg4.run.resolution == "720p")
+    check("目标级 resolution 覆盖、未填为 None",
+          cfg4.targets[0].resolution == "1080p" and cfg4.targets[1].resolution is None)
+    os.unlink(res.name)
+    badres = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
+    badres.write("models:\n- channel: a\n  base_url: http://a/v1\n  model: m\n"
+                 "  api: {type: ark}\n  resolution: 730p\n")
+    badres.close()
+    try:
+        load_config(badres.name)
+        check("非法 resolution 拒绝", False, "no error raised")
+    except ValueError as e:
+        check("非法 resolution 拒绝 w/ 可选值", "1080p" in str(e) and "730p" in str(e))
+    os.unlink(badres.name)
+
+
+def test_scorer():
+    print("[scorer]")
+    from seedance_tester import scorer
+    meta = {"width": 1920, "height": 1080, "duration_s": 10, "fps": 24, "bitrate_kbps": 9000}
+    req = {"width": 1920, "height": 1080, "duration_s": 10, "fps": 24}
+    p = scorer.score_params(meta, req)
+    check("full params score 100", p["score"] == 100.0, str(p))
+    meta2 = {"width": 1280, "height": 720, "duration_s": 5, "fps": 20, "bitrate_kbps": 1500}
+    p2 = scorer.score_params(meta2, req)
+    # 720p/5s/20fps 兑现约 65%；配合能力指纹/质量维度，总分落到 <70 明显参水（demo 已验证）
+    check("watered params score < 70", p2["score"] < 70, str(p2))
+    check("verdict 95 -> 满血", scorer.verdict_for(95) == "满血")
+    check("verdict 75 -> 疑似参水", scorer.verdict_for(75) == "疑似参水")
+    check("verdict 50 -> 明显参水", scorer.verdict_for(50) == "明显参水")
+    cons = scorer.score_consistency([[90, 91, 92]])
+    check("consistent repeats no mixed pool", not cons["mixed_pool"])
+    cons2 = scorer.score_consistency([[95, 50, 90]])
+    check("mixed scores flagged", cons2["mixed_pool"])
+    # 分组语义：跨用例分数差异不算混池（旧版扁平列表把用例间差异误当混池）
+    cons3 = scorer.score_consistency([[100], [60]])
+    check("cross-case variance not flagged",
+          cons3["score"] == 100.0 and not cons3["mixed_pool"], str(cons3))
+    # 单轮（如固化轮）无重复样本 → 一致性不参与判定
+    cons4 = scorer.score_consistency([[90], [91], [88]])
+    check("single-round groups skipped",
+          cons4["score"] == 100.0 and "无重复样本" in cons4.get("note", ""), str(cons4))
+    # 多用例分组：任何一个用例方差大即疑似混池
+    cons5 = scorer.score_consistency([[90, 91, 92], [95, 50, 90]])
+    check("worst per-case std decides", cons5["mixed_pool"] and cons5["std"] == cons2["std"])
+
+
+def test_ark_body_fields():
+    """Ark 报文双保险：文本后缀（官方约定）+ 顶层 JSON 字段（中转网关兼容）。"""
+    print("[ark body fields]")
+    from seedance_tester.client import make_client
+
+    class FakeResp:
+        status_code = 200
+        text = '{"id": "cgt-x"}'
+
+        def json(self):
+            return {"id": "cgt-x"}
+
+    captured = {}
+    client = make_client(mk_target(8901, "ark"))
+
+    def fake_post(url, json=None, timeout=None):
+        captured["body"] = json
+        return FakeResp()
+
+    client.session.post = fake_post
+    client.submit("prompt", {"resolution": "720p", "duration_s": 5, "fps": 24})
+    b = captured["body"]
+    check("ark 文本后缀保留（官方约定）",
+          "--resolution 720p --duration 5 --fps 24" in b["content"][0]["text"], str(b))
+    check("ark 同时带顶层 JSON 字段（中转网关读法）",
+          b.get("resolution") == "720p" and b.get("duration") == 5 and b.get("fps") == 24,
+          str(b))
+
+
+def test_url_extraction():
+    """视频 URL 提取兼容各网关回应形状（含 vshiai 双层嵌套）。"""
+    print("[url extraction]")
+    from seedance_tester.client import OpenAIVideoClient
+    ex = OpenAIVideoClient._extract_url
+    check("顶层 video_url", ex({"video_url": "http://a.mp4"}) == "http://a.mp4")
+    check("vshiai 双层嵌套（data.result_url）",
+          ex({"code": "success", "data": {"status": "SUCCESS",
+              "result_url": "http://b.mp4", "data": {"video_url": "http://b.mp4"}}})
+          == "http://b.mp4")
+    check("内层 data.data.video_url",
+          ex({"data": {"data": {"video_url": "http://c.mp4"}}}) == "http://c.mp4")
+    check("data 数组 url", ex({"data": [{"url": "http://d.mp4"}]}) == "http://d.mp4")
+    check("content dict url", ex({"content": {"url": "http://e.mp4"}}) == "http://e.mp4")
+
+
+def test_billing():
+    """token 计费核对：推算公式（真实数据校准）+ 虚增判定 + 用量提取形状。"""
+    print("[billing]")
+    from seedance_tester import billing
+    from seedance_tester.client import _extract_usage
+
+    # 公式：vshiai 真实任务上报 108,899，推算 900×121=108,900（偏差 <0.01%）
+    exp = billing.expected_tokens(1280, 720, 24, 5.041667)
+    check("720p/24fps/5.04s 推算 108,900（真实案例校准）", exp == 108900, str(exp))
+    check("参数不全返回 None", billing.expected_tokens(1280, 720, None, 5) is None)
+
+    a1 = billing.audit({"completion_tokens": 108899}, 1280, 720, 24, 5.041667)
+    check("vshiai 实测数据 → ok（比值≈1.00）",
+          a1["verdict"] == "ok" and abs(a1["ratio"] - 1.0) < 0.01, str(a1))
+    a2 = billing.audit({"completion_tokens": 150000}, 1280, 720, 24, 5)
+    check("超推算 39% → inflated", a2["verdict"] == "inflated", str(a2))
+    a3 = billing.audit({"completion_tokens": 120000}, 1280, 720, 24, 5)
+    check("超推算 11% → suspect", a3["verdict"] == "suspect", str(a3))
+    a4 = billing.audit({}, 1280, 720, 24, 5)
+    check("网关未上报 → unknown", a4["verdict"] == "unknown" and "未上报" in a4["note"])
+    a5 = billing.audit({"total_tokens": 108900}, 1280, 720, 24, 5)
+    check("只有 total_tokens 也可核对", a5["verdict"] == "ok", str(a5))
+
+    # 用量提取形状
+    check("Ark 官方形状 usage.completion_tokens",
+          _extract_usage({"usage": {"completion_tokens": 100}}) ==
+          {"completion_tokens": 100})
+    check("vshiai 双层嵌套 data.data.completion_tokens",
+          _extract_usage({"code": "success", "data": {"status": "SUCCESS",
+           "data": {"completion_tokens": 108899}}}) == {"completion_tokens": 108899})
+    check("单层 data.completion_tokens",
+          _extract_usage({"data": {"completion_tokens": 5}}) == {"completion_tokens": 5})
+    check("quota 等非 token 字段不取", _extract_usage({"quota": 1628040}) == {})
+    check("无用量 → 空 dict", _extract_usage({"status": "succeeded"}) == {})
+
+
+def test_mock_usage():
+    """Mock 客户端用量：默认如实上报（比值≈1）；inflate_tokens 模拟虚增渠道。"""
+    print("[mock usage]")
+    from seedance_tester.client import make_client
+    from seedance_tester.config import Target, ApiConf
+    from seedance_tester import billing
+
+    def mkmock(mock_cfg):
+        t = Target(channel="m", base_url="mock://local", model="mock",
+                   api_key="", api=ApiConf(type="mock"), mock=mock_cfg)
+        return make_client(t)
+
+    c = mkmock({"width": 1280, "height": 720, "duration_s": 5, "fps": 20,
+                "complexity": "low", "seed": 1})
+    _, _, raw = c.wait_for_video("t1")
+    ta = billing.audit(raw.get("usage"), 1280, 720, 20, 5)
+    check("mock 默认用量如实（比值≈1，ok）", ta["verdict"] == "ok", str(ta))
+
+    c2 = mkmock({"width": 1280, "height": 720, "duration_s": 5, "fps": 20,
+                 "complexity": "low", "seed": 1, "inflate_tokens": 2.0})
+    _, _, raw2 = c2.wait_for_video("t2")
+    ta2 = billing.audit(raw2.get("usage"), 1280, 720, 20, 5)
+    check("inflate_tokens=2.0 → 明显虚增被抓出", ta2["verdict"] == "inflated"
+          and abs(ta2["ratio"] - 2.0) < 0.01, str(ta2))
+
+
+def test_ark(port):
+    print(f"[ark client :{port}]")
+    from seedance_tester.client import make_client
+    client = make_client(mk_target(port, "ark"))
+    sub = client.submit("a red apple", {"resolution": "1080p", "duration_s": 5, "fps": 24})
+    check("ark submit returns task id", sub.task_id.startswith("cgt-"), sub.task_id)
+    url, elapsed, _ = client.wait_for_video(sub.task_id)
+    check("ark poll returns video url", url.endswith(".mp4"), url)
+    data = client.download(url)
+    check("ark download ~1MB mp4", len(data) > 100000, str(len(data)))
+
+
+def test_openai(port):
+    print(f"[openai_video client :{port}]")
+    from seedance_tester.client import make_client
+    client = make_client(mk_target(port, "openai_video"))
+    check("default submit path video/generations",
+          client.submit_path == "/video/generations", client.submit_path)
+    sub = client.submit("a red apple", {"resolution": "1080p", "duration_s": 5, "fps": 24})
+    check("openai submit task id", sub.task_id.startswith("vg-"), sub.task_id)
+    url, _, _ = client.wait_for_video(sub.task_id)
+    check("openai poll returns video url", url.endswith(".mp4"), url)
+    check("openai download works", len(client.download(url)) > 100000)
+
+
+def test_videos(port):
+    print(f"[videos variant :{port}]")
+    from seedance_tester.client import make_client
+    client = make_client(mk_target(port, "openai_video", submit_path="/videos"))
+    check("submit_path /videos switches variant",
+          client.submit_path == "/videos", client.submit_path)
+    sub = client.submit("a red apple", {"resolution": "1080p", "duration_s": 5, "fps": 24})
+    check("videos submit task id", sub.task_id.startswith("v-"), sub.task_id)
+    url, _, _ = client.wait_for_video(sub.task_id)
+    check("videos poll returns url (data[].url)", url.endswith(".mp4"), url)
+
+
+def test_auto_detect(port, mode):
+    print(f"[auto detect :{port} mode={mode}]")
+    from seedance_tester.client import detect_client
+    label, spath, client, sub = detect_client(
+        mk_target(port, "ark"), "a red apple",
+        {"resolution": "1080p", "duration_s": 5, "fps": 24})
+    if mode == "ark":
+        check("auto-detect ark mode → ark", label == "ark")
+        check("ark hit submit path default", spath == "/contents/generations/tasks")
+    elif mode == "openai":
+        check("auto-detect openai mode → openai_video", label == "openai_video")
+        check("openai hit submit path", spath == "/video/generations")
+    else:
+        check("auto-detect videos mode → openai_video", label == "openai_video")
+        check("videos hit submit path", spath == "/videos")
+    url, _, _ = client.wait_for_video(sub.task_id)
+    check("detected client polls url", url.endswith(".mp4"), url)
+    check("detected client downloads", len(client.download(url)) > 100000)
+
+
+def test_auto_detect_exhausted(port):
+    print(f"[auto detect exhausted :{port}]")
+    from seedance_tester.client import detect_client, ApiError
+    base = f"http://127.0.0.1:{port}"
+    skip = {f"{base}/v1/video/generations", f"{base}/v1/videos",
+            f"{base}/api/v3/contents/generations/tasks"}
+    try:
+        detect_client(mk_target(port, "ark"), "a red apple", {}, skip_urls=skip)
+        check("all candidates skipped → error", False, "no error raised")
+    except ApiError as e:
+        check("all candidates skipped → error w/ hint",
+              e.status == 404 and "自动适配失败" in str(e))
+
+
+def test_baseline_flow():
+    """基线固化流程：gate 校验 → 首轮拒绝 → 次轮生成 baselines/baselines.yaml（固化值）→ 人工抄进 config 生效。"""
+    import json as _json
+    import tempfile
+    from pathlib import Path
+    import yaml as _yaml
+    from seedance_tester import run as runmod
+    from seedance_tester.config import load_config
+
+    print("[baseline save flow]")
+    # gate 单元
+    check("gate: 首轮(无历史)拒绝", runmod.baseline_gate([], 95) != "")
+    check("gate: 本轮<90 拒绝", runmod.baseline_gate([95], 85) != "")
+    check("gate: 上一轮<90 拒绝", runmod.baseline_gate([95, 60], 95) != "")
+    check("gate: 连续两轮≥90 通过", runmod.baseline_gate([95], 95) == "")
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        out_root = (tdp / "out").as_posix()
+        bl_dir = (tdp / "bl").as_posix()
+        cfgp = tdp / "bltest.yaml"
+        cfgp.write_text(
+            "run:\n"
+            "  suite: quick\n"
+            "  repeats: 3\n"
+            f"  output_root: {out_root}\n"
+            f"  baselines_dir: {bl_dir}\n"
+            "  prompts_path: prompts.json\n"
+            "models:\n"
+            "  - channel: bltest\n"
+            "    base_url: mock://local\n"
+            '    api_key: ""\n'
+            "    model: mock-seedance\n"
+            "    api: {type: mock}\n"
+            "    mock:\n"
+            "      width: 1920\n"
+            "      height: 1080\n"
+            "      duration_s: 5\n"
+            "      fps: 24\n"
+            "      complexity: high\n"
+            "      seed: 7\n",
+            encoding="utf-8")
+        cfg = load_config(str(cfgp))
+        # 自定义单用例（5s/1080p/24fps，与 mock 输出一致）→ 参数/能力维度满额
+        cases = [{"name": "e2e", "prompt": "e2e", "quick": True,
+                  "resolution": "1080p", "duration_s": 5, "fps": 24,
+                  "min_width": 1920, "min_height": 1080,
+                  "min_duration_s": 4, "min_fps": 23, "weight": 1.0}]
+        central = tdp / "bl" / "baselines.yaml"   # 统一固化值文件（固化轮生成）
+        bl_jsons = lambda: list((tdp / "out").glob("*/baseline.json"))
+
+        # 第一轮（full）：无历史 → 拒绝固化；固化轮即使 repeats=3 也只跑 1 次/用例
+        r1 = runmod.run_target(cfg, cfg.targets[0], cases, "full",
+                               save_baseline=True, demo=True)
+        check("固化轮跳过混池重复（repeats=3 仍每用例仅 1 次）",
+              len(r1["runs"]) == len(cases), f"runs={len(r1['runs'])}")
+        check("round1 mock 得分 ≥90", r1["total"] >= 90, str(r1["total"]))
+        check("round1 无历史 → 拒绝固化（无 baseline.json / 未生成统一文件）",
+              not bl_jsons() and not central.exists())
+
+        # 第二轮（full）：上一轮 ≥90 → 固化值写入统一文件 baselines/baselines.yaml
+        r2 = runmod.run_target(cfg, cfg.targets[0], cases, "full",
+                               save_baseline=True, demo=True)
+        check("round2 总分 ≥90", r2["total"] >= 90, str(r2["total"]))
+        check("round2 产出 baseline.json（实测值存档）", bool(bl_jsons()))
+        bl = _json.loads(bl_jsons()[0].read_text(encoding="utf-8"))
+        check("baseline.json 含码率/清晰度实测值",
+              bl.get("bitrate_kbps_ref", 0) > 0 and bl.get("sharpness_ref", 0) > 0,
+              str(bl))
+        check("固化值已生成统一文件 baselines/baselines.yaml", central.exists())
+        cent = _yaml.safe_load(central.read_text(encoding="utf-8"))["baselines"]
+        check("统一文件键带渠道/模型区分度", "bltest/mock-seedance" in cent, str(list(cent)))
+        check("统一文件固化值与实测一致",
+              cent["bltest/mock-seedance"]["bitrate_kbps_ref"] == bl["bitrate_kbps_ref"]
+              and cent["bltest/mock-seedance"]["sharpness_ref"] == bl["sharpness_ref"],
+              str(cent["bltest/mock-seedance"]))
+        # token 计费核对（必测项）：mock 用量已上报且比值≈1
+        ta = r2.get("token_audit") or {}
+        check("e2e token_audit 已汇总（ok）",
+              ta.get("verdict") == "ok" and ta.get("n_reported") == len(cases), str(ta))
+        check("e2e run 记录含 usage/expected/ratio",
+              all(r.get("usage_tokens") and r.get("token_ratio") for r in r2["runs"]))
+
+        # quick 套件 → 拒绝固化（样本太少），统一文件不被覆盖
+        before = central.read_text(encoding="utf-8")
+        runmod.run_target(cfg, cfg.targets[0], cases, "quick",
+                          save_baseline=True, demo=True)
+        check("quick 套件拒绝固化（统一文件不覆盖）",
+              central.read_text(encoding="utf-8") == before)
+
+        # 工具运行时不读统一文件：重载 config，baseline 仍为空（用内置默认值）
+        cfg2 = load_config(str(cfgp))
+        b = cfg2.targets[0].baseline
+        check("统一文件不自动加载（需人工抄进 config 才生效）",
+              b.bitrate_kbps_ref is None and b.sharpness_ref is None)
+
+        # 人工把固化值抄进 config 的 baseline: → 生效
+        cfgp2 = tdp / "bltest2.yaml"
+        cfgp2.write_text(cfgp.read_text(encoding="utf-8").replace(
+            "    api: {type: mock}",
+            f"    api: {{type: mock}}\n"
+            f"    baseline: {{bitrate_kbps_ref: {bl['bitrate_kbps_ref']}, "
+            f"sharpness_ref: {bl['sharpness_ref']}}}"),
+            encoding="utf-8")
+        cfg3 = load_config(str(cfgp2))
+        check("固化值抄进 config 的 baseline: 后生效",
+              cfg3.targets[0].baseline.bitrate_kbps_ref == bl["bitrate_kbps_ref"]
+              and cfg3.targets[0].baseline.sharpness_ref == bl["sharpness_ref"])
+
+
+def test_resolution_override():
+    """config resolution 覆盖：全量按覆盖分辨率发请求，兑现下限（宽/高）同步改写。"""
+    print("[resolution override]")
+    import tempfile
+    from pathlib import Path
+    from seedance_tester import run as runmod
+    from seedance_tester.config import load_config
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        cfgp = tdp / "resov.yaml"
+        cfgp.write_text(
+            "run:\n"
+            f"  output_root: {(tdp / 'out').as_posix()}\n"
+            "  prompts_path: prompts.json\n"
+            "  resolution: 720p\n"          # run 段全局覆盖（用例本身是 1080p）
+            "models:\n"
+            "  - channel: resov\n"
+            "    base_url: mock://local\n"
+            '    api_key: ""\n'
+            "    model: mock-seedance\n"
+            "    api: {type: mock}\n"
+            "    mock:\n"
+            "      width: 1280\n"           # mock 出片 720p，与覆盖一致
+            "      height: 720\n"
+            "      duration_s: 5\n"
+            "      fps: 24\n"
+            "      complexity: high\n"
+            "      seed: 5\n",
+            encoding="utf-8")
+        cfg = load_config(str(cfgp))
+        cases = [{"name": "r", "prompt": "r", "quick": True,
+                  "resolution": "1080p", "duration_s": 5, "fps": 24,
+                  "min_width": 1920, "min_height": 1080,
+                  "min_duration_s": 4, "min_fps": 23, "weight": 1.0}]
+        r = runmod.run_target(cfg, cfg.targets[0], cases, "full",
+                              save_baseline=False, demo=True)
+        req = r["runs"][0]["request"]
+        check("请求分辨率被覆盖为 720p（1280×720）",
+              req["resolution"] == "720p" and req["width"] == 1280
+              and req["height"] == 720, str(req))
+        check("参数维度按 720p 判足额（下限已同步改写）",
+              r["cases"][0]["params_score"]["score"] >= 99,
+              str(r["cases"][0]["params_score"]))
+        check("能力维度下限同步改写（不误报降分辨率）",
+              r["cases"][0]["capability_score"]["score"] >= 99,
+              str(r["cases"][0]["capability_score"]))
+
+
+def test_wrong_type(port):
+    print(f"[wrong type error :{port}]")
+    from seedance_tester.client import make_client, ApiError
+    # ark 网关 + openai_video 客户端 → 404，报错应带修改提示
+    client = make_client(mk_target(port, "openai_video"))
+    try:
+        client.submit("a red apple", {"resolution": "1080p", "duration_s": 5, "fps": 24})
+        check("wrong type 404 raises w/ hint", False, "no error raised")
+    except ApiError as e:
+        check("wrong type 404 raises w/ hint", e.status == 404 and "api.type" in str(e),
+              f"status={e.status}")
+    # 非法 type → ValueError
+    try:
+        make_client(mk_target(port, "bogus"))
+        check("bogus type rejected", False)
+    except ValueError as e:
+        check("bogus type rejected w/ options", "ark" in str(e) and "openai_video" in str(e))
+
+
+def test_bad_key(port):
+    print(f"[auth rejection :{port}]")
+    from seedance_tester.client import make_client, ApiError
+    from seedance_tester.config import Target, ApiConf
+    t = Target(channel="bad", base_url=f"http://127.0.0.1:{port}/v1",
+               model="doubao-seedance-2-5-260628", api_key="sk-WRONG",
+               api=ApiConf(type="ark"))
+    try:
+        make_client(t).submit("a red apple", {})
+        check("bad key rejected", False, "no error raised")
+    except ApiError as e:
+        check("bad key rejected (401)", e.status == 401)
+
+
+if __name__ == "__main__":
+    test_config()
+    test_scorer()
+    test_billing()
+    test_mock_usage()
+    test_url_extraction()
+    test_ark_body_fields()
+    test_resolution_override()
+    test_baseline_flow()
+
+    procs = []
+    try:
+        for mode, port, fn in [("ark", 8901, test_ark),
+                               ("openai", 8902, test_openai),
+                               ("videos", 8903, test_videos)]:
+            procs.append(run_gateway(mode, port))
+            fn(port)
+            test_auto_detect(port, mode)
+        procs.append(run_gateway("ark", 8904))
+        test_wrong_type(8904)
+        test_bad_key(8904)
+        test_auto_detect_exhausted(8904)
+    finally:
+        for p in procs:
+            p.kill()
+
+    print(f"\n通过 {len(PASS)} / 失败 {len(FAIL)}")
+    if FAIL:
+        print("失败项:", FAIL)
+        sys.exit(1)

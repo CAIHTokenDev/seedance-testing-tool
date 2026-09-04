@@ -1,0 +1,417 @@
+"""API 适配层：Ark / OpenAI 视频 / Mock 三种客户端 + 冒烟自动适配。
+
+协议类型由 config 的 api.type 显式指定（不自动探测，填错直接报错）：
+  ark          → POST {base 去掉 /v1 换 /api/v3}/contents/generations/tasks
+  openai_video → POST {base}/video/generations（submit_path 含 videos 则用 /videos）
+  mock         → 本地合成（demo）
+
+冒烟脚本（newapi_smoke.py）可用 detect_client() 自动适配：按候选顺序提交
+真实任务探测路径（404 换下一个、不耗额度，命中那条才生成），并提示回填 config。
+
+统一接口：
+    client.submit(prompt, params) -> task_id
+    client.poll(task_id)          -> {"status": ..., "video_url": ...|None,
+                                      "usage": {...}|{}, "raw": ...}
+    client.download(url)          -> bytes
+usage 为从任务状态回应提取的 token 用量（billing.audit 的输入），网关不报则为空 dict。
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
+
+import requests
+
+from .config import Target
+
+
+class ApiError(RuntimeError):
+    def __init__(self, message: str, status: Optional[int] = None, body: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+def _ark_base(base_url: str) -> str:
+    """把 .../v1 换成 .../api/v3（Ark 任务路径所在前缀）。"""
+    b = base_url.rstrip("/")
+    if b.endswith("/v1"):
+        return b[: -len("/v1")] + "/api/v3"
+    return b + "/api/v3"
+
+
+def _join(base: str, path: str) -> str:
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    if not path.startswith("/"):
+        path = "/" + path
+    return base.rstrip("/") + path
+
+
+_TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+def _extract_usage(data: Any) -> Dict[str, Any]:
+    """从任务状态回应提取 token 用量（billing.audit 的输入）。
+
+    兼容形状：{usage:{completion_tokens}}（Ark 官方）｜{data:{completion_tokens}}｜
+    {data:{data:{completion_tokens}}}（vshiai 双层嵌套）。最多下钻 3 层；
+    只认 _TOKEN_KEYS 里的 token 字段，quota 等非 token 字段不取。
+    """
+    found: Dict[str, Any] = {}
+
+    def _scan(d: Any, depth: int = 0) -> None:
+        if found or not isinstance(d, dict) or depth > 3:
+            return
+        u = d.get("usage")
+        if isinstance(u, dict):
+            for k in _TOKEN_KEYS:
+                if isinstance(u.get(k), (int, float)):
+                    found[k] = u[k]
+            if found:
+                return
+        for k in ("completion_tokens", "total_tokens"):
+            if isinstance(d.get(k), (int, float)):
+                found[k] = d[k]
+        if found:
+            return
+        for key in ("data", "result"):
+            _scan(d.get(key), depth + 1)
+
+    _scan(data)
+    return found
+
+
+@dataclass
+class SubmitResult:
+    task_id: str
+    raw: Dict[str, Any]
+
+
+class BaseClient:
+    def __init__(self, target: Target):
+        self.t = target
+        self.session = requests.Session()
+        if target.api_key:
+            self.session.headers.update({"Authorization": f"Bearer {target.api_key}"})
+        self.session.headers.update({"Content-Type": "application/json"})
+
+    # --- 子类实现 ---
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        raise NotImplementedError
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    # --- 公共 ---
+    def download(self, url: str) -> bytes:
+        r = self.session.get(url, timeout=self.t.api.timeout_s, stream=True)
+        if r.status_code != 200:
+            # 某些签名 URL 不需要鉴权头，重试一次不带自定义头
+            r = requests.get(url, timeout=self.t.api.timeout_s, stream=True)
+        r.raise_for_status()
+        return r.content
+
+    def wait_for_video(self, task_id: str) -> Tuple[str, float, Dict[str, Any]]:
+        """轮询直到成功/失败/超时。返回 (video_url, elapsed_s, last_raw)。"""
+        start = time.time()
+        deadline = start + self.t.api.max_wait_s
+        last: Dict[str, Any] = {}
+        while time.time() < deadline:
+            last = self.poll(task_id)
+            status = str(last.get("status", "")).lower()
+            if status in ("succeeded", "success", "completed", "done", "finished"):
+                url = last.get("video_url")
+                if not url:
+                    raise ApiError("任务成功但未返回视频 URL", body=str(last)[:300])
+                return url, time.time() - start, last
+            if status in ("failed", "error", "cancelled", "canceled"):
+                raise ApiError(f"任务失败: {status}", body=str(last)[:300])
+            time.sleep(self.t.api.poll_interval_s)
+        raise ApiError(f"轮询超时（>{self.t.api.max_wait_s}s）", body=str(last)[:300])
+
+
+class ArkClient(BaseClient):
+    """火山方舟 Ark 风格：POST {ark_base}/contents/generations/tasks"""
+
+    def __init__(self, target: Target):
+        super().__init__(target)
+        self.ark_base = _ark_base(target.base_url)
+        self.submit_path = target.api.submit_path or "/contents/generations/tasks"
+        self.query_path = target.api.query_path or "/contents/generations/tasks/{id}"
+
+    def submit_url(self) -> str:
+        return _join(self.ark_base, self.submit_path)
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        url = self.submit_url()
+        # Ark 官方约定：参数以文本后缀传递（--resolution 1080p --duration 10 --fps 24）。
+        # 部分中转网关不解析后缀、只读顶层 JSON 字段，故两路都带（标准 Ark 忽略未知字段）。
+        suffix = self._param_suffix(params)
+        body: Dict[str, Any] = {
+            "model": self.t.model,
+            "content": [{"type": "text", "text": prompt + suffix}],
+        }
+        if params.get("resolution"):
+            body["resolution"] = params["resolution"]
+        if params.get("duration_s"):
+            body["duration"] = int(params["duration_s"])
+        if params.get("fps"):
+            body["fps"] = int(params["fps"])
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
+        if r.status_code not in (200, 201, 202):
+            hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
+            raise ApiError(f"Ark 提交失败 HTTP {r.status_code}: {r.text[:200]}{hint}",
+                           r.status_code, r.text[:300])
+        data = r.json()
+        task_id = data.get("id") or data.get("task_id") or (data.get("data") or {}).get("id")
+        if not task_id:
+            raise ApiError(f"Ark 提交响应缺少任务 id: {r.text[:200]}", body=r.text[:300])
+        return SubmitResult(task_id=str(task_id), raw=data)
+
+    @staticmethod
+    def _param_suffix(params: Dict[str, Any]) -> str:
+        parts = []
+        res = params.get("resolution")
+        if res:
+            parts.append(f"--resolution {res}")
+        dur = params.get("duration_s")
+        if dur:
+            parts.append(f"--duration {int(dur)}")
+        fps = params.get("fps")
+        if fps:
+            parts.append(f"--fps {int(fps)}")
+        ar = params.get("aspect_ratio")
+        if ar:
+            parts.append(f"--ratio {ar}")
+        return (" " + " ".join(parts)) if parts else ""
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        path = self.query_path.format(id=task_id)
+        url = _join(self.ark_base, path)
+        r = self.session.get(url, timeout=self.t.api.timeout_s)
+        if r.status_code != 200:
+            raise ApiError(f"Ark 查询失败 HTTP {r.status_code}", r.status_code, r.text[:300])
+        data = r.json()
+        status = data.get("status") or (data.get("data") or {}).get("status") or ""
+        video_url = (
+            (data.get("content") or {}).get("video_url")
+            or (data.get("data") or {}).get("video_url")
+            or data.get("video_url")
+        )
+        return {"status": status, "video_url": video_url,
+                "usage": _extract_usage(data), "raw": data}
+
+
+class OpenAIVideoClient(BaseClient):
+    """OpenAI 风格：POST {base}/video/generations 或 {base}/videos，查询 GET 同路径/{id}"""
+
+    def __init__(self, target: Target, variant: str = "video/generations"):
+        super().__init__(target)
+        self.variant = variant  # "video/generations" 或 "videos"
+        self.submit_path = target.api.submit_path or f"/{variant}"
+        self.query_path = target.api.query_path or f"/{variant}/{{id}}"
+
+    def submit_url(self) -> str:
+        return _join(self.t.base_url, self.submit_path)
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        url = self.submit_url()
+        body: Dict[str, Any] = {"model": self.t.model, "prompt": prompt}
+        # 尽量以显式字段传参；不同网关字段名不同，多放几个常见键
+        if params.get("resolution"):
+            body["resolution"] = params["resolution"]
+            body["size"] = params["resolution"]
+        if params.get("duration_s"):
+            body["duration"] = int(params["duration_s"])
+            body["duration_s"] = int(params["duration_s"])
+        if params.get("fps"):
+            body["fps"] = int(params["fps"])
+        if params.get("aspect_ratio"):
+            body["aspect_ratio"] = params["aspect_ratio"]
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
+        if r.status_code not in (200, 201, 202):
+            hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
+            raise ApiError(f"OpenAI视频 提交失败 HTTP {r.status_code}: {r.text[:200]}{hint}",
+                           r.status_code, r.text[:300])
+        data = r.json()
+        task_id = data.get("id") or data.get("task_id") or (data.get("data") or {}).get("id")
+        if not task_id:
+            raise ApiError(f"OpenAI视频 提交响应缺少任务 id: {r.text[:200]}", body=r.text[:300])
+        return SubmitResult(task_id=str(task_id), raw=data)
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        path = self.query_path.format(id=task_id)
+        url = _join(self.t.base_url, path)
+        r = self.session.get(url, timeout=self.t.api.timeout_s)
+        if r.status_code != 200:
+            raise ApiError(f"OpenAI视频 查询失败 HTTP {r.status_code}", r.status_code, r.text[:300])
+        data = r.json()
+        status = data.get("status") or (data.get("data") or {}).get("status") or ""
+        video_url = self._extract_url(data)
+        return {"status": status, "video_url": video_url,
+                "usage": _extract_usage(data), "raw": data}
+
+    @staticmethod
+    def _extract_url(data: Dict[str, Any]) -> Optional[str]:
+        def _from_dict(d: Dict[str, Any]) -> Optional[str]:
+            for key in ("video_url", "url", "download_url", "result_url"):
+                v = d.get(key)
+                if isinstance(v, str) and v:
+                    return v
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        # 顶层直接给
+        hit = _from_dict(data)
+        if hit:
+            return hit
+        # 常见包裹：{code, data:{...}}（如 vshiai）及再嵌一层 data/data.content
+        d = data.get("data")
+        if isinstance(d, dict):
+            hit = _from_dict(d)
+            if hit:
+                return hit
+            d2 = d.get("data")
+            if isinstance(d2, dict):
+                hit = _from_dict(d2) or _from_dict(d2.get("content") or {})
+                if hit:
+                    return hit
+        # content 为 dict 的情况
+        c = data.get("content")
+        if isinstance(c, dict):
+            hit = _from_dict(c)
+            if hit:
+                return hit
+        # OpenAI 风格有时返回 output/content/data 数组
+        for arr_key in ("output", "content", "data"):
+            arr = data.get(arr_key)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, dict):
+                        hit = _from_dict(item)
+                        if hit:
+                            return hit
+        return None
+
+
+class MockClient(BaseClient):
+    """本地合成视频，模拟一个"参水渠道"，用于不花额度验证工具链路。
+
+    通过 target.mock 可配置合成参数（分辨率/时长/帧率/码率），
+    默认故意给一个 720p/5s/低码率 的"参水"结果，便于验证评分能抓出来。
+    mock.inflate_tokens 可模拟"虚增 token 计费"渠道（如 2.0 = 上报翻倍）。
+    """
+
+    def __init__(self, target: Target):
+        super().__init__(target)
+        self._counter = 0
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        self._counter += 1
+        return SubmitResult(task_id=f"mock-{int(time.time())}-{self._counter}",
+                            raw={"prompt": prompt, "params": params})
+
+    def _fake_usage(self) -> Dict[str, Any]:
+        from .billing import expected_tokens
+        m = self.t.mock or {}
+        base = expected_tokens(m.get("width"), m.get("height"),
+                               m.get("fps"), m.get("duration_s"))
+        if not base:
+            return {}
+        factor = float(m.get("inflate_tokens") or 1.0)
+        return {"completion_tokens": int(round(base * factor))}
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        return {"status": "succeeded", "video_url": f"mock://{task_id}",
+                "usage": self._fake_usage(), "raw": {}}
+
+    def wait_for_video(self, task_id: str):
+        # 模拟生成时延（很短，避免拖慢 demo）
+        time.sleep(0.05)
+        return f"mock://{task_id}", 0.05, self.poll(task_id)
+
+    def download(self, url: str) -> bytes:
+        from .synth import synthesize_video_bytes
+        return synthesize_video_bytes(self.t.mock)
+
+
+# --- 客户端构造（协议类型由 config 显式指定，填错直接报错）---
+
+TYPE_HINT = (
+    "协议类型/路径可能填错。可选：\n"
+    "  api.type: ark           → 火山方舟风格  POST <base>/../api/v3/contents/generations/tasks\n"
+    "  api.type: openai_video  → OpenAI 风格   POST <base>/video/generations（或 submit_path: /videos）\n"
+    "  api.type: mock          → 本地合成演练\n"
+    "不确定填什么：python newapi_smoke.py --api-type auto（自动适配并打印应固化的写法）。"
+)
+
+
+def make_client(target: Target) -> BaseClient:
+    """按 target.api.type 构造客户端。type 必填：ark | openai_video | mock。"""
+    t = (target.api.type or "").strip().lower()
+    if t == "ark":
+        return ArkClient(target)
+    if t in ("openai_video", "openai-video", "openai"):
+        # submit_path 含 videos 则用 /videos 变体，默认 /video/generations
+        v = "videos" if "videos" in (target.api.submit_path or "") else "video/generations"
+        return OpenAIVideoClient(target, v)
+    if t == "mock":
+        return MockClient(target)
+    raise ValueError(
+        f"api.type 填写无效: {target.api.type!r}。必须为 ark | openai_video | mock。\n{TYPE_HINT}"
+    )
+
+
+# --- 冒烟自动适配（仅 newapi_smoke.py 使用；全量质检仍要求 config 显式固化 type）---
+
+def _candidate_specs():
+    """候选协议与尝试顺序：OpenAI 风格在前（New API 网关以 OpenAI 兼容为主）。"""
+    return [
+        ("openai_video", "video/generations"),
+        ("openai_video", "videos"),
+        ("ark", ""),
+    ]
+
+
+def detect_client(target: Target, prompt: str, params: Dict[str, Any],
+                  log=None, skip_urls=()) -> Tuple[str, str, BaseClient, SubmitResult]:
+    """按候选顺序提交真实任务自动适配协议。
+
+    404 → 换下一个候选（路径不存在，不耗额度）；其余错误（401/400/超时）
+    直接抛出——说明路径存在但请求被拒，需人工看响应。
+    全程至多一次真实生成（命中那条提交）。
+
+    返回 (hit_type, hit_submit_path, client, submit_result)，
+    其中 hit_type/hit_submit_path 即应回填 config 的 api.type/submit_path。
+    """
+    skip = set(skip_urls)
+    saved_sp = target.api.submit_path
+    target.api.submit_path = ""  # 自动适配一律用各候选默认路径
+    try:
+        for ctype, variant in _candidate_specs():
+            client = ArkClient(target) if ctype == "ark" else OpenAIVideoClient(target, variant)
+            url = client.submit_url()
+            if url in skip:
+                continue
+            if log:
+                log(f"自动适配: 尝试 {ctype} → POST {client.submit_path} …")
+            try:
+                sub = client.submit(prompt, params)
+            except ApiError as e:
+                if e.status == 404:
+                    if log:
+                        log("  → 404，换下一个候选")
+                    continue
+                raise
+            if log:
+                log("  → 命中 ✅")
+            return ctype, client.submit_path, client, sub
+    finally:
+        target.api.submit_path = saved_sp
+    raise ApiError(
+        "自动适配失败：所有候选协议路径均 404。请检查 base_url 是否正确、"
+        f"该网关是否提供视频生成（base_url={target.base_url}）。\n{TYPE_HINT}", 404
+    )
