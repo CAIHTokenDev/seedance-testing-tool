@@ -120,7 +120,11 @@ def _probe_with_ffprobe(path: str, exe: str) -> Dict[str, Any]:
         str(path),
     ]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        # ffprobe 的 JSON 输出恒为 UTF-8（format.filename 含中文路径）；
+        # 中文 Windows 上 text=True 不指定 encoding 会按 GBK 解码，readerthread
+        # 直接 UnicodeDecodeError 崩掉且 stdout 变 None（表面症状"未找到视频流"）
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                             encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         raise ProbeError(f"ffprobe 超时: {path}")
     if out.returncode != 0:

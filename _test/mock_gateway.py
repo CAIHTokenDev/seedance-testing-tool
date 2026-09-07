@@ -6,8 +6,13 @@
   - 环境变量 MOCK_MODE=videos：Ark 与 video/generations 404，/v1/videos 可用
   - 环境变量 MOCK_MODE=cap720：Ark 路径可用但只收 720p（400 invalid_resolution，
     模拟只读 JSON 字段、不解析文本后缀的中转网关），出片为 1280×720
+  - 环境变量 MOCK_MODE=suffix：/v1/video/generations 可用但只认 prompt 文本后缀
+    （--resolution/--duration/--fps），JSON 参数字段丢弃（模拟 token.caih 这类
+    "OpenAI 皮、Ark 里子"中转）。不带后缀 → 按上游默认 5s 出片。
 """
 import json
+import math
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -17,6 +22,7 @@ from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
 MP4 = None  # 懒合成：首次请求 /video.mp4 时才生成，保证网关端口秒开
+MP4_BY_DUR = {}  # suffix 模式：按请求时长合成（验证客户端双形式携参用）
 TASKS = {}
 
 
@@ -30,6 +36,32 @@ def _mp4():
             MP4 = synthesize_video_bytes({"width": 1920, "height": 1080, "duration_s": 5,
                                           "fps": 24, "complexity": "high", "seed": 3})
     return MP4
+
+
+def _mp4_duration(dur: float, res: str = "1080p"):
+    """suffix 模式：按后缀时长合成 1080p 视频（不指定或非法 → 上游默认 5s）。"""
+    key = (dur, res)
+    if key not in MP4_BY_DUR:
+        w, h = (1920, 1080) if res == "1080p" else (1280, 720)
+        MP4_BY_DUR[key] = synthesize_video_bytes({"width": w, "height": h,
+                                                  "duration_s": dur, "fps": 24,
+                                                  "complexity": "high", "seed": 3})
+    return MP4_BY_DUR[key]
+
+
+def _suffix_params(text: str) -> dict:
+    """从 prompt 文本里解析 Ark 式后缀；解析不到的字段不出现。"""
+    out = {}
+    m = re.search(r"--resolution (\w+)", text)
+    if m:
+        out["resolution"] = m.group(1)
+    m = re.search(r"--duration (\d+)", text)
+    if m:
+        out["duration_s"] = float(m.group(1))
+    m = re.search(r"--fps (\d+)", text)
+    if m:
+        out["fps"] = float(m.group(1))
+    return out
 
 
 class H(BaseHTTPRequestHandler):
@@ -62,19 +94,29 @@ class H(BaseHTTPRequestHandler):
             else:
                 t["done"] = True
                 self._send(200, json.dumps({"id": tid, "status": "running"}).encode())
-        elif p.startswith("/v1/video/generations/") and MODE == "openai":
+        elif p.startswith("/v1/video/generations/") and MODE in ("openai", "suffix"):
             tid = p.rsplit("/", 1)[-1]
             t = TASKS.get(tid, {})
             if t.get("done"):
-                # vshiai 形状：{code, data:{result_url, data:{completion_tokens, video_url}}}
-                self._send(200, json.dumps({
-                    "code": "success",
-                    "data": {
-                        "status": "SUCCESS",
-                        "result_url": f"http://127.0.0.1:{self.server.server_port}/video.mp4",
-                        "data": {"completion_tokens": 243000, "status": "completed"},
-                    },
-                }).encode())
+                if MODE == "suffix":
+                    # token.caih 形状：顶层 id/status + usage；URL 按后缀时长出片
+                    dur = t.get("duration_s", 5.0)
+                    tokens = round(math.ceil(1920 * 1080 / 1024) * 24 * dur)
+                    self._send(200, json.dumps({
+                        "id": tid, "status": "succeeded",
+                        "video_url": f"http://127.0.0.1:{self.server.server_port}/dur{dur:g}.mp4",
+                        "usage": {"completion_tokens": tokens, "total_tokens": tokens},
+                    }).encode())
+                else:
+                    # vshiai 形状：{code, data:{result_url, data:{completion_tokens, video_url}}}
+                    self._send(200, json.dumps({
+                        "code": "success",
+                        "data": {
+                            "status": "SUCCESS",
+                            "result_url": f"http://127.0.0.1:{self.server.server_port}/video.mp4",
+                            "data": {"completion_tokens": 243000, "status": "completed"},
+                        },
+                    }).encode())
             else:
                 t["done"] = True
                 self._send(200, json.dumps({"id": tid, "status": "processing"}).encode())
@@ -92,6 +134,11 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"id": tid, "status": "processing"}).encode())
         elif p == "/video.mp4":
             self._send(200, _mp4(), ctype="video/mp4")
+        elif p.startswith("/dur") and MODE == "suffix":
+            # /dur{秒}.mp4：按任务记录的后缀时长出片（无后缀任务为 /dur5.mp4）
+            dur = float(p[len("/dur"): -len(".mp4")] or 5)
+            self._send(200, _mp4_duration(dur, TASKS.get("_res", {}).get("res", "1080p")),
+                       ctype="video/mp4")
         else:
             self._send(404, json.dumps({"error": {"message": f"Invalid URL (GET {p})"}}).encode())
 
@@ -121,9 +168,15 @@ class H(BaseHTTPRequestHandler):
             tid = f"cgt-{len(TASKS)+1:04d}"
             TASKS[tid] = {}
             self._send(200, json.dumps({"id": tid}).encode())
-        elif p == "/v1/video/generations" and MODE == "openai":
+        elif p == "/v1/video/generations" and MODE in ("openai", "suffix"):
             tid = f"vg-{len(TASKS)+1:04d}"
-            TASKS[tid] = {}
+            # suffix 模式：只认 prompt 里的文本后缀，JSON 参数字段（resolution/duration/
+            # duration_s/fps/size）全部丢弃——JSON-only 请求按上游默认 5s 出片（token.caih 行为）
+            t = {"duration_s": 5.0}
+            if MODE == "suffix":
+                sp = _suffix_params(json.loads(raw or b"{}").get("prompt", ""))
+                t.update(sp)
+            TASKS[tid] = t
             self._send(200, json.dumps({"id": tid}).encode())
         elif p == "/v1/videos" and MODE == "videos":
             tid = f"v-{len(TASKS)+1:04d}"

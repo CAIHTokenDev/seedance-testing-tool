@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 sys.path.insert(0, ".")
 sys.path.insert(0, "_test")
@@ -77,19 +78,29 @@ def test_config():
         check("invalid api.type rejected w/ hint", "ark" in str(e) and "openai_video" in str(e))
     os.unlink(bad.name)
 
-    # resolution：run 段全局 + 目标级覆盖 + 非法值明确报错
+    # resolution：目标级指定 + 未填为 None + run 段已移除（报错引导迁移） + 非法值明确报错
     res = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
-    res.write("run:\n  resolution: 720p\n"
-              "models:\n"
+    res.write("models:\n"
               "- channel: a\n  base_url: http://a/v1\n  model: m1\n  api: {type: ark}\n"
               "  resolution: 1080p\n"
               "- channel: b\n  base_url: http://b/v1\n  model: m2\n  api: {type: ark}\n")
     res.close()
     cfg4 = load_config(res.name)
-    check("run.resolution 解析", cfg4.run.resolution == "720p")
-    check("目标级 resolution 覆盖、未填为 None",
+    check("目标级 resolution 解析、未填为 None",
           cfg4.targets[0].resolution == "1080p" and cfg4.targets[1].resolution is None)
     os.unlink(res.name)
+    runres = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
+    runres.write("run:\n  resolution: 720p\n"
+                 "models:\n"
+                 "- channel: a\n  base_url: http://a/v1\n  model: m1\n  api: {type: ark}\n")
+    runres.close()
+    try:
+        load_config(runres.name)
+        check("run.resolution 已移除（报错引导迁移）", False, "no error raised")
+    except ValueError as e:
+        check("run.resolution 已移除（报错引导迁移）",
+              "run.resolution" in str(e) and "models[].resolution" in str(e))
+    os.unlink(runres.name)
     badres = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
     badres.write("models:\n- channel: a\n  base_url: http://a/v1\n  model: m\n"
                  "  api: {type: ark}\n  resolution: 730p\n")
@@ -160,6 +171,58 @@ def test_ark_body_fields():
     check("ark 同时带顶层 JSON 字段（中转网关读法）",
           b.get("resolution") == "720p" and b.get("duration") == 5 and b.get("fps") == 24,
           str(b))
+
+
+def test_openai_body_fields():
+    """OpenAI 视频报文双保险：JSON 显式字段 + prompt 文本后缀（token.caih 只认后缀）。"""
+    print("[openai body fields]")
+    from seedance_tester.client import make_client
+
+    class FakeResp:
+        status_code = 200
+        text = '{"id": "vg-x"}'
+
+        def json(self):
+            return {"id": "vg-x"}
+
+    captured = {}
+    client = make_client(mk_target(8901, "openai_video"))
+
+    def fake_post(url, json=None, timeout=None):
+        captured["body"] = json
+        return FakeResp()
+
+    client.session.post = fake_post
+    client.submit("a red apple", {"resolution": "720p", "duration_s": 10, "fps": 24})
+    b = captured["body"]
+    check("openai JSON 字段保留（读 JSON 的网关，如 vshiai）",
+          b.get("resolution") == "720p" and b.get("duration") == 10
+          and b.get("fps") == 24 and b.get("size") == "720p", str(b))
+    check("openai prompt 带参数后缀（token.caih 只认后缀通路）",
+          b["prompt"].endswith("a red apple --resolution 720p --duration 10 --fps 24"),
+          repr(b.get("prompt")))
+
+
+def test_ark_base():
+    """Ark 前缀规整：官方直连写法（base_url 已含 /api/v3）不得再叠加 /api/v3。"""
+    print("[ark base]")
+    from seedance_tester.client import _ark_base, make_client
+    check("官方直连原样返回（不叠加）",
+          _ark_base("https://ark.cn-beijing.volces.com/api/v3")
+          == "https://ark.cn-beijing.volces.com/api/v3")
+    check("官方直连末尾斜杠容忍",
+          _ark_base("https://ark.cn-beijing.volces.com/api/v3/")
+          == "https://ark.cn-beijing.volces.com/api/v3")
+    check("New API 网关 /v1 换 /api/v3",
+          _ark_base("https://token.caih.com/v1") == "https://token.caih.com/api/v3")
+    check("裸域名补 /api/v3",
+          _ark_base("https://api.vshiai.com") == "https://api.vshiai.com/api/v3")
+    t = mk_target(8901, "ark")
+    t.base_url = "http://127.0.0.1:8901/api/v3"
+    c = make_client(t)
+    check("已含 /api/v3 时提交 URL 正确（回归：曾叠加成 /api/v3/api/v3 而 404）",
+          c.submit_url() == "http://127.0.0.1:8901/api/v3/contents/generations/tasks",
+          c.submit_url())
 
 
 def test_url_extraction():
@@ -277,6 +340,31 @@ def test_videos(port):
     check("videos poll returns url (data[].url)", url.endswith(".mp4"), url)
 
 
+def test_suffix_only_gateway(port):
+    """suffix 模式网关（token.caih 行为）：JSON 参数字段被丢、只认 prompt 后缀。
+
+    客户端双形式携参后，请求 10s 应拿到 10s 视频与对应 token（回归 20260904_201031：
+    JSON-only 请求曾全部按默认 5s 出片，10 条砍时长误报）。
+    """
+    print(f"[suffix-only gateway :{port}]")
+    from seedance_tester.client import make_client
+    client = make_client(mk_target(port, "openai_video"))
+    sub = client.submit("a red apple", {"resolution": "1080p", "duration_s": 10, "fps": 24})
+    url, _, raw = client.wait_for_video(sub.task_id)
+    check("suffix 网关：10s 请求拿到 10s 出片 URL", "dur10" in url, url)
+    data = client.download(url)
+    out = Path(__file__).parent / "_tmp_suffix.mp4"
+    out.write_bytes(data)
+    from seedance_tester.analyzer import probe_metadata
+    meta = probe_metadata(str(out))
+    out.unlink(missing_ok=True)
+    check("suffix 网关：实测视频时长 10s（回归）", (meta.get("duration_s") or 0) >= 9,
+          str(meta.get("duration_s")))
+    usage = (raw or {}).get("usage") or {}
+    check("suffix 网关：token 按后缀时长计（10s ≈ 486k）",
+          usage.get("completion_tokens", 0) > 400000, str(usage))
+
+
 def test_auto_detect(port, mode):
     print(f"[auto detect :{port} mode={mode}]")
     from seedance_tester.client import detect_client
@@ -312,7 +400,7 @@ def test_auto_detect_exhausted(port):
 
 
 def test_baseline_flow():
-    """基线固化流程：gate 校验 → 首轮拒绝 → 次轮生成 baselines/baselines.yaml（固化值）→ 人工抄进 config 生效。"""
+    """基线固化流程：full 固化轮一次即固化（无分数门槛）→ 生成 baselines/baselines.yaml（固化值）→ 人工抄进 config 生效。"""
     import json as _json
     import tempfile
     from pathlib import Path
@@ -321,11 +409,10 @@ def test_baseline_flow():
     from seedance_tester.config import load_config
 
     print("[baseline save flow]")
-    # gate 单元
-    check("gate: 首轮(无历史)拒绝", runmod.baseline_gate([], 95) != "")
-    check("gate: 本轮<90 拒绝", runmod.baseline_gate([95], 85) != "")
-    check("gate: 上一轮<90 拒绝", runmod.baseline_gate([95, 60], 95) != "")
-    check("gate: 连续两轮≥90 通过", runmod.baseline_gate([95], 95) == "")
+    # gate 已删除：一次 full 固化轮即固化，无分数门槛
+    check("baseline_gate 已随 --force-baseline 一起删除",
+          not hasattr(runmod, "baseline_gate")
+          and not hasattr(runmod, "_prior_totals"))
 
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
@@ -362,37 +449,51 @@ def test_baseline_flow():
         central = tdp / "bl" / "baselines.yaml"   # 统一固化值文件（固化轮生成）
         bl_jsons = lambda: list((tdp / "out").glob("*/baseline.json"))
 
-        # 第一轮（full）：无历史 → 拒绝固化；固化轮即使 repeats=3 也只跑 1 次/用例
+        # 唯一一轮 full 固化（repeats=3 仍只跑 1 次/用例）→ 跑完即固化
         r1 = runmod.run_target(cfg, cfg.targets[0], cases, "full",
                                save_baseline=True, demo=True)
         check("固化轮跳过混池重复（repeats=3 仍每用例仅 1 次）",
               len(r1["runs"]) == len(cases), f"runs={len(r1['runs'])}")
-        check("round1 mock 得分 ≥90", r1["total"] >= 90, str(r1["total"]))
-        check("round1 无历史 → 拒绝固化（无 baseline.json / 未生成统一文件）",
-              not bl_jsons() and not central.exists())
-
-        # 第二轮（full）：上一轮 ≥90 → 固化值写入统一文件 baselines/baselines.yaml
-        r2 = runmod.run_target(cfg, cfg.targets[0], cases, "full",
-                               save_baseline=True, demo=True)
-        check("round2 总分 ≥90", r2["total"] >= 90, str(r2["total"]))
-        check("round2 产出 baseline.json（实测值存档）", bool(bl_jsons()))
+        check("一次 full 固化轮即产出 baseline.json（实测值存档）", bool(bl_jsons()))
         bl = _json.loads(bl_jsons()[0].read_text(encoding="utf-8"))
         check("baseline.json 含码率/清晰度实测值",
               bl.get("bitrate_kbps_ref", 0) > 0 and bl.get("sharpness_ref", 0) > 0,
               str(bl))
         check("固化值已生成统一文件 baselines/baselines.yaml", central.exists())
         cent = _yaml.safe_load(central.read_text(encoding="utf-8"))["baselines"]
-        check("统一文件键带渠道/模型区分度", "bltest/mock-seedance" in cent, str(list(cent)))
+        check("统一文件键带渠道/模型/分辨率区分度",
+              "bltest/mock-seedance/default" in cent, str(list(cent)))
         check("统一文件固化值与实测一致",
-              cent["bltest/mock-seedance"]["bitrate_kbps_ref"] == bl["bitrate_kbps_ref"]
-              and cent["bltest/mock-seedance"]["sharpness_ref"] == bl["sharpness_ref"],
-              str(cent["bltest/mock-seedance"]))
+              cent["bltest/mock-seedance/default"]["bitrate_kbps_ref"] == bl["bitrate_kbps_ref"]
+              and cent["bltest/mock-seedance/default"]["sharpness_ref"] == bl["sharpness_ref"],
+              str(cent["bltest/mock-seedance/default"]))
+        # baseline.json 记录本轮分辨率口径；固化只存基线值+时延，不存分数
+        check("baseline.json 带分辨率口径", bl.get("resolution") == "default", str(bl))
+        check("baseline.json 含时延 P50（新固化字段）", bl.get("latency_p50_ref") is not None,
+              str(bl))
+        check("固化产物不含分数字段 total", "total" not in bl, str(bl))
         # token 计费核对（必测项）：mock 用量已上报且比值≈1
-        ta = r2.get("token_audit") or {}
+        ta = r1.get("token_audit") or {}
         check("e2e token_audit 已汇总（ok）",
               ta.get("verdict") == "ok" and ta.get("n_reported") == len(cases), str(ta))
         check("e2e run 记录含 usage/expected/ratio",
-              all(r.get("usage_tokens") and r.get("token_ratio") for r in r2["runs"]))
+              all(r.get("usage_tokens") and r.get("token_ratio") for r in r1["runs"]))
+
+        # 同渠道模型换分辨率固化 → 键分开，不互相覆盖（基线值强依赖分辨率口径）
+        cfgp_res = tdp / "blres.yaml"
+        cfgp_res.write_text(cfgp.read_text(encoding="utf-8").replace(
+            "    api: {type: mock}",
+            "    api: {type: mock}\n    resolution: 720p"), encoding="utf-8")
+        cfg_res = load_config(str(cfgp_res))
+        # mock 出片是 1080p，覆盖 720p 时请求/下限改写但不影响固化键
+        runmod.run_target(cfg_res, cfg_res.targets[0], cases, "full",
+                          save_baseline=True, demo=True)
+        cent2 = _yaml.safe_load(central.read_text(encoding="utf-8"))["baselines"]
+        check("分辨率覆盖固化键分开（720p 独立成键）",
+              "bltest/mock-seedance/720p" in cent2
+              and "bltest/mock-seedance/default" in cent2, str(list(cent2)))
+        check("分辨率不覆盖时键为 default（1080p 用例默认不写 run 段）",
+              "bltest/mock-seedance/1080p" not in cent2, str(list(cent2)))
 
         # quick 套件 → 拒绝固化（样本太少），统一文件不被覆盖
         before = central.read_text(encoding="utf-8")
@@ -436,12 +537,12 @@ def test_resolution_override():
             "run:\n"
             f"  output_root: {(tdp / 'out').as_posix()}\n"
             "  prompts_path: prompts.json\n"
-            "  resolution: 720p\n"          # run 段全局覆盖（用例本身是 1080p）
             "models:\n"
             "  - channel: resov\n"
             "    base_url: mock://local\n"
             '    api_key: ""\n'
             "    model: mock-seedance\n"
+            "    resolution: 720p\n"          # 目标级覆盖（用例本身是 1080p）
             "    api: {type: mock}\n"
             "    mock:\n"
             "      width: 1280\n"           # mock 出片 720p，与覆盖一致
@@ -510,6 +611,8 @@ if __name__ == "__main__":
     test_mock_usage()
     test_url_extraction()
     test_ark_body_fields()
+    test_openai_body_fields()
+    test_ark_base()
     test_resolution_override()
     test_baseline_flow()
 
@@ -517,10 +620,12 @@ if __name__ == "__main__":
     try:
         for mode, port, fn in [("ark", 8901, test_ark),
                                ("openai", 8902, test_openai),
-                               ("videos", 8903, test_videos)]:
+                               ("videos", 8903, test_videos),
+                               ("suffix", 8905, test_suffix_only_gateway)]:
             procs.append(run_gateway(mode, port))
             fn(port)
-            test_auto_detect(port, mode)
+            if mode != "suffix":  # suffix 网关不参与 detect 候选验证
+                test_auto_detect(port, mode)
         procs.append(run_gateway("ark", 8904))
         test_wrong_type(8904)
         test_bad_key(8904)

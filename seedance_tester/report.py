@@ -153,6 +153,23 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
   <div class="kv"><span>口径</span><b>推算 = ⌈宽×高/1024⌉ × 帧率 × 时长（Seedance 计费口径；比值 &gt;1.10 疑似虚增、&gt;1.30 明显虚增，物证见 videos/ 原件）</b></div>
   </div>"""
 
+    # 质量基线配置说明：码率/清晰度参考值从哪来、改到哪去。
+    # cases 里每条 quality_score 已带 bitrate_ref/sharpness_ref（本轮实际生效值）
+    qrefs = [c.get("quality_score") or {} for c in cases]
+    br_ref = next((q.get("bitrate_ref") for q in qrefs if q.get("bitrate_ref")), None)
+    sh_ref = next((q.get("sharpness_ref") for q in qrefs if q.get("sharpness_ref")), None)
+    qconf_section = ""
+    if br_ref or sh_ref:
+        qconf_section = f"""
+  <h2>质量基线配置（可调）</h2>
+  <div class="panel">
+    <div class="kv"><span>码率参考值 bitrate_kbps_ref</span><b class="mono">{br_ref if br_ref is not None else '-'} kbps</b></div>
+    <div class="kv"><span>清晰度参考值 sharpness_ref</span><b class="mono">{sh_ref if sh_ref is not None else '-'}（Laplacian 方差，无单位）</b></div>
+    <div class="kv"><span>清晰度指标</span><b>抽 8 帧灰度图做拉普拉斯边缘检测的响应方差；边缘越锐值越高，强依赖分辨率与场景类型</b></div>
+    <div class="kv"><span>打分方式</span><b>质量分 = 0.5×(实测码率÷参考码率) + 0.5×(实测清晰度÷参考清晰度)，比值封顶 1.0</b></div>
+    <div class="kv"><span>⚠️ 不是固定值</span><b>参考值不是工具固定常数，按渠道分辨率口径在 config 该目标 <span class="mono">baseline:</span> 里配置（留空用内置默认 8000/500，按 1080p 定的，720p 渠道需自校）；正规做法是用已知满血源跑 <span class="mono">--save-baseline</span> 固化后抄入</b></div>
+  </div>"""
+
     # 异常清单
     anomaly_rows = ""
     for a in anomalies:
@@ -168,6 +185,40 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
     if not anomaly_rows:
         anomaly_rows = "<tr><td colspan='5' class='ok'>未发现参数降级异常 ✅</td></tr>"
 
+    # 失败任务清单：提交失败/轮询超时等未出片的运行。异常降级清单只收参数不达标
+    # （有视频可实测），纯失败在这单列——否则报告对失败不可见，只藏在 result.json 里
+    fail_rows = ""
+    for r in result.get("runs", []):
+        if r.get("ok"):
+            continue
+        fail_rows += (
+            "<tr>"
+            f"<td>{_esc(r.get('case'))}</td>"
+            f"<td>第{_esc(r.get('round'))}轮</td>"
+            f"<td class='bad'>{_esc(r.get('error') or '未知原因')}</td>"
+            "</tr>"
+        )
+    fail_section = ""
+    if fail_rows:
+        fail_section = f"""
+  <h2>失败任务（未出片）</h2>
+  <div class="panel"><table>
+    <thead><tr><th>用例</th><th>轮次</th><th>失败原因</th></tr></thead>
+    <tbody>{fail_rows}</tbody>
+  </table></div>"""
+
+    # 五维评分口径说明：每维怎么打分、数据从哪来
+    dim_explain = """
+  <h2>五维得分怎么算</h2>
+  <div class="panel">
+    <div class="kv"><span>总分</span><b>各维分 × 权重求和（能力 40% + 参数 25% + 质量 20% + 稳定性 10% + 一致性 5%）；≥90 满血、70-89 疑似参水、&lt;70 明显参水</b></div>
+    <div class="kv"><span>能力指纹 40%</span><b>各用例实测参数（分辨率/时长/帧率）对指纹下限（prompts.json 的 min_*，按分辨率覆盖口径改写）的达成率，取均值</b></div>
+    <div class="kv"><span>参数兑现 25%</span><b>各用例实测值对本次实际请求参数的达成率（分辨率占 50%、时长 30%、帧率 20%），取均值</b></div>
+    <div class="kv"><span>质量基线 20%</span><b>各用例的 0.5×码率比值 + 0.5×清晰度比值（实测÷参考值，封顶 1.0，参考值见上方质量基线配置板块），取均值</b></div>
+    <div class="kv"><span>稳定性 10%</span><b>成功率占 70% + 出片时延占 30%（时延分 = 1 − P50/时延参考，低于 0 记 0；参考值默认 300s，可用官方固化值 latency_ref_s 配置）；时延只统计成功轮</b></div>
+    <div class="kv"><span>一致性 5%</span><b>同一用例重复多轮的分数标准差（混池检测）：最差用例 std×4 扣分，std≥15 判疑似混池</b></div>
+  </div>"""
+
     # 逐项明细
     case_cards = ""
     for c in cases:
@@ -180,6 +231,16 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
         meta_str = (f"{meta.get('width')}×{meta.get('height')} / "
                     f"{meta.get('duration_s')}s / {meta.get('fps')}fps / "
                     f"{meta.get('bitrate_kbps')}kbps / {meta.get('codec')}")
+        # 分数分解：总分 = 0.5×能力 + 0.3×参数 + 0.2×质量（run.py 的合成公式）
+        p = c.get("params_score") or {}
+        cap = c.get("capability_score") or {}
+        q = c.get("quality_score") or {}
+        score_note = ""
+        if p and cap and q:
+            score_note = (f"总分 {_esc(c.get('score'))} = 0.5×能力 {cap.get('score')} + "
+                          f"0.3×参数 {p.get('score')} + 0.2×质量 {q.get('score')}。"
+                          "能力/参数=分辨率·时长·帧率兑现下限的达成率；"
+                          "质量=码率与清晰度对满血参考值的比值")
         case_cards += f"""
         <div class="card">
           <div class="card-head">
@@ -190,6 +251,7 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
             <div class="case-score">{_esc(c.get('score'))}</div>
           </div>
           <div class="meta mono">{_esc(meta_str)}</div>
+          <div class="case-note">{score_note}</div>
           <div class="frames">{frames_html}</div>
         </div>"""
 
@@ -198,7 +260,7 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Seedance 满血质检报告 · {ch}</title>
+<title>质检报告 · {ch}</title>
 <style>
 :root{{--bg:#0b1020;--panel:#131a2e;--panel2:#0f1526;--line:#22304f;--txt:#e6ecf7;--mut:#8ea0c9;--acc:#6ea8fe;}}
 *{{box-sizing:border-box}}
@@ -232,21 +294,22 @@ th{{color:var(--mut);font-weight:600}}
 .case-prompt{{color:var(--mut);font-size:12px;margin-top:2px}}
 .case-score{{font-size:24px;font-weight:700;color:var(--acc)}}
 .meta{{color:var(--mut);margin:8px 0}}
+.case-note{{color:var(--mut);font-size:12px;margin:-4px 0 8px}}
 .frames{{display:flex;gap:8px;flex-wrap:wrap}}
 .frames img{{width:150px;border-radius:8px;border:1px solid var(--line)}}
 .advice{{background:var(--panel2);border-left:3px solid {vc};padding:12px 14px;border-radius:8px;color:#dbe4f7}}
 footer{{color:var(--mut);font-size:12px;margin-top:30px;text-align:center}}
 </style></head>
 <body><div class="wrap">
-  <h1>Seedance 2.0 渠道满血质检报告</h1>
+  <h1>质检报告</h1>
   <div class="sub">渠道 <b>{ch}</b> · 模型 <span class="mono">{model}</span> · {ts}</div>
 
   <div class="grid">
     <div class="panel" style="text-align:center">
       <div class="score-big">{total:.1f}</div>
       <div class="verdict">{_esc(verdict)}</div>
-      <div class="kv"><span>成功率</span><b>{_esc(stability.get('success_rate'))}</b></div>
-      <div class="kv"><span>时延 P50 / P90</span><b>{_esc(stability.get('p50'))}s / {_esc(stability.get('p90'))}s</b></div>
+      <div class="kv"><span>成功率</span><b>{100 * (stability.get('success_rate') or 0):.1f}%（{stability.get('ok', 0)}/{stability.get('n', 0)}）</b></div>
+      <div class="kv"><span>时延 P50 / P90</span><b>{_esc(stability.get('p50'))}s / {_esc(stability.get('p90'))}s（参考 {_esc(stability.get('latency_ref'))}s）</b></div>
       <div class="kv"><span>混池检测</span><b>{'疑似混池' if consistency.get('mixed_pool') else '一致'}</b></div>
       <div class="kv"><span>token 计费</span><b>{token_kv}</b></div>
     </div>
@@ -257,12 +320,15 @@ footer{{color:var(--mut);font-size:12px;margin-top:30px;text-align:center}}
   <div class="panel">
     {''.join(f'<div class="dim"><div class="lbl"><span>{_esc(lbl)}（{weights.get(k,0):.0f}%）</span></div>{_bar(dims.get(k,0))}</div>' for k,lbl in [("capability","能力指纹"),("params","参数兑现"),("quality","质量基线"),("stability","稳定性"),("consistency","一致性")])}
   </div>
+{dim_explain}
 
   <h2>异常降级清单（可对质）</h2>
   <div class="panel"><table>
     <thead><tr><th>用例</th><th>轮次</th><th>请求参数</th><th>实测返回</th><th>问题</th></tr></thead>
     <tbody>{anomaly_rows}</tbody>
   </table></div>
+{qconf_section}
+{fail_section}
 {token_section}
   <h2>逐项明细</h2>
   {case_cards}

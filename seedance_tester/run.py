@@ -14,7 +14,10 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import os
+import random
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -56,8 +59,7 @@ def resolution_wh(res: str):
 
 
 def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
-               suite: str, save_baseline: bool, demo: bool,
-               force_baseline: bool = False) -> Dict[str, Any]:
+               suite: str, save_baseline: bool, demo: bool) -> Dict[str, Any]:
     """测试单个目标，返回该目标的汇总 result dict（同时已写盘）。"""
     stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_root = Path(cfg.run.output_root)
@@ -88,10 +90,10 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
     if demo:
         cases = quick_subset(cases) if suite == "quick" else cases
 
-    # 分辨率覆盖：目标级 resolution > run.resolution > 用例各自默认（1080p）。
+    # 分辨率覆盖：目标级 resolution > 用例各自默认（1080p）。
     # 适配有上限的渠道（如锁 720p 的网关）；覆盖时请求与兑现下限（min_width/height）同步改写，
     # 时长/帧率下限不变。
-    res_override = target.resolution or cfg.run.resolution
+    res_override = target.resolution
     if res_override:
         ow, oh = resolution_wh(res_override)
         cases = [dict(c, resolution=res_override, min_width=ow, min_height=oh)
@@ -103,7 +105,7 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
         repeats = min(2, cfg.run.repeats)
     if save_baseline:
         # 固化轮不做混池重复：基线值取各用例码率/清晰度平均即可，
-        # 重复样本反而让前 2 用例权重×3、偏置均值；混池稳定性由两轮 ≥90 门槛保证
+        # 重复样本反而让前 2 用例权重×3、偏置均值；10 个用例各 1 次共 10 次生成
         repeats = 1
         log(f"固化轮：每用例只跑 1 次（跳过混池重复），共 {len(cases)} 次生成")
 
@@ -231,7 +233,9 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
         dim.capability = _avg([c["capability_score"]["score"] for c in ok_metas])
         dim.params = _avg([c["params_score"]["score"] for c in ok_metas])
         dim.quality = _avg([c["quality_score"]["score"] for c in ok_metas])
-    stab = scorer.score_stability(run_records)
+    stab = scorer.score_stability(run_records,
+                                  latency_ref_s=target.baseline.latency_p50_ref
+                                  or cfg.run.latency_ref_s)
     dim.stability = stab["score"]
     cons = scorer.score_consistency(list(scores_by_case.values()))
     dim.consistency = cons["score"]
@@ -277,39 +281,36 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
     rp = run_dir / f"seedance_quality_report_{target.channel}_{stamp}.html"
     rp.write_text(report_html, encoding="utf-8")
 
-    # 基线固化（须 full 套件 + 连续两轮 ≥90 自动校验；固化值写统一文件，人工抄进 config 生效）
+    # 基线固化（full 套件、每用例 1 次即固化；无分数门槛。固化值写统一文件，人工抄进 config 生效）
     if save_baseline:
-        if suite != "full" and not force_baseline:
+        if suite != "full":
             log(f"⛔ 基线未固化: 基线必须基于 full 套件（10 用例平均，样本充足）；"
                 f"当前为 {suite}（用例过少，样本不足）。"
-                "改用 --suite full --save-baseline，或 --force-baseline 强制。")
+                "改用 --suite full --save-baseline。")
         else:
-            reason = baseline_gate(_prior_totals(cfg, target), agg["total"])
-            if reason and not force_baseline:
-                log(f"⛔ 基线未固化: {reason}")
-            else:
-                if reason:
-                    log(f"⚠️  跳过基线校验（--force-baseline）: {reason}")
-                if suite != "full":
-                    log(f"⚠️  跳过套件校验（--force-baseline）: 当前为 {suite}，基线样本偏少。")
-                baseline = {
-                    "bitrate_kbps_ref": _avg([c["meta"].get("bitrate_kbps") or 0 for c in ok_metas]) if ok_metas else None,
-                    "sharpness_ref": _avg([c["meta"].get("quality", {}).get("sharpness") or 0 for c in ok_metas]) if ok_metas else None,
-                    "saved_at": stamp, "total": agg["total"],
-                }
-                (run_dir / "baseline.json").write_text(
-                    json.dumps(baseline, ensure_ascii=False, indent=2), encoding="utf-8")
-                log(f"💾 基线实测值已存档: {run_dir / 'baseline.json'}")
-                try:
-                    bp = _write_central_baseline(cfg, target, baseline, run_dir)
-                    log(f"💾 固化值已写入统一文件: {bp}（键 {target.channel}/{target.model}）")
-                    log(f"📋 满血参考值实测结果 → 码率 {baseline['bitrate_kbps_ref']} kbps / "
-                        f"清晰度 {baseline['sharpness_ref']}。"
-                        "请把数值抄进 config 里该目标的 baseline: 字段后生效"
-                        "（工具不自动回填 config）。")
-                except Exception as e:
-                    log(f"⚠️  统一基线文件写入失败（{e}），"
-                        "请按 baseline.json 的值手动填进 config 的 baseline: 字段。")
+            baseline = {
+                "bitrate_kbps_ref": _avg([c["meta"].get("bitrate_kbps") or 0 for c in ok_metas]) if ok_metas else None,
+                "sharpness_ref": _avg([c["meta"].get("quality", {}).get("sharpness") or 0 for c in ok_metas]) if ok_metas else None,
+                "latency_p50_ref": stab.get("p50"),
+                "saved_at": stamp,
+            }
+            (run_dir / "baseline.json").write_text(
+                json.dumps({**baseline, "resolution": res_override or "default"},
+                           ensure_ascii=False, indent=2), encoding="utf-8")
+            log(f"💾 基线实测值已存档: {run_dir / 'baseline.json'}")
+            try:
+                bp = _write_central_baseline(cfg, target, baseline, run_dir,
+                                             res_override=res_override)
+                log(f"💾 固化值已写入统一文件: {bp}（键 "
+                    f"{_baseline_key(target, res_override)}）")
+                log(f"📋 满血参考值实测结果 → 码率 {baseline['bitrate_kbps_ref']} kbps / "
+                    f"清晰度 {baseline['sharpness_ref']} / 时延 P50 "
+                    f"{baseline['latency_p50_ref']}s。"
+                    "请把数值抄进 config 里该目标的 baseline: 字段后生效"
+                    "（工具不自动回填 config）。")
+            except Exception as e:
+                log(f"⚠️  统一基线文件写入失败（{e}），"
+                    "请按 baseline.json 的值手动填进 config 的 baseline: 字段。")
 
     _append_index(cfg, target, stamp, agg, run_dir)
 
@@ -331,62 +332,47 @@ def _avg(xs) -> float:
     return round(sum(xs) / len(xs), 1) if xs else 0.0
 
 
-# --- 满血基线固化：连续两轮 ≥90 自动校验；固化值写统一文件，人工抄进 config 生效 ---
+# --- 满血基线固化：一次 full 套件即固化（每用例 1 次）；固化值写统一文件，人工抄进 config 生效 ---
 
-def baseline_gate(prior_totals: List[float], current_total: float) -> str:
-    """校验『连续两轮 ≥90』才允许固化基线。返回空串=通过，否则为拒绝原因。"""
-    if current_total < 90:
-        return (f"本轮总分 {current_total} < 90，不能固化基线（基线必须来自满血轮）。"
-                "请先解决质量问题或换渠道。")
-    if not prior_totals:
-        return ("这是该目标的第一轮结果，需连续两轮 ≥90 才能固化"
-                "（防单轮偶发高分污染基线）。再跑一轮后重试。")
-    last = prior_totals[-1]
-    if last < 90:
-        return (f"上一轮总分 {last} < 90，连续两轮 ≥90 才能固化"
-                "（上轮异常说明渠道不稳定，不宜作基线）。")
-    return ""
-
-
-def _prior_totals(cfg: Config, target: Target) -> List[float]:
-    """读 output/index.json 里该目标历史各轮总分（按时间升序，不含本轮）。"""
-    idx_path = Path(cfg.run.output_root) / "index.json"
-    if not idx_path.exists():
-        return []
-    try:
-        rows = json.loads(idx_path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    rows = [r for r in rows
-            if r.get("channel") == target.channel and r.get("model") == target.model]
-    rows.sort(key=lambda r: str(r.get("timestamp", "")))
-    return [float(r.get("total") or 0) for r in rows]
+def _baseline_key(target: Target, res_override: Optional[str]) -> str:
+    """固化键：渠道/模型/分辨率。基线值（码率/清晰度）强依赖分辨率口径，
+    同一渠道模型换分辨率测出的基线不可混用，必须分开存。"""
+    res = res_override or "default"
+    return f"{target.channel}/{target.model}/{res}"
 
 
 def _write_central_baseline(cfg: Config, target: Target, baseline: Dict[str, Any],
-                            run_dir: Path) -> Optional[Path]:
-    """把固化值写入统一文件 baselines/baselines.yaml（按 渠道/模型 为键合并，其他条目保留）。
+                            run_dir: Path, res_override: Optional[str] = None) -> Optional[Path]:
+    """把固化值写入统一文件 baselines/baselines.yaml（按 渠道/模型/分辨率 为键合并，其他条目保留）。
 
     该文件是固化轮的输出记录：所有 config 的所有目标共用一份（不同 config 测不同模型互不干扰）。
     工具运行时不读它——生效需把数值人工抄进 config 的 baseline: 字段。
+
+    并发安全：多个终端同时固化不同模型时，读-改-写整段加文件锁串行化，
+    避免互相覆盖丢条目（同键并发写则后写者胜，无危害）。
     """
+    import filelock  # 延迟导入：不用 --save-baseline 的运行零依赖
     p = Path(cfg.run.baselines_dir) / "baselines.yaml"
-    data: Dict[str, Any] = {}
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if p.exists():
-            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-    except Exception:
-        data = {}
-    entry = dict(baseline)
-    entry["source_run"] = str(run_dir)
-    data.setdefault("baselines", {})[f"{target.channel}/{target.model}"] = entry
-    header = (
-        "# 满血基线固化记录（seedance_tester --save-baseline 自动生成）\n"
-        "# 键为 渠道/模型，所有 config 共用本文件；把数值抄进对应 config 的 baseline: 字段后生效（工具运行时不读本文件）\n"
-    )
-    p.write_text(header + yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
-                 encoding="utf-8")
+    lock_p = p.with_suffix(".lock")
+    with filelock.FileLock(str(lock_p), timeout=120):
+        data: Dict[str, Any] = {}
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.exists():
+                data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        except Exception:
+            data = {}
+        entry = dict(baseline)
+        entry["source_run"] = str(run_dir)
+        key = _baseline_key(target, res_override)
+        data.setdefault("baselines", {})[key] = entry
+        header = (
+            "# 满血基线固化记录（seedance_tester --save-baseline 自动生成）\n"
+            "# 键为 渠道/模型/分辨率（基线值强依赖分辨率口径，同模型不同分辨率分开存）\n"
+            "# 把数值抄进对应 config 的 baseline: 字段后生效（工具运行时不读本文件）\n"
+        )
+        p.write_text(header + yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+                     encoding="utf-8")
     return p
 
 
@@ -406,19 +392,23 @@ def _write_failed(target: Target, stamp: str, run_dir: Path,
 
 def _append_index(cfg: Config, target: Target, stamp: str, agg: Dict[str, Any],
                   run_dir: Path) -> None:
+    """追加本轮汇总到 index.json。多终端并发跑不同模型时加文件锁串行写，避免整文件互相覆盖。"""
+    import filelock
     idx_path = Path(cfg.run.output_root) / "index.json"
-    rows = []
-    if idx_path.exists():
-        try:
-            rows = json.loads(idx_path.read_text(encoding="utf-8"))
-        except Exception:
-            rows = []
-    rows.append({
-        "channel": target.channel, "model": target.model, "timestamp": stamp,
-        "total": agg["total"], "verdict": agg["verdict"],
-        "report": str(run_dir / f"seedance_quality_report_{target.channel}_{stamp}.html"),
-    })
-    idx_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    with filelock.FileLock(str(idx_path) + ".lock", timeout=120):
+        rows = []
+        if idx_path.exists():
+            try:
+                rows = json.loads(idx_path.read_text(encoding="utf-8"))
+            except Exception:
+                rows = []
+        rows.append({
+            "channel": target.channel, "model": target.model, "timestamp": stamp,
+            "total": agg["total"], "verdict": agg["verdict"],
+            "report": str(run_dir / f"seedance_quality_report_{target.channel}_{stamp}.html"),
+        })
+        idx_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
 
 
 def main(argv=None) -> int:
@@ -426,10 +416,9 @@ def main(argv=None) -> int:
     ap.add_argument("--config", required=True, help="config 路径（yaml，models 列表可含多个目标）")
     ap.add_argument("--suite", choices=["quick", "full"], help="覆盖套件（默认取 config）")
     ap.add_argument("--save-baseline", action="store_true",
-                    help="固化满血基线（自动校验连续两轮 ≥90；固化值写入 baselines/baselines.yaml，"
+                    help="固化满血基线（full 套件每用例跑 1 次即固化，无分数门槛；"
+                         "固化值写入 baselines/baselines.yaml，"
                          "人工抄进 config 的 baseline: 字段后生效，工具不自动回填 config）")
-    ap.add_argument("--force-baseline", action="store_true",
-                    help="--save-baseline 跳过『连续两轮 ≥90』校验（确认知情使用）")
     ap.add_argument("--demo", action="store_true", help="本地合成演练（不花额度）")
     ap.add_argument("--only", help="只测 models 列表中 model 名匹配此值的第一个目标")
     args = ap.parse_args(argv)
@@ -463,7 +452,7 @@ def main(argv=None) -> int:
         targets = [t for t in cfg.targets if args.only in t.model] or cfg.targets[:1]
 
     if not demo:
-        # 固化轮跳过混池重复（每目标仅 len(cases) 次）
+        # 固化轮跳过混池重复（每目标仅 len(cases) 次生成）
         extra = 0 if save_baseline else 2 * (cfg.run.repeats - 1)
         total_gen = sum(len(cases) + extra for _ in targets)
         print(f"⚠️  即将对 {len(targets)} 个目标执行 {suite} 套件，"
@@ -477,8 +466,7 @@ def main(argv=None) -> int:
     overall = []
     for t in targets:
         try:
-            r = run_target(cfg, t, cases, suite, save_baseline, demo,
-                           force_baseline=args.force_baseline)
+            r = run_target(cfg, t, cases, suite, save_baseline, demo)
             overall.append(r)
         except KeyboardInterrupt:
             print("\n中断。")

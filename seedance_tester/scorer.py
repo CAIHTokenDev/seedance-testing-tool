@@ -98,11 +98,19 @@ def score_quality(meta: Dict[str, Any], quality: Dict[str, Any],
 
 # ---------- 稳定性 ----------
 
-def score_stability(results: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """成功率 + 时延。results 每项含 ok:bool, latency_s:float|None。"""
+def score_stability(results: List[Dict[str, Any]],
+                    latency_ref_s: Optional[float] = None) -> Dict[str, Any]:
+    """成功率 + 时延。results 每项含 ok:bool, latency_s:float|None。
+
+    latency_ref_s：时延打分的满格参考（P50 秒数）。不传用内置 300s；
+    传官方固化值（如 182.9）则按官方直连口径打分——P50 与官方持平得满分，
+    是官方 2 倍则 0 分。留档在返回值 latency_ref 里。
+    """
     n = len(results)
+    ref = float(latency_ref_s) if latency_ref_s else 300.0
     if n == 0:
-        return {"score": 0.0, "success_rate": 0.0, "p50": None, "p90": None}
+        return {"score": 0.0, "success_rate": 0.0, "p50": None, "p90": None,
+                "latency_ref": ref}
     oks = [r for r in results if r.get("ok")]
     succ = len(oks) / n
     lats = sorted(r["latency_s"] for r in oks if r.get("latency_s") is not None)
@@ -111,15 +119,15 @@ def score_stability(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     if lats:
         idx = min(len(lats) - 1, int(round(0.9 * (len(lats) - 1))))
         p90 = lats[idx]
-    # 成功率占 70%，时延占 30%（时延越短越高，参考 120s 为满分的下限）
+    # 成功率占 70%，时延占 30%（时延越短越高；P50 = 参考值 → 0 分起步，0 秒 → 满分）
     lat_score = 1.0
     if p50 is not None:
-        lat_score = max(0.0, 1.0 - (p50 / 300.0))  # p50=0→1.0, p50=300s→0
+        lat_score = max(0.0, 1.0 - (p50 / ref))
     score = 100 * (0.7 * succ + 0.3 * lat_score)
     return {"score": round(score, 1), "success_rate": round(succ, 3),
             "p50": round(p50, 1) if p50 is not None else None,
             "p90": round(p90, 1) if p90 is not None else None,
-            "n": n, "ok": len(oks)}
+            "latency_ref": ref, "n": n, "ok": len(oks)}
 
 
 # ---------- 一致性（混池） ----------

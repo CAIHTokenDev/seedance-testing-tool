@@ -5,6 +5,11 @@
   openai_video → POST {base}/video/generations（submit_path 含 videos 则用 /videos）
   mock         → 本地合成（demo）
 
+参数双形式携带（ark 与 openai_video 一致）：显式 JSON 字段 + prompt 文本后缀
+（--resolution 720p --duration 10 --fps 24，Ark 官方约定）。前者服务读 JSON 的
+网关（vshiai），后者兜底"OpenAI 皮、Ark 里子"的中转（token.caih 实测：JSON 参数
+字段被丢弃、上游只认文本后缀，JSON-only 请求全按上游默认 5s 出片）；两路值相同不冲突。
+
 冒烟脚本（newapi_smoke.py）可用 detect_client() 自动适配：按候选顺序提交
 真实任务探测路径（404 换下一个、不耗额度，命中那条才生成），并提示回填 config。
 
@@ -19,7 +24,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import requests
 
@@ -34,8 +39,16 @@ class ApiError(RuntimeError):
 
 
 def _ark_base(base_url: str) -> str:
-    """把 .../v1 换成 .../api/v3（Ark 任务路径所在前缀）。"""
+    """规整出 Ark 任务路径前缀（…/api/v3）。
+
+    - 已含 /api/v3（Ark 官方直连写法 https://ark.cn-beijing.volces.com/api/v3）→ 原样
+      返回，不能追加，否则提交 URL 叠成 /api/v3/api/v3/contents/generations/tasks 而 404；
+    - …/v1（New API 网关习惯）→ 换成 …/api/v3；
+    - 其余（裸域名）→ 补 /api/v3。
+    """
     b = base_url.rstrip("/")
+    if b.endswith("/api/v3"):
+        return b
     if b.endswith("/v1"):
         return b[: -len("/v1")] + "/api/v3"
     return b + "/api/v3"
@@ -50,6 +63,29 @@ def _join(base: str, path: str) -> str:
 
 
 _TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+def _param_suffix(params: Dict[str, Any]) -> str:
+    """把视频参数编码成 Ark 官方约定的 prompt 文本后缀（--resolution 720p …）。
+
+    ark 与 openai_video 两种客户端都带（双形式携参）：某些 OpenAI 风格中转
+    （如 token.caih）转发到 Ark 上游时丢弃 JSON 参数字段、只搬 prompt 文本，
+    后缀是参数唯一能到达上游的通路。
+    """
+    parts = []
+    res = params.get("resolution")
+    if res:
+        parts.append(f"--resolution {res}")
+    dur = params.get("duration_s")
+    if dur:
+        parts.append(f"--duration {int(dur)}")
+    fps = params.get("fps")
+    if fps:
+        parts.append(f"--fps {int(fps)}")
+    ar = params.get("aspect_ratio")
+    if ar:
+        parts.append(f"--ratio {ar}")
+    return (" " + " ".join(parts)) if parts else ""
 
 
 def _extract_usage(data: Any) -> Dict[str, Any]:
@@ -113,14 +149,23 @@ class BaseClient:
         r.raise_for_status()
         return r.content
 
-    def wait_for_video(self, task_id: str) -> Tuple[str, float, Dict[str, Any]]:
-        """轮询直到成功/失败/超时。返回 (video_url, elapsed_s, last_raw)。"""
+    def wait_for_video(self, task_id: str,
+                       log: Optional[Callable[[str], None]] = None) -> Tuple[str, float, Dict[str, Any]]:
+        """轮询直到成功/失败/超时。返回 (video_url, elapsed_s, last_raw)。
+
+        log 给定时每 30s 打一条进度（状态 + 已等时长），避免静默轮询像卡死。
+        """
         start = time.time()
         deadline = start + self.t.api.max_wait_s
         last: Dict[str, Any] = {}
+        next_log = start + 30
         while time.time() < deadline:
             last = self.poll(task_id)
             status = str(last.get("status", "")).lower()
+            if log is not None and time.time() >= next_log:
+                log(f"仍在生成… 状态: {status or 'unknown'}（已等 {time.time() - start:.0f}s / "
+                    f"上限 {self.t.api.max_wait_s}s）")
+                next_log = time.time() + 30
             if status in ("succeeded", "success", "completed", "done", "finished"):
                 url = last.get("video_url")
                 if not url:
@@ -148,7 +193,7 @@ class ArkClient(BaseClient):
         url = self.submit_url()
         # Ark 官方约定：参数以文本后缀传递（--resolution 1080p --duration 10 --fps 24）。
         # 部分中转网关不解析后缀、只读顶层 JSON 字段，故两路都带（标准 Ark 忽略未知字段）。
-        suffix = self._param_suffix(params)
+        suffix = _param_suffix(params)
         body: Dict[str, Any] = {
             "model": self.t.model,
             "content": [{"type": "text", "text": prompt + suffix}],
@@ -162,30 +207,13 @@ class ArkClient(BaseClient):
         r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
         if r.status_code not in (200, 201, 202):
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
-            raise ApiError(f"Ark 提交失败 HTTP {r.status_code}: {r.text[:200]}{hint}",
+            raise ApiError(f"Ark 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
                            r.status_code, r.text[:300])
         data = r.json()
         task_id = data.get("id") or data.get("task_id") or (data.get("data") or {}).get("id")
         if not task_id:
             raise ApiError(f"Ark 提交响应缺少任务 id: {r.text[:200]}", body=r.text[:300])
         return SubmitResult(task_id=str(task_id), raw=data)
-
-    @staticmethod
-    def _param_suffix(params: Dict[str, Any]) -> str:
-        parts = []
-        res = params.get("resolution")
-        if res:
-            parts.append(f"--resolution {res}")
-        dur = params.get("duration_s")
-        if dur:
-            parts.append(f"--duration {int(dur)}")
-        fps = params.get("fps")
-        if fps:
-            parts.append(f"--fps {int(fps)}")
-        ar = params.get("aspect_ratio")
-        if ar:
-            parts.append(f"--ratio {ar}")
-        return (" " + " ".join(parts)) if parts else ""
 
     def poll(self, task_id: str) -> Dict[str, Any]:
         path = self.query_path.format(id=task_id)
@@ -218,7 +246,11 @@ class OpenAIVideoClient(BaseClient):
 
     def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
         url = self.submit_url()
-        body: Dict[str, Any] = {"model": self.t.model, "prompt": prompt}
+        # 参数双形式携带：JSON 显式字段（读 JSON 的网关，如 vshiai）+ prompt 文本
+        # 后缀（"OpenAI 皮、Ark 里子"的中转——token.caih 实测丢弃 JSON 参数字段、
+        # 上游只认后缀；JSON-only 请求全按上游默认 5s 出片）。两路值相同不冲突。
+        body: Dict[str, Any] = {"model": self.t.model,
+                                "prompt": prompt + _param_suffix(params)}
         # 尽量以显式字段传参；不同网关字段名不同，多放几个常见键
         if params.get("resolution"):
             body["resolution"] = params["resolution"]
@@ -233,7 +265,7 @@ class OpenAIVideoClient(BaseClient):
         r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
         if r.status_code not in (200, 201, 202):
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
-            raise ApiError(f"OpenAI视频 提交失败 HTTP {r.status_code}: {r.text[:200]}{hint}",
+            raise ApiError(f"OpenAI视频 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
                            r.status_code, r.text[:300])
         data = r.json()
         task_id = data.get("id") or data.get("task_id") or (data.get("data") or {}).get("id")
@@ -328,7 +360,7 @@ class MockClient(BaseClient):
         return {"status": "succeeded", "video_url": f"mock://{task_id}",
                 "usage": self._fake_usage(), "raw": {}}
 
-    def wait_for_video(self, task_id: str):
+    def wait_for_video(self, task_id: str, log=None):
         # 模拟生成时延（很短，避免拖慢 demo）
         time.sleep(0.05)
         return f"mock://{task_id}", 0.05, self.poll(task_id)
@@ -397,7 +429,7 @@ def detect_client(target: Target, prompt: str, params: Dict[str, Any],
             if url in skip:
                 continue
             if log:
-                log(f"自动适配: 尝试 {ctype} → POST {client.submit_path} …")
+                log(f"自动适配: 尝试 {ctype} → POST {client.submit_url()} …")
             try:
                 sub = client.submit(prompt, params)
             except ApiError as e:

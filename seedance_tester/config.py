@@ -59,6 +59,7 @@ class ApiConf:
 class BaselineConf:
     bitrate_kbps_ref: Optional[float] = None
     sharpness_ref: Optional[float] = None
+    latency_p50_ref: Optional[float] = None  # 时延打分满格参考（P50 秒）；留空用内置 300s
 
 
 @dataclass
@@ -99,8 +100,9 @@ class RunConf:
     prompts_path: str = "prompts.json"
     save_videos: bool = True
     save_frames: bool = True
-    resolution: Optional[str] = None  # 全局测试分辨率（冒烟+全量；不填用用例各自的 1080p）
     baselines_dir: str = "baselines"  # 固化值统一输出文件夹（--save-baseline 写入其下 baselines.yaml，人工抄进 config 生效）
+    latency_ref_s: Optional[float] = None  # 稳定性时延参考（P50 满格秒数）：留空用内置 300s；
+    # 固化轮会记录 latency_p50_ref（官方口径实测），抄到这里按官方直连的时延打分
 
 
 @dataclass
@@ -141,6 +143,8 @@ def _parse_baseline(d: Dict[str, Any]) -> BaselineConf:
     return BaselineConf(
         bitrate_kbps_ref=d.get("bitrate_kbps_ref"),
         sharpness_ref=d.get("sharpness_ref"),
+        latency_p50_ref=(float(d["latency_p50_ref"])
+                         if d.get("latency_p50_ref") not in (None, "") else None),
     )
 
 
@@ -169,9 +173,13 @@ def load_config(path: str) -> Config:
         prompts_path=str(run_d.get("prompts_path", "prompts.json")),
         save_videos=bool(run_d.get("save_videos", True)),
         save_frames=bool(run_d.get("save_frames", True)),
-        resolution=_parse_resolution(run_d.get("resolution"), "run.resolution"),
         baselines_dir=str(run_d.get("baselines_dir", "baselines")),
     )
+    if run_d.get("resolution") not in (None, ""):
+        raise ValueError(
+            f"run.resolution 已移除——分辨率只按目标配置（models[].resolution）。"
+            f"检测到 run.resolution: {run_d.get('resolution')!r}，"
+            "把它挪到对应目标的 resolution: 字段。")
 
     models = raw.get("models") or []
     if not isinstance(models, list) or not models:

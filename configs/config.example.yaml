@@ -12,10 +12,6 @@ run:
   prompts_path: prompts.json #10 条能力指纹用例库
   save_videos: true      # 保留回传视频原件（对质物证）
   save_frames: true      # 保留抽帧图（嵌入报告用）
-  resolution: ""         # 全局测试分辨率（冒烟+全量共用）：480p|720p|1080p|1440p|2160p。
-                         # 留空=全量按用例库各自的分辨率（现为 1080p）、冒烟默认 1080p。
-                         # 渠道有分辨率上限时填它（如锁 720p 的网关填 720p），
-                         # 全量会用该分辨率发请求，兑现下限(宽/高)同步改写；时长/帧率下限不变
   baselines_dir: baselines # 固化值统一输出文件夹：--save-baseline 通过后把固化值写进 <此目录>/baselines.yaml
                          # （键为 渠道/模型，所有 config 共用一份）；生效需人工把数值抄进
                          # 各 config 的 baseline: 字段（工具运行时不读该文件、不自动回填 config）
@@ -39,9 +35,11 @@ models:
       poll_interval_s: 5               # 轮询间隔：提交后每隔几秒查一次任务状态
       max_wait_s: 900                  # 单任务最长等待（15分钟），超时报"轮询超时"判失败；视频生成常需 1-10 分钟
     baseline:                          # 满血基线：判定"参水"的参照值。留空(null)用内置参考值（码率 8000/清晰度 500）。
-                                       # 固化轮(--save-baseline)通过后固化值写入 baselines/baselines.yaml（键 渠道/模型），
+                                       # 固化轮(--save-baseline)固化值写入 baselines/baselines.yaml（键 渠道/模型/分辨率），
                                        # 把数值抄到这里即生效（工具不自动回填）
       bitrate_kbps_ref: null           # 满血码率参考（kbps），码率低=画面被压缩，最常见的偷工手段。例 8000
+      latency_p50_ref: null   # 时延打分满格参考（P50 秒）：稳定性维时延分 = 1 - P50/该值。
+                                # 抄官方固化轮 baselines.yaml 的 latency_p50_ref；留 null 用内置 300s
       sharpness_ref: null              # 满血清晰度参考（抽帧锐度分），清晰度低=画面模糊缩水。例 500
     vlm:                               # 可选：VLM 语义质检（抓"参数足额但内容偷工"）
       enabled: false

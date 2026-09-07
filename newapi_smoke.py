@@ -144,10 +144,9 @@ def main(argv=None) -> int:
                         model=model, api_key=api_key, api=ApiConf(type=api_type))
     auto = target.api.type == "auto"
 
-    # 分辨率优先级：--resolution CLI > config 目标级 > config run 段 > 默认 1080p
+    # 分辨率优先级：--resolution CLI > config 目标级 > 默认 1080p
     res = (args.resolution
            or (target.resolution if target else None)
-           or (cfg.run.resolution if cfg else None)
            or "1080p")
 
     if target.api.type != "mock":
@@ -250,7 +249,7 @@ def main(argv=None) -> int:
         print(f"❌ 无法连接网关或生成失败: {e}", file=sys.stderr)
         return 4
     log(f"任务已提交: {sub.task_id}")
-    url, elapsed, _raw = client.wait_for_video(sub.task_id)
+    url, elapsed, _raw = client.wait_for_video(sub.task_id, log=log)
     log(f"出片完成，耗时 {elapsed:.0f}s，下载中…")
     data = client.download(url)
     out = Path("output") / "smoke"
@@ -317,8 +316,8 @@ def main(argv=None) -> int:
     if res != "1080p":
         print(f"✅ 相对 {res} 请求参数足额（时长/帧率/码率兑现正常）。")
         print(f"   注: 当前测试分辨率 {res}；全量质检默认按 1080p 用例跑，"
-              f"要按 {res} 跑全量请在 config 设 resolution: {res}"
-              "（run 段全局或目标条目），否则 1080p 用例会在提交阶段被拒（不耗额度）。")
+              f"要按 {res} 跑全量请在 config 对应目标设 resolution: {res}"
+              "，否则 1080p 用例会在提交阶段被拒（不耗额度）。")
     else:
         print("✅ 单发参数足额，协议配置正确。可继续全量质检：")
         print(f"   python -m seedance_tester.run --config <你的config> --suite full")
