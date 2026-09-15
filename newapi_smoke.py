@@ -9,7 +9,9 @@
   - --base-url 直连且未指定 --api-type 时默认 auto，按候选顺序提交真实任务探测
     （404 换下一个、不耗额度，命中那条才生成，全程至多 1 次生成）
   - 用 --config 时按 config 的 api.type 提交；若 404 自动回退尝试其余候选
-  - --api-type auto 强制探测；--api-type ark|openai_video|mock 显式指定（不回退）
+    （ark-lytokens 除外：专用协议不自动回退，也不参与自动探测）
+  - --api-type auto 强制探测；--api-type ark|openai_video|mock 指定首选协议
+  - --api-type ark-lytokens 使用 lytokens 专用 Ark 协议（仅 JSON 携参，不发 fps）
   - 命中后打印应回填 config 的 api.type / submit_path（全量质检要求显式固化）
 
 冒烟产出：
@@ -74,8 +76,8 @@ def log(msg: str) -> None:
 def _print_fix_advice(ctype: str, cpath: str) -> None:
     """打印应回填 config 的 api 段写法（全量质检要求显式固化）。"""
     print("💡 请把命中的协议固化进 config（对应渠道条目的 api: 段）：")
-    if ctype == "ark":
-        print("      type: ark                 # submit_path 留空用默认")
+    if ctype in ("ark", "ark-lytokens"):
+        print(f"      type: {ctype}           # submit_path 留空用默认")
     elif cpath == "/videos":
         print("      type: openai_video")
         print("      submit_path: /videos")
@@ -100,7 +102,7 @@ def main(argv=None) -> int:
     ap.add_argument("--base-url", help="覆盖：网关地址（如 https://token.caih.com/v1）")
     ap.add_argument("--key", help="覆盖：API key（也可用环境变量 SEEDANCE_API_KEY）")
     ap.add_argument("--model", help="覆盖/筛选：模型名")
-    ap.add_argument("--api-type", choices=["auto", "ark", "openai_video", "mock"],
+    ap.add_argument("--api-type", choices=["auto", "ark", "ark-lytokens", "openai_video", "mock"],
                     help="协议类型：默认取 config 的 api.type；--base-url 直连默认 auto（自动适配）")
     ap.add_argument("--resolution", choices=list(RES_DIMS),
                     help="单发请求分辨率；默认取 config 的 resolution（目标级 > run 段），"
@@ -123,7 +125,7 @@ def main(argv=None) -> int:
         target = cand[0] if cand else None
     if target is None and not (args.base_url and (args.key or args.model)):
         print("用法：--config <yaml> 或 --base-url ... --key ... [--model ...] "
-              "[--api-type auto|ark|openai_video|mock]", file=sys.stderr)
+              "[--api-type auto|ark|ark-lytokens|openai_video|mock]", file=sys.stderr)
         return 2
 
     api_key = args.key or os.environ.get("SEEDANCE_API_KEY", "") or (target.api_key if target else "")
@@ -203,6 +205,8 @@ def main(argv=None) -> int:
     # ---- 2) 单发生成（协议自动适配在此发生）----
     log(f"步骤 2/3: 单发任务（{res} / 5s / 24fps）并等待出片…")
     params = {"resolution": res, "duration_s": 5, "fps": 24}
+    if target.api.type == "ark-lytokens":
+        log("ark-lytokens：仅发送 JSON 参数，不发送 fps 或追加参数后缀；24fps 为评估期望值，仍以实测核验。")
     client = None
     sub = None
     try:
@@ -227,8 +231,8 @@ def main(argv=None) -> int:
             print(f"⛔ 渠道拒绝 {res} 请求（分辨率上限 {cap}）: {e}")
             print(f"   摸底其余参数可用: {_retry_cmd(args)} --resolution {cap}")
             return 1
-        # 显式指定的类型 404 → 自动回退尝试其余候选
-        if (not auto and e.status == 404 and target.api.type != "mock"
+        # 普通协议 404 → 自动回退；lytokens 专用报文不自动换回通用协议
+        if (not auto and e.status == 404 and target.api.type not in ("mock", "ark-lytokens")
                 and client is not None and hasattr(client, "submit_url")):
             log(f"⚠️  配置的 {target.api.type} 提交路径 404，自动尝试其余候选协议…")
             try:
@@ -273,7 +277,8 @@ def main(argv=None) -> int:
     req_w, req_h = RES_DIMS[res]
     print(f"    分辨率: {meta['width']}×{meta['height']}   （请求 {req_w}×{req_h}）")
     print(f"    时长:   {meta['duration_s']}s        （请求 5s）")
-    print(f"    帧率:   {meta['fps']}fps        （请求 24fps）")
+    fps_ref = "评估期望 24fps，未发送 fps 参数" if target.api.type == "ark-lytokens" else "请求 24fps"
+    print(f"    帧率:   {meta['fps']}fps        （{fps_ref}）")
     print(f"    码率:   {meta['bitrate_kbps']} kbps")
     print(f"    编码:   {meta['codec']} / {meta['pix_fmt']}")
 

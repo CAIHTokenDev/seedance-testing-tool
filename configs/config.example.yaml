@@ -28,6 +28,7 @@ models:
                                        # 优先于 run.resolution；留空用 run 段/用例默认。多渠道混测、
                                        # 各渠道上限不同时用它分别指定
     api:                               # API 接入配置：怎么连这个渠道、怎么等出片
+      # 协议可选：ark | ark-lytokens（lytokens 专用，仅 JSON 携参，不发 fps）| openai_video | mock
       type: ark                        # 协议类型（必填，填错会直接报错）：ark=火山方舟风格(/api/v3/contents/generations/tasks) | openai_video=OpenAI视频风格(/v1/video/generations，submit_path 填 /videos 则用 /v1/videos) | mock=本地合成演练（不花额度）
       submit_path: ""                  # 提交任务的路径，留空用协议默认值（ark: /contents/generations/tasks）；仅当网关改过路径才填
       query_path: ""                   # 查询任务状态的路径，{id} 为任务id占位符；同样留空走默认，路径不标准才填
@@ -54,7 +55,15 @@ models:
   #   model: seedance-2.0
   #   api: { type: openai_video }      # 换渠道时按该渠道的协议填 ark 或 openai_video
 
-  # ---- 示例 3：本地 Mock 演练（不花额度，验证工具链路）----
+  # ---- 示例 3：lytokens 专用 Ark 兼容协议（不发 fps，评估仍按用例期望）----
+  # - channel: lytokens
+  #   base_url: https://llm.lytokens.com/v1
+  #   api_key: ${LYTOKENS_API_KEY}
+  #   model: seedance-2-0
+  #   resolution: 480p
+  #   api: { type: ark-lytokens }       # 路径留空使用 Ark 默认值；不参与 auto 探测
+
+  # ---- 示例 4：本地 Mock 演练（不花额度，验证工具链路）----
   # - channel: demo
   #   api: { type: mock }
   #   mock:

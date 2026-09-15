@@ -173,6 +173,75 @@ def test_ark_body_fields():
           str(b))
 
 
+def test_ark_lytokens_body_fields():
+    """专用协议只改线上报文，不能改写用例的 fps 评估目标。"""
+    print("[ark-lytokens body / polling / scoring]")
+    from unittest.mock import Mock
+    from seedance_tester.client import make_client, ArkLytokensClient, ApiError
+    from seedance_tester.config import _parse_api
+    from seedance_tester import scorer
+
+    check("配置识别 ark-lytokens", _parse_api({"type": "ark-lytokens"}).type == "ark-lytokens")
+    params = {"resolution": "480p", "duration_s": 5, "fps": 24}
+    original = params.copy()
+    prompt = "prompt 中用户原有的 --fps 30 文字应保留"
+    client = make_client(mk_target(8901, "ark-lytokens"))
+    check("独立客户端分发", isinstance(client, ArkLytokensClient))
+    client.session.post = Mock(return_value=Mock(
+        status_code=200, json=lambda: {"id": "video_task_test"}))
+    sub = client.submit(prompt, params)
+    body = client.session.post.call_args.kwargs["json"]
+    check("lytokens 精确 JSON 字段，不带 fps/别名/参数后缀", body == {
+        "model": client.t.model, "content": [{"type": "text", "text": prompt}],
+        "resolution": "480p", "duration": 5, "ratio": "16:9",
+    }, str(body))
+    check("提交不修改调用方参数（仍保留 fps=24）", params == original)
+    check("保留平台任务 ID", sub.task_id == "video_task_test")
+    client.submit("prompt", dict(params, aspect_ratio="9:16"))
+    check("比例显式映射为 ratio",
+          client.session.post.call_args.kwargs["json"]["ratio"] == "9:16")
+
+    for base in ("http://localhost/v1", "http://localhost", "http://localhost/api/v3/"):
+        target = mk_target(8901, "ark-lytokens")
+        target.base_url = base
+        check(f"lytokens Ark 地址规整 {base}", make_client(target).submit_url()
+              == "http://localhost/api/v3/contents/generations/tasks")
+    target.api.submit_path = "/custom/tasks"
+    target.api.query_path = "/custom/tasks/{id}"
+    custom = make_client(target)
+    custom.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {"status": "processing"}))
+    custom.poll(sub.task_id)
+    check("lytokens 自定义提交/查询路径仍可用",
+          custom.submit_url() == "http://localhost/api/v3/custom/tasks"
+          and custom.session.get.call_args.args[0]
+          == "http://localhost/api/v3/custom/tasks/video_task_test")
+
+    client.t.api.poll_interval_s = 0
+    video_url = "http://localhost/video.mp4"
+    usage = {"completion_tokens": 48720}
+    states = [{"status": "queued"}, {"status": "processing"}, {
+        "status": "succeeded", "content": {"video_url": video_url}, "usage": usage,
+    }]
+    client.session.get = Mock(side_effect=[Mock(status_code=200, json=lambda d=d: d) for d in states])
+    url, _, last = client.wait_for_video(sub.task_id)
+    check("queued/processing 继续等待，succeeded 提取视频和 usage",
+          url == video_url and last["usage"] == usage and client.session.get.call_count == 3)
+    check("使用平台 ID 查询 Ark 路径", client.session.get.call_args.args[0]
+          == "http://127.0.0.1:8901/api/v3/contents/generations/tasks/video_task_test")
+    client.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {"status": "failed"}))
+    try:
+        client.wait_for_video(sub.task_id)
+        check("lytokens failed 立即终止", False)
+    except ApiError as e:
+        check("lytokens failed 立即终止", "failed" in str(e))
+
+    req = dict(params, width=864, height=480)
+    meta = {"width": 864, "height": 480, "duration_s": 5, "fps": 24}
+    full = scorer.score_params(meta, req)
+    low = scorer.score_params(dict(meta, fps=20), req)
+    check("不发 fps 仍按 24fps 评分，20fps 仍扣分", full["score"] == 100 and low["score"] < 100)
+
+
 def test_openai_body_fields():
     """OpenAI 视频报文双保险：JSON 显式字段 + prompt 文本后缀（token.caih 只认后缀）。"""
     print("[openai body fields]")
@@ -501,6 +570,13 @@ def test_baseline_flow():
                           save_baseline=True, demo=True)
         check("quick 套件拒绝固化（统一文件不覆盖）",
               central.read_text(encoding="utf-8") == before)
+        out = Path(out_root)
+        check("固化轮不生成 HTML/PDF 报告（包括 quick 误用）",
+              not list(out.glob("*/*.html")) and not list(out.glob("*/*.pdf")))
+        check("固化轮仍保留 result.json", bool(list(out.glob("*/result.json"))))
+        index = _json.loads((out / "index.json").read_text(encoding="utf-8"))
+        check("固化轮索引保留记录但不写无效报告路径",
+              len(index) == 3 and all(row["report"] is None for row in index))
 
         # 工具运行时不读统一文件：重载 config，baseline 仍为空（用内置默认值）
         cfg2 = load_config(str(cfgp))
@@ -569,6 +645,20 @@ def test_resolution_override():
         check("能力维度下限同步改写（不误报降分辨率）",
               r["cases"][0]["capability_score"]["score"] >= 99,
               str(r["cases"][0]["capability_score"]))
+        import json
+        index = json.loads((tdp / "out" / "index.json").read_text(encoding="utf-8"))
+        report = Path(index[-1]["report"])
+        check("普通质检仍生成 HTML，索引指向实际报告", report.is_file())
+        check("普通质检运行目录带分辨率标识",
+              report.parent.name == f"resov__mock-seedance__720p__{r['timestamp']}")
+        expected_res = [{"resolution": "720p", "width": 1280, "height": 720}]
+        saved = json.loads((report.parent / "result.json").read_text(encoding="utf-8"))
+        check("请求分辨率元数据返回并持久化",
+              r["requested_resolutions"] == expected_res
+              and saved["requested_resolutions"] == expected_res)
+        check("逐项明细保留本次请求", r["cases"][0]["request"] == req)
+        check("HTML 正文写明请求分辨率及尺寸",
+              "测试请求分辨率：<b>720p（1280×720）" in report.read_text(encoding="utf-8"))
 
 
 def test_wrong_type(port):
@@ -611,6 +701,7 @@ if __name__ == "__main__":
     test_mock_usage()
     test_url_extraction()
     test_ark_body_fields()
+    test_ark_lytokens_body_fields()
     test_openai_body_fields()
     test_ark_base()
     test_resolution_override()

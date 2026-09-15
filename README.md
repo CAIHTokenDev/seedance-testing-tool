@@ -40,7 +40,7 @@ models:
     resolution: ""                       # 目标级分辨率覆盖（唯一入口）：480p|720p|1080p|1440p|2160p；
                                          # 留空用用例默认 1080p。渠道锁分辨率时在这里指定
     api:
-      type: ark                          # 协议类型（必填）：ark | openai_video | mock
+      type: ark                          # 协议类型（必填）：ark | ark-lytokens | openai_video | mock
       submit_path: ""                    # 留空用默认；openai_video 用 /videos 变体时填 /videos
       query_path: ""
 ```
@@ -53,6 +53,20 @@ models:
 $env:SEEDANCE_API_KEY = "sk-..."
 ```
 
+### lytokens 专用协议
+
+lytokens 使用 `api.type: ark-lytokens`，base_url 可以保留 `https://llm.lytokens.com/v1`，
+`submit_path` / `query_path` 留空即可。工具会使用 `/api/v3/contents/generations/tasks` 创建与查询任务。
+
+- 只以 JSON 发送 `model`、`content`、`resolution`、`duration`、`ratio`（默认 `16:9`），不自动拼接 prompt 参数后缀，不发送网关不接受的 `fps`。
+- 用例里的 fps 仍作为**评估期望值**保留：24fps 是否达标仍检查实测视频，低帧率照常扣分，token 推算仍用实测值。报告中的请求参数在此协议下包含评估期望，并不等同于线上 JSON 报文。
+- **仅显式选择**，不参与 `auto` 探测；选择该协议后，冒烟遇到 404 也不自动回退，避免换回通用报文。
+- 其他渠道仍用原来的 `ark` / `openai_video`，其双形式携参不变。
+
+```powershell
+python newapi_smoke.py --config configs/lytokens/config-lytokens-sd2.0-480.yaml --api-type ark-lytokens
+```
+
 ## 三、执行
 
 ```powershell
@@ -62,11 +76,11 @@ python -m seedance_tester.run --config configs/demo.yaml
 # 1) 冒烟：验 key → 列模型 → 自动适配协议 → 单发 1080p/5s → ffprobe 实测 → token 计费核对
 python newapi_smoke.py --config configs/mychannel.yaml
 #    --base-url 直连默认 auto 自动适配；--config 时按 config 的 api.type 提交，
-#    404 自动回退其余候选并打印应固化的 api.type/submit_path（至多 1 次生成，404 不耗额度）
+#    404 自动回退其余候选并打印应固化的 api.type/submit_path（ark-lytokens 除外）
 #    若单发即不足额（如直接回 720p），直接固定证据，无需全量
 #    token 计费核对（必测）：上报用量 vs 推算值，比值 >1.30 判"明显虚增"并固定证据、退出码 1
 #    渠道若直接拒绝 1080p（如 400 "resolution must be 720p"）→ 打印其分辨率上限；
-#    --resolution 720p 临时摸底；长期适配在 config 设 resolution（目标级或 run 段），
+#    --resolution 720p 临时摸底；长期适配在 config 对应目标设 resolution，
 #    之后冒烟与全量都按该分辨率发请求（全量的兑现下限宽/高同步改写）
 
 # 2) 全量质检（10 用例 14 次运行，约 20-40 分钟，约 14 次生成额度）
@@ -87,13 +101,25 @@ python -m seedance_tester.run --config configs/mychannel.yaml --suite quick
 
 ```
 output/
-├── index.json                                        # 跨渠道/跨轮次汇总索引
-└── caih__doubao-seedance-2-5-260628__20260903_1530/  # 每目标每轮一个文件夹
-    ├── seedance_quality_report_caih_20260903_1530.html  # ⭐ 自包含报告（直接转发）
-    ├── result.json                                     # 机器可读原始数据
-    ├── videos/*.mp4                                    # 回传视频原件（物证）
-    └── frames/                                         # 抽帧图
+├── index.json                                             # 跨渠道/跨轮次汇总索引
+└── caih__doubao-seedance-2-5-260628__720p__20260903_153000/
+    ├── seedance_quality_report_caih_20260903_153000.html      # 自包含 HTML
+    ├── seedance_quality_report_caih_720p_20260903_153000.pdf  # 深色 A4 PDF
+    ├── result.json                                          # 机器可读原始数据
+    ├── videos/*.mp4                                         # 回传视频原件（物证）
+    └── frames/                                              # 抽帧图
 ```
+
+普通 quick/full 评估同时生成 HTML 和 PDF。两者正文均标明**测试请求分辨率及宽高**，逐项明细区分请求与实测；混合分辨率用例会列出全部请求档位。PDF 等待图片和字体就绪后打印，保留每用例前 4 张缩略图；源图缺失会显示提示，不会静默省略。旧 `result.json` 可从 `runs[].request` 恢复请求分辨率，无记录则标未知。
+
+PDF 为可选功能，首次安装（与运行工具使用同一 Python 环境）：
+
+```powershell
+python -m pip install playwright
+python -m playwright install chromium
+```
+
+未安装依赖或转换失败时保留 HTML 并提示，不中断测试。**基线固化运行不生成 HTML/PDF**，仅保存测试结果、基线数据和按配置保留的视频/抽帧；索引的 `report` 为 `null`。
 
 报告含：总分+判定、五维雷达、**异常降级清单**（每条固定「用例+轮次+请求参数+实测返回」，如"请求 1920×1080/10s，实际 1280×720/5.0s/20fps/1460kbps"，供应商无法抵赖）、**token 计费核对**（每次生成的上报/推算/比值）、逐项明细+抽帧、处置建议。
 
@@ -117,7 +143,7 @@ python -m seedance_tester.run --config configs/caih.yaml --suite full --save-bas
 # 跑完这一轮（10 次生成），固化值自动写入 baselines/baselines.yaml
 ```
 
-**两个终端同时固化可以**（比如同平台的两个模型各开一个终端跑各自 config）：固化值按 `渠道/模型/分辨率` 为键写入统一文件，读改写整段有文件锁串行化，并发不会互相覆盖丢条目；各自的结果文件夹/报告也按 `渠道__模型__时间戳` 独立命名不冲突。注意同平台并发会叠加请求频率，火山方舟有 QPS/并发额度限制——如果两个终端同时提交后频繁出现限流报错，改为先后跑更稳。
+**两个终端同时固化可以**（比如同平台的两个模型各开一个终端跑各自 config）：固化值按 `渠道/模型/分辨率` 为键写入统一文件，读改写整段有文件锁串行化，并发不会互相覆盖丢条目；各自的结果文件夹按 `渠道__模型__分辨率__时间戳` 独立命名，固化轮不生成 HTML/PDF 报告。注意同平台并发会叠加请求频率，火山方舟有 QPS/并发额度限制——如果两个终端同时提交后频繁出现限流报错，改为先后跑更稳。
 
 ### 2. 生成：固化值统一写入一个文件（所有 config 共用）
 
@@ -181,7 +207,7 @@ baselines:
 ```
 seedance_tester/          # 核心包
   config.py               # 配置加载（${ENV_VAR} 占位、models 列表、api.type 校验）
-  client.py               # Ark / OpenAI 视频 / Mock 三种客户端 + 冒烟自动适配
+  client.py               # Ark / Ark-lytokens / OpenAI 视频 / Mock 四种客户端 + 冒烟自动适配
   billing.py              # token 计费核对（上报 vs 推算，虚增判定）
   synth.py                # 本地合成视频（demo 用）
   analyzer.py             # ffprobe 元数据核验 + 抽帧质量指标
@@ -198,7 +224,7 @@ _test/                    # 离线回归测试（本地 mock 网关，可随时�
 ## 八、注意事项
 
 - **额度**：每个目标 full 一轮约 14 次 1080p/10s 生成（10 用例 + 前 2 用例各重复 3 轮测混池）；固化轮（`--save-baseline`）自动跳过重复、仅 10 次。跑前确认余额（全量运行前工具会提示确认）。
-- **协议差异**：new-api 各部署视频路径不统一。**冒烟自动适配**：`--base-url` 直连默认 `--api-type auto`，按候选顺序真实提交探测（`/v1/video/generations` → `/v1/videos` → ark `/api/v3/contents/generations/tasks`），404 换下一个不耗额度，命中后打印回填写法；用 `--config` 时若配置的 type 提交 404 也会自动回退。**全量质检要求 config 显式固化** `api.type`（`ark`｜`openai_video`（网关用 `/v1/videos` 时加 `submit_path: /videos`）｜`mock`），不支持 auto。实测案例（vshiai）：其 `/api/v3` ark 路由是残缺兼容层（文本后缀参数传不进去、又拒绝 JSON 字段），真实接口是 `/v1/video/generations`（`openai_video`）——ark 提交屡屡 400 时先用 auto/openai_video 试。
-- **基线公信力**：`--save-baseline` 一次 full 固化轮（10 次生成）即固化，无分数门槛——固化的是渠道该轮实测均值，自己核对报告确认这轮可信再固化；固化值写入统一文件 `baselines/baselines.yaml`（键 渠道/模型/分辨率），由人工抄进 config 的 `baseline:` 后生效，机制详见第五节；该文件不含 key，可单独留存或共享给同事。
+- **协议差异**：new-api 各部署视频路径不统一。**冒烟自动适配**：`--base-url` 直连默认 `--api-type auto`，按候选顺序真实提交探测（`/v1/video/generations` → `/v1/videos` → ark `/api/v3/contents/generations/tasks`），404 换下一个不耗额度，命中后打印回填写法；用 `--config` 时若配置的 type 提交 404 也会自动回退（`ark-lytokens` 除外）。**全量质检要求 config 显式固化** `api.type`（`ark`｜`ark-lytokens`（专用协议，不参与 auto）｜`openai_video`（网关用 `/v1/videos` 时加 `submit_path: /videos`）｜`mock`），不支持 auto。实测案例（vshiai）：其 `/api/v3` ark 路由是残缺兼容层（文本后缀参数传不进去、又拒绝 JSON 字段），真实接口是 `/v1/video/generations`（`openai_video`）——ark 提交屡屡 400 时先用 auto/openai_video 试。
+- **基线公信力**：`--save-baseline` 一次 full 固化轮（10 次生成）即固化，无分数门槛——固化的是渠道该轮实测均值，自己核对 `result.json` 和视频/抽帧确认这轮可信，再采用固化值；固化值写入统一文件 `baselines/baselines.yaml`（键 渠道/模型/分辨率），由人工抄进 config 的 `baseline:` 后生效，机制详见第五节；该文件不含 key，可单独留存或共享给同事。
 - **时延边界**：时延受网络与排队影响，单日时延异常不单独定参水，需结合参数与指纹维度。
 - **安全**：API key 只经环境变量或本地 config（建议 gitignore `configs/`）使用，绝不写入源码、报告或 result.json。

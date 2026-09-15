@@ -1,12 +1,16 @@
 """离线测试 newapi_smoke.py 全流程：本地 mock 网关 + 冒烟脚本子进程。
 
-覆盖六种场景：
+覆盖十种场景：
   1) 显式 --api-type ark（ark 网关）
   2) --base-url 直连不指定 type → 默认 auto 自动适配（openai 网关）
   3) 显式 --api-type ark 但网关是 openai → 404 自动回退其余候选
   4) 渠道只收 720p（400 invalid_resolution）→ 打印上限 + 摸底命令
   5) --resolution 720p 重试 → 相对请求足额，并提示渠道上限
   6) config 目标级 resolution: 720p → 冒烟不传 --resolution 也按 720p 请求
+  7) 显式 --api-type ark-lytokens → 严格 JSON 报文，平台 ID 轮询与实测
+  8) config 选择 ark-lytokens → 正常生成和评估
+  9) 严格 lytokens 网关不通过 auto 隐式移除 fps
+  10) ark-lytokens 遇到 404 不自动回退
 """
 import os
 import socket
@@ -148,7 +152,53 @@ def main():
             if os.path.exists(cfgp):
                 os.remove(cfgp)
 
-        sys.exit(0 if (ok1 and ok2 and ok3 and ok4 and ok5 and ok6) else 1)
+        # 网关 4：lytokens 严格报文，只能显式选择专用协议
+        procs.append(subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", "8913"],
+            env=dict(os.environ, MOCK_MODE="lytokens"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+        assert wait_port(8913), "lytokens gateway not up"
+        lyargs = ["--base-url", "http://127.0.0.1:8913/v1",
+                  "--key", "sk-test", "--model", "doubao-seedance-2-5-260628"]
+        r7 = run_smoke(lyargs + ["--api-type", "ark-lytokens"])
+        ok7 = report("explicit ark-lytokens", (r7.stdout or "") + (r7.stderr or ""), [
+            ("新协议类型打印", "协议类型: ark-lytokens" in r7.stdout),
+            ("使用 Ark 路径", "提交路径: /contents/generations/tasks" in r7.stdout),
+            ("平台任务 ID", "任务已提交: video_task_" in r7.stdout),
+            ("帧率标注为评估期望", "评估期望 24fps，未发送 fps 参数" in r7.stdout),
+            ("严格网关接受报文，轮询出片并实测通过", "单发参数足额" in r7.stdout),
+        ]) and r7.returncode == 0
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cfgp = os.path.join(tmp, "lytokens.yaml")
+            with open(cfgp, "w", encoding="utf-8") as f:
+                f.write("models:\n- channel: lytokens\n"
+                        "  base_url: http://127.0.0.1:8913/v1\n"
+                        "  api_key: sk-test\n  model: doubao-seedance-2-5-260628\n"
+                        "  resolution: 1080p\n"
+                        "  api: {type: ark-lytokens, poll_interval_s: 1}\n")
+            r8 = run_smoke(["--config", cfgp])
+        ok8 = report("config ark-lytokens", (r8.stdout or "") + (r8.stderr or ""), [
+            ("配置识别新协议", "协议类型: ark-lytokens" in r8.stdout),
+            ("参数足额通过", "单发参数足额" in r8.stdout),
+        ]) and r8.returncode == 0
+
+        r9 = run_smoke(lyargs)
+        ok9 = report("auto never drops fps for lytokens", (r9.stdout or "") + (r9.stderr or ""), [
+            ("通用 Ark 报文仍被严格网关拒绝", "video_parameter_not_supported" in r9.stderr),
+            ("不自动切到专用协议", "任务已提交" not in r9.stdout),
+        ]) and r9.returncode == 4
+
+        r10 = run_smoke(["--base-url", "http://127.0.0.1:8911/v1",
+                         "--key", "sk-test", "--model", "doubao-seedance-2-5-260628",
+                         "--api-type", "ark-lytokens"])
+        ok10 = report("ark-lytokens 404 without fallback", (r10.stdout or "") + (r10.stderr or ""), [
+            ("404 明确失败", "404" in r10.stderr),
+            ("不回退到通用协议", "自动尝试" not in r10.stdout and "任务已提交" not in r10.stdout),
+        ]) and r10.returncode == 4
+
+        sys.exit(0 if all((ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10)) else 1)
     finally:
         for p in procs:
             p.kill()

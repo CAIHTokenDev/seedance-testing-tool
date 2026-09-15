@@ -1,7 +1,8 @@
-"""API 适配层：Ark / OpenAI 视频 / Mock 三种客户端 + 冒烟自动适配。
+"""API 适配层：Ark / Ark-lytokens / OpenAI 视频 / Mock 四种客户端 + 冒烟自动适配。
 
 协议类型由 config 的 api.type 显式指定（不自动探测，填错直接报错）：
   ark          → POST {base 去掉 /v1 换 /api/v3}/contents/generations/tasks
+  ark-lytokens → 同 ark 路径，但严格字段白名单：不发 fps、不带文本后缀
   openai_video → POST {base}/video/generations（submit_path 含 videos 则用 /videos）
   mock         → 本地合成（demo）
 
@@ -189,8 +190,7 @@ class ArkClient(BaseClient):
     def submit_url(self) -> str:
         return _join(self.ark_base, self.submit_path)
 
-    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
-        url = self.submit_url()
+    def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
         # Ark 官方约定：参数以文本后缀传递（--resolution 1080p --duration 10 --fps 24）。
         # 部分中转网关不解析后缀、只读顶层 JSON 字段，故两路都带（标准 Ark 忽略未知字段）。
         suffix = _param_suffix(params)
@@ -204,7 +204,12 @@ class ArkClient(BaseClient):
             body["duration"] = int(params["duration_s"])
         if params.get("fps"):
             body["fps"] = int(params["fps"])
-        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
+        return body
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        url = self.submit_url()
+        r = self.session.post(url, json=self._build_body(prompt, params),
+                              timeout=self.t.api.timeout_s)
         if r.status_code not in (200, 201, 202):
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
             raise ApiError(f"Ark 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
@@ -230,6 +235,27 @@ class ArkClient(BaseClient):
         )
         return {"status": status, "video_url": video_url,
                 "usage": _extract_usage(data), "raw": data}
+
+
+class ArkLytokensClient(ArkClient):
+    """lytokens 的 Ark 兼容入口：仅 JSON 携参，不发送 fps 或追加文本后缀。
+
+    fps 留在调用方参数中作为评估期望值；网关输出帧率仍需实测验证。
+    路径、任务 ID、状态、视频 URL 和 usage 解析复用 Ark 客户端。
+    默认显式发送 16:9，与评估使用的分辨率宽高表一致。
+    """
+
+    def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "model": self.t.model,
+            "content": [{"type": "text", "text": prompt}],
+            "ratio": params.get("aspect_ratio") or "16:9",
+        }
+        if params.get("resolution"):
+            body["resolution"] = params["resolution"]
+        if params.get("duration_s"):
+            body["duration"] = int(params["duration_s"])
+        return body
 
 
 class OpenAIVideoClient(BaseClient):
@@ -375,6 +401,7 @@ class MockClient(BaseClient):
 TYPE_HINT = (
     "协议类型/路径可能填错。可选：\n"
     "  api.type: ark           → 火山方舟风格  POST <base>/../api/v3/contents/generations/tasks\n"
+    "  api.type: ark-lytokens  → lytokens Ark 兼容（同 Ark 路径，仅 JSON 携参，不发 fps）\n"
     "  api.type: openai_video  → OpenAI 风格   POST <base>/video/generations（或 submit_path: /videos）\n"
     "  api.type: mock          → 本地合成演练\n"
     "不确定填什么：python newapi_smoke.py --api-type auto（自动适配并打印应固化的写法）。"
@@ -382,10 +409,12 @@ TYPE_HINT = (
 
 
 def make_client(target: Target) -> BaseClient:
-    """按 target.api.type 构造客户端。type 必填：ark | openai_video | mock。"""
+    """按 target.api.type 构造客户端。type 必填：ark | ark-lytokens | openai_video | mock。"""
     t = (target.api.type or "").strip().lower()
     if t == "ark":
         return ArkClient(target)
+    if t == "ark-lytokens":
+        return ArkLytokensClient(target)
     if t in ("openai_video", "openai-video", "openai"):
         # submit_path 含 videos 则用 /videos 变体，默认 /video/generations
         v = "videos" if "videos" in (target.api.submit_path or "") else "video/generations"
@@ -393,14 +422,17 @@ def make_client(target: Target) -> BaseClient:
     if t == "mock":
         return MockClient(target)
     raise ValueError(
-        f"api.type 填写无效: {target.api.type!r}。必须为 ark | openai_video | mock。\n{TYPE_HINT}"
+        f"api.type 填写无效: {target.api.type!r}。必须为 ark | ark-lytokens | openai_video | mock。\n{TYPE_HINT}"
     )
 
 
 # --- 冒烟自动适配（仅 newapi_smoke.py 使用；全量质检仍要求 config 显式固化 type）---
 
 def _candidate_specs():
-    """候选协议与尝试顺序：OpenAI 风格在前（New API 网关以 OpenAI 兼容为主）。"""
+    """候选协议与尝试顺序：OpenAI 风格在前（New API 网关以 OpenAI 兼容为主）。
+
+    ark-lytokens 只允许显式选择，避免自动探测时静默移除其他渠道的 fps 参数。
+    """
     return [
         ("openai_video", "video/generations"),
         ("openai_video", "videos"),

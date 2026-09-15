@@ -2,6 +2,8 @@
 
 用法：python _test/mock_gateway.py [port]
   - 默认模式：Ark 路径可用（detect_client 应命中 ark）
+  - 环境变量 MOCK_MODE=lytokens：Ark 路径，仅接受 JSON 参数，不接受 fps/文本后缀；
+    任务状态 queued → processing → succeeded，返回 video_task_* 平台 ID。
   - 环境变量 MOCK_MODE=openai：Ark 404，/v1/video/generations 可用
   - 环境变量 MOCK_MODE=videos：Ark 与 video/generations 404，/v1/videos 可用
   - 环境变量 MOCK_MODE=cap720：Ark 路径可用但只收 720p（400 invalid_resolution，
@@ -91,9 +93,13 @@ class H(BaseHTTPRequestHandler):
                     "content": {"video_url": f"http://127.0.0.1:{self.server.server_port}/video.mp4"},
                     "usage": {"completion_tokens": tokens, "total_tokens": tokens},
                 }).encode())
+            elif MODE == "lytokens" and not t.get("queued"):
+                t["queued"] = True
+                self._send(200, json.dumps({"id": tid, "status": "queued"}).encode())
             else:
                 t["done"] = True
-                self._send(200, json.dumps({"id": tid, "status": "running"}).encode())
+                status = "processing" if MODE == "lytokens" else "running"
+                self._send(200, json.dumps({"id": tid, "status": status}).encode())
         elif p.startswith("/v1/video/generations/") and MODE in ("openai", "suffix"):
             tid = p.rsplit("/", 1)[-1]
             t = TASKS.get(tid, {})
@@ -152,6 +158,19 @@ class H(BaseHTTPRequestHandler):
             return
         if p == "/api/v3/contents/generations/tasks" and MODE == "ark":
             tid = f"cgt-{len(TASKS)+1:04d}"
+            TASKS[tid] = {}
+            self._send(200, json.dumps({"id": tid}).encode())
+        elif p == "/api/v3/contents/generations/tasks" and MODE == "lytokens":
+            body = json.loads(raw or b"{}")
+            text = (body.get("content") or [{}])[0].get("text", "")
+            expected = {"model", "content", "resolution", "duration", "ratio"}
+            if set(body) != expected or re.search(r"--(fps|duration|resolution|ratio)\b", text):
+                self._send(400, json.dumps({"error": {
+                    "code": "video_parameter_not_supported",
+                    "message": "lytokens requires JSON-only fields without fps or parameter suffixes",
+                }}).encode())
+                return
+            tid = f"video_task_{len(TASKS)+1:04d}"
             TASKS[tid] = {}
             self._send(200, json.dumps({"id": tid}).encode())
         elif p == "/api/v3/contents/generations/tasks" and MODE == "cap720":

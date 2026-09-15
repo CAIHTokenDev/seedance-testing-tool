@@ -7,7 +7,7 @@
 
 流程（每个目标）：
     加载指纹用例 → 串行提交任务并等待出片 → 下载 → ffprobe+抽帧分析 → 五维评分
-    → HTML 报告 + result.json → 追加 output/index.json
+    → result.json + HTML/PDF 报告（固化轮不生成报告）→ 追加 output/index.json
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import datetime as _dt
 import json
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -28,7 +29,7 @@ from . import billing
 from .analyzer import analyze_video, ProbeError, require_ffprobe
 from .client import BaseClient, make_client, ApiError
 from .config import Config, Target, load_config, RESOLUTIONS
-from .report import render_report
+from .report import render_report, html_to_pdf, collect_resolutions
 from . import scorer
 
 
@@ -63,7 +64,11 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
     """测试单个目标，返回该目标的汇总 result dict（同时已写盘）。"""
     stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_root = Path(cfg.run.output_root)
-    run_dir = out_root / f"{target.slug}__{stamp}"
+    # 目录名带分辨率标识：同一渠道模型不同分辨率的运行一眼可辨（如 token-caih__model__720p__…）。
+    # 未设置覆盖时用用例默认 1080p；段名需路径安全，套 clean 逻辑由 slug 保证不了，这里单独清洗。
+    res_label = target.resolution or "1080p"
+    res_safe = re.sub(r"[^A-Za-z0-9._-]+", "-", res_label).strip("-") or "x"
+    run_dir = out_root / f"{target.slug}__{res_safe}__{stamp}"
     videos_dir = run_dir / "videos"
     frames_dir = run_dir / "frames"
     videos_dir.mkdir(parents=True, exist_ok=True)
@@ -203,6 +208,7 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
                 case_results.append({
                     "name": name, "round": rnd,
                     "prompt": case.get("prompt", ""),
+                    "request": dict(req),
                     "score": per_score,
                     "meta": meta,
                     "params_score": p, "capability_score": cap, "quality_score": q,
@@ -261,6 +267,7 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
         "protocol": proto_label,
         "timestamp": stamp,
         "suite": suite,
+        "requested_resolutions": collect_resolutions(r["request"] for r in run_records),
         "total": agg["total"],
         "verdict": agg["verdict"],
         "dimensions": agg["dimensions"],
@@ -277,9 +284,18 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
     (run_dir / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    report_html = render_report(result, frames_base=str(run_dir / "frames"))
-    rp = run_dir / f"seedance_quality_report_{target.channel}_{stamp}.html"
-    rp.write_text(report_html, encoding="utf-8")
+    # 固化轮只保留测试结果和基线数据，不生成 HTML/PDF 报告。
+    rp = None
+    if not save_baseline:
+        report_html = render_report(result, frames_base=str(run_dir / "frames"))
+        rp = run_dir / f"seedance_quality_report_{target.channel}_{stamp}.html"
+        rp.write_text(report_html, encoding="utf-8")
+        pp = run_dir / f"seedance_quality_report_{target.channel}_{res_safe}_{stamp}.pdf"
+        if html_to_pdf(rp, pp):
+            log(f"    PDF: {pp}")
+        else:
+            log("    ⚠️  PDF 未生成（转换失败或缺少 playwright / Chromium），已回退只留 HTML。"
+                "安装: python -m pip install playwright；python -m playwright install chromium")
 
     # 基线固化（full 套件、每用例 1 次即固化；无分数门槛。固化值写统一文件，人工抄进 config 生效）
     if save_baseline:
@@ -312,7 +328,7 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
                 log(f"⚠️  统一基线文件写入失败（{e}），"
                     "请按 baseline.json 的值手动填进 config 的 baseline: 字段。")
 
-    _append_index(cfg, target, stamp, agg, run_dir)
+    _append_index(cfg, target, stamp, agg, rp)
 
     log(f"🏁 {target.channel}/{target.model}: 总分 {agg['total']} → {agg['verdict']}")
     if token_audit["verdict"] == "unknown":
@@ -323,7 +339,8 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
             token_audit["verdict"]]
         log(f"   计费核对: token 比值 平均 {token_audit['avg_ratio']} / "
             f"最大 {token_audit['max_ratio']} {mark}")
-    log(f"   报告: {rp}")
+    if rp is not None:
+        log(f"   报告: {rp}")
     return result
 
 
@@ -381,6 +398,7 @@ def _write_failed(target: Target, stamp: str, run_dir: Path,
     result = {
         "channel": target.channel, "model": target.model, "timestamp": stamp,
         "total": 0.0, "verdict": "明显参水", "error": err,
+        "requested_resolutions": collect_resolutions([{"resolution": target.resolution}]),
         "dimensions": {}, "weights": scorer.WEIGHTS, "anomalies": [],
         "cases": [], "runs": [], "stability": {}, "consistency": {},
     }
@@ -391,8 +409,8 @@ def _write_failed(target: Target, stamp: str, run_dir: Path,
 
 
 def _append_index(cfg: Config, target: Target, stamp: str, agg: Dict[str, Any],
-                  run_dir: Path) -> None:
-    """追加本轮汇总到 index.json。多终端并发跑不同模型时加文件锁串行写，避免整文件互相覆盖。"""
+                  report_path: Optional[Path]) -> None:
+    """追加本轮汇总到 index.json（固化轮 report 为 null）。多终端并发时加文件锁串行写。"""
     import filelock
     idx_path = Path(cfg.run.output_root) / "index.json"
     with filelock.FileLock(str(idx_path) + ".lock", timeout=120):
@@ -405,7 +423,7 @@ def _append_index(cfg: Config, target: Target, stamp: str, agg: Dict[str, Any],
         rows.append({
             "channel": target.channel, "model": target.model, "timestamp": stamp,
             "total": agg["total"], "verdict": agg["verdict"],
-            "report": str(run_dir / f"seedance_quality_report_{target.channel}_{stamp}.html"),
+            "report": str(report_path) if report_path is not None else None,
         })
         idx_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2),
                             encoding="utf-8")
@@ -417,7 +435,7 @@ def main(argv=None) -> int:
     ap.add_argument("--suite", choices=["quick", "full"], help="覆盖套件（默认取 config）")
     ap.add_argument("--save-baseline", action="store_true",
                     help="固化满血基线（full 套件每用例跑 1 次即固化，无分数门槛；"
-                         "固化值写入 baselines/baselines.yaml，"
+                         "固化值写入 baselines/baselines.yaml，不生成 HTML/PDF 报告；"
                          "人工抄进 config 的 baseline: 字段后生效，工具不自动回填 config）")
     ap.add_argument("--demo", action="store_true", help="本地合成演练（不花额度）")
     ap.add_argument("--only", help="只测 models 列表中 model 名匹配此值的第一个目标")

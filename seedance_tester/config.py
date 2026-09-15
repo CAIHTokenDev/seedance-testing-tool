@@ -47,7 +47,7 @@ def _expand_env(value: Any) -> Any:
 
 @dataclass
 class ApiConf:
-    type: str = "ark"           # ark | openai_video | mock（必填，不自动探测）
+    type: str = "ark"           # ark | ark-lytokens | openai_video | mock（必填，不自动探测）
     submit_path: str = ""
     query_path: str = ""
     timeout_s: int = 60
@@ -118,11 +118,12 @@ def _parse_api(d: Dict[str, Any]) -> ApiConf:
     t = str(d.get("type", "") or "").strip().lower()
     if t in ("openai", "openai-video"):
         t = "openai_video"
-    valid = ("ark", "openai_video", "mock")
+    valid = ("ark", "ark-lytokens", "openai_video", "mock")
     if t not in valid:
         raise ValueError(
             f"api.type 必填且必须为 {' | '.join(valid)}（当前: {d.get('type')!r}）。"
             "\n  ark          → 火山方舟风格 /api/v3/contents/generations/tasks"
+            "\n  ark-lytokens → lytokens Ark 兼容（同 Ark 路径，仅 JSON 携参，不发 fps）"
             "\n  openai_video → OpenAI 风格 /v1/video/generations（或 submit_path 用 /videos）"
             "\n  mock         → 本地合成演练"
             "\n不确定填什么：先跑 python newapi_smoke.py --api-type auto 自动适配，"

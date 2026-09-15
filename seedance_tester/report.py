@@ -6,8 +6,41 @@ from __future__ import annotations
 
 import base64
 import html
+import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
+
+from .config import RESOLUTIONS
+
+
+def collect_resolutions(requests: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """汇总请求分辨率；旧结果仅有请求宽高时按已知档位匹配，不使用实测尺寸。"""
+    resolutions = []
+    for req in requests:
+        res = str(req.get("resolution") or "").lower()
+        rw, rh = RESOLUTIONS.get(res, (None, None))
+        width, height = req.get("width") or rw, req.get("height") or rh
+        if not res:
+            res = next((name for name, size in RESOLUTIONS.items()
+                        if size == (width, height)), "")
+        if not res and not (width and height):
+            continue
+        item = {"resolution": res, "width": width, "height": height}
+        if item not in resolutions:
+            resolutions.append(item)
+    return resolutions
+
+
+def _resolution_text(resolutions: List[Dict[str, Any]]) -> str:
+    labels = []
+    for res in resolutions:
+        label = res["resolution"] or "未知档位"
+        if res["width"] and res["height"]:
+            label += f"（{res['width']}×{res['height']}）"
+        labels.append(label)
+    if not labels:
+        return "未知（未记录请求分辨率）"
+    return ("混合：" if len(labels) > 1 else "") + " / ".join(labels)
 
 
 def _esc(s: Any) -> str:
@@ -19,16 +52,16 @@ def _img_b64(path: str, max_w: int = 360, quality: int = 78) -> Optional[str]:
     try:
         import io
         from PIL import Image
-        img = Image.open(path)
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        if img.width > max_w:
-            h = round(img.height * max_w / img.width)
-            img = img.resize((max_w, h), Image.LANCZOS)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality)
+        with Image.open(path) as source:
+            img = source.convert("RGB") if source.mode not in ("RGB", "L") else source
+            if img.width > max_w:
+                h = round(img.height * max_w / img.width)
+                img = img.resize((max_w, h), Image.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality)
         return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
+    except Exception as e:
+        logging.getLogger(__name__).warning("抽帧无法读取: %s (%s)", path, type(e).__name__)
         return None
 
 
@@ -109,6 +142,13 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
     stability = result.get("stability", {})
     consistency = result.get("consistency", {})
     token_audit = result.get("token_audit") or {}
+    runs = result.get("runs", [])
+    resolutions = (collect_resolutions(result.get("requested_resolutions") or [])
+                   or collect_resolutions(r.get("request") or {} for r in runs)
+                   or collect_resolutions(c.get("request") or {} for c in cases))
+    resolution = _esc(_resolution_text(resolutions))
+    if result.get("error") and not runs:
+        resolution += "（未执行）"
 
     vc = _verdict_color(verdict)
     radar = _radar_svg(dims, weights)
@@ -223,10 +263,19 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
     case_cards = ""
     for c in cases:
         frames_html = ""
-        for f in c.get("frames", [])[:4]:
+        for fi, f in enumerate(c.get("frames", [])[:4], 1):
             src = _img_b64(str(Path(frames_base) / f)) if frames_base else None
+            label = _esc(f"{c.get('name')} 第{c.get('round')}轮 第{fi}帧")
             if src:
-                frames_html += f'<img src="{src}" alt="frame" loading="lazy"/>'
+                frames_html += f'<img src="{src}" alt="{label}" loading="eager"/>'
+            else:
+                frames_html += f'<span class="frame-missing">{label}：图片缺失或无法读取</span>'
+        if not frames_html:
+            frames_html = '<span class="frame-missing">未保存抽帧</span>'
+        case_requests = ([c["request"]] if c.get("request") else
+                         [r.get("request") or {} for r in runs
+                          if r.get("case") == c.get("name") and r.get("round") == c.get("round")])
+        case_resolution = _esc(_resolution_text(collect_resolutions(case_requests)))
         meta = c.get("meta", {})
         meta_str = (f"{meta.get('width')}×{meta.get('height')} / "
                     f"{meta.get('duration_s')}s / {meta.get('fps')}fps / "
@@ -250,7 +299,7 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
             </div>
             <div class="case-score">{_esc(c.get('score'))}</div>
           </div>
-          <div class="meta mono">{_esc(meta_str)}</div>
+          <div class="meta mono">请求分辨率：{case_resolution}<br/>实测：{_esc(meta_str)}</div>
           <div class="case-note">{score_note}</div>
           <div class="frames">{frames_html}</div>
         </div>"""
@@ -260,7 +309,7 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>质检报告 · {ch}</title>
+<title>质检报告 · {ch} · {resolution}</title>
 <style>
 :root{{--bg:#0b1020;--panel:#131a2e;--panel2:#0f1526;--line:#22304f;--txt:#e6ecf7;--mut:#8ea0c9;--acc:#6ea8fe;}}
 *{{box-sizing:border-box}}
@@ -269,7 +318,7 @@ body{{margin:0;background:var(--bg);color:var(--txt);font:14px/1.6 -apple-system
 h1{{font-size:22px;margin:0 0 4px}}
 .sub{{color:var(--mut);margin-bottom:20px}}
 .grid{{display:grid;grid-template-columns:340px 1fr;gap:20px;align-items:start}}
-@media(max-width:820px){{.grid{{grid-template-columns:1fr}}}}
+@media screen and (max-width:820px){{.grid{{grid-template-columns:1fr}}}}
 .panel{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}}
 .score-big{{font-size:56px;font-weight:800;line-height:1;color:{vc}}}
 .verdict{{display:inline-block;margin-top:8px;padding:4px 12px;border-radius:999px;background:{vc}22;color:{vc};border:1px solid {vc}55;font-weight:600}}
@@ -299,10 +348,35 @@ th{{color:var(--mut);font-weight:600}}
 .frames img{{width:150px;border-radius:8px;border:1px solid var(--line)}}
 .advice{{background:var(--panel2);border-left:3px solid {vc};padding:12px 14px;border-radius:8px;color:#dbe4f7}}
 footer{{color:var(--mut);font-size:12px;margin-top:30px;text-align:center}}
+.frame-missing{{color:var(--mut);font-size:12px}}
+@page{{size:A4;margin:0}}
+@media print{{
+  html,body{{background:var(--bg);print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+  body{{font-size:13px}}
+  .wrap{{width:100%;max-width:none;margin:0;padding:8mm 6mm;box-decoration-break:clone;-webkit-box-decoration-break:clone}}
+  .grid{{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;break-inside:avoid}}
+  .grid>.panel{{min-width:0;padding:12px}}
+  .grid svg{{display:block;width:100%;max-width:320px;height:auto}}
+  .panel,.card{{box-decoration-break:clone;-webkit-box-decoration-break:clone}}
+  .card,.frames,.dim,tr,img{{break-inside:avoid}}
+  h1,h2,.case-title{{break-after:avoid}}
+  .kv{{gap:12px}}
+  .kv>span{{flex:0 0 30%}}
+  .kv>b{{min-width:0;overflow-wrap:anywhere}}
+  .card-head>div:first-child{{min-width:0}}
+  .case-prompt,.meta,.sub{{overflow-wrap:anywhere}}
+  .case-score{{flex-shrink:0}}
+  table{{table-layout:fixed}}
+  thead{{display:table-header-group}}
+  th,td{{overflow-wrap:anywhere}}
+  .frames{{flex-wrap:nowrap;align-items:flex-start}}
+  .frames img{{width:calc((100% - 24px)/4);height:auto}}
+}}
 </style></head>
 <body><div class="wrap">
   <h1>质检报告</h1>
-  <div class="sub">渠道 <b>{ch}</b> · 模型 <span class="mono">{model}</span> · {ts}</div>
+  <div class="sub">渠道 <b>{ch}</b> · 模型 <span class="mono">{model}</span> · {ts}<br/>
+    测试请求分辨率：<b>{resolution}</b></div>
 
   <div class="grid">
     <div class="panel" style="text-align:center">
@@ -338,6 +412,60 @@ footer{{color:var(--mut);font-size:12px;margin-top:30px;text-align:center}}
 
   <footer>本报告由 Seedance 满血质检工具自动生成 · 数据以 ffprobe 实测为准 · 不含 API 密钥</footer>
 </div></body></html>"""
+
+
+def html_to_pdf(html_path, pdf_path) -> bool:
+    """图片/字体就绪后打印深色 A4 PDF；转换失败返回 False，调用方保留 HTML。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(timeout=30000)
+            try:
+                page = browser.new_page()
+                page.emulate_media(media="print")
+                page.goto(Path(html_path).resolve().as_uri(),
+                          wait_until="domcontentloaded", timeout=30000)
+                # 兼容旧报告中的 lazy 图：打印不会滚动页面，必须主动加载并等待解码。
+                page.evaluate("""async (timeoutMs) => {
+                    let timer;
+                    const ready = async () => {
+                        const images = Array.from(document.images);
+                        for (const img of images) img.loading = 'eager';
+                        await Promise.all([
+                            document.fonts.ready,
+                            ...images.map(async (img, i) => {
+                                try { await img.decode(); }
+                                catch { throw new Error(`第 ${i + 1} 张报告图片解码失败`); }
+                                if (!img.complete || !img.naturalWidth || !img.naturalHeight)
+                                    throw new Error(`第 ${i + 1} 张报告图片未就绪`);
+                            })
+                        ]);
+                        await new Promise(resolve => requestAnimationFrame(() =>
+                            requestAnimationFrame(resolve)));
+                    };
+                    try {
+                        await Promise.race([
+                            ready(),
+                            new Promise((_, reject) => {
+                                timer = setTimeout(() => reject(new Error('报告图片/字体加载超时')), timeoutMs);
+                            })
+                        ]);
+                    } finally { clearTimeout(timer); }
+                }""", 15000)
+                data = page.pdf(format="A4", print_background=True,
+                                prefer_css_page_size=True, display_header_footer=False,
+                                margin={"top": "0", "bottom": "0", "left": "0", "right": "0"})
+            finally:
+                browser.close()
+        Path(pdf_path).write_bytes(data)
+        return True
+    except Exception as e:
+        logging.getLogger(__name__).warning("PDF 转换失败: %s",
+                                            str(e).split("\n", 1)[0][:200] or type(e).__name__)
+        return False
 
 
 def _advice(verdict: str, total: float) -> str:
