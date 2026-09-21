@@ -31,6 +31,12 @@ from .client import BaseClient, make_client, ApiError
 from .config import Config, Target, load_config, RESOLUTIONS
 from .report import render_report, html_to_pdf, collect_resolutions
 from . import scorer
+from .capabilities import (plan_capabilities, prepare_capabilities, run_capabilities,
+                           summarize_capabilities, OUTCOMES)
+try:
+    from .upscale import summarize_upscale
+except ImportError:
+    summarize_upscale = None
 
 
 def log(msg: str) -> None:
@@ -59,9 +65,28 @@ def resolution_wh(res: str):
     return RESOLUTIONS.get(str(res).lower(), (1920, 1080))
 
 
+def quality_plan(cases, suite, repeats, save_baseline=False, demo=False):
+    """预算与执行共用实际任务清单；保留真实 quick 的既有用例选择语义。"""
+    selected = quick_subset(cases) if demo and suite == "quick" else cases
+    count = repeats if suite == "full" else 1
+    if demo:
+        count = min(2, repeats)
+    if save_baseline:
+        count = 1
+    tasks = [(ci, rnd) for ci in range(len(selected)) for rnd in range(1, count + 1)
+             if rnd == 1 or ci < 2]
+    return selected, tasks
+
+
 def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
-               suite: str, save_baseline: bool, demo: bool) -> Dict[str, Any]:
-    """测试单个目标，返回该目标的汇总 result dict（同时已写盘）。"""
+               suite: str, save_baseline: bool, demo: bool,
+               with_capabilities: bool = True, *,
+               baseline_requested: bool = False) -> Dict[str, Any]:
+    """full 自动包含超分分析与 Base64 参数校验；quick/固化请求跳过。"""
+    baseline_run = save_baseline or baseline_requested
+    with_capabilities = with_capabilities and suite == "full" and not baseline_run
+    capability_skip_reason = "baseline_run" if baseline_run else (
+        "not_full" if suite != "full" else "not_enabled")
     stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_root = Path(cfg.run.output_root)
     # 目录名带分辨率标识：同一渠道模型不同分辨率的运行一眼可辨（如 token-caih__model__720p__…）。
@@ -76,6 +101,15 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
         frames_dir.mkdir(parents=True, exist_ok=True)
 
     log(f"=== 目标: {target.channel} / {target.model} (分组: {target.group or '-'}) ===")
+    detect_upscale = suite == "full" and not baseline_run
+    if baseline_run:
+        upscale_skip_reason = "固化基线不执行超分检测。"
+    elif suite != "full":
+        upscale_skip_reason = "超分检测仅在 full 全量评估时执行。"
+    else:
+        upscale_skip_reason = ""
+    log("超分指标：full 自动执行（自动定性仍受校准门槛限制）" if detect_upscale
+        else f"超分指标：跳过（{upscale_skip_reason}）")
 
     # 1) 构造客户端（协议类型由 config 显式指定）
     client: BaseClient
@@ -92,8 +126,11 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
             log(f"❌ 配置错误: {e}")
             return _write_failed(target, stamp, run_dir, str(e))
         log(f"协议类型: {proto_label}（submit: {client.submit_path}）")
-    if demo:
-        cases = quick_subset(cases) if suite == "quick" else cases
+    image_demo = demo or target.api.type == "mock"
+    image_cases = plan_capabilities(cfg, target, image_demo) if with_capabilities else []
+    if with_capabilities:
+        prepare_capabilities(cfg, image_cases, image_demo)
+    cases, tasks = quality_plan(cases, suite, cfg.run.repeats, save_baseline, demo)
 
     # 分辨率覆盖：目标级 resolution > 用例各自默认（1080p）。
     # 适配有上限的渠道（如锁 720p 的网关）；覆盖时请求与兑现下限（min_width/height）同步改写，
@@ -105,14 +142,8 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
                  for c in cases]
         log(f"分辨率覆盖: {res_override}（config 设定，请求与兑现下限同步改为 {ow}×{oh}）")
 
-    repeats = cfg.run.repeats if suite == "full" else 1
-    if demo:
-        repeats = min(2, cfg.run.repeats)
     if save_baseline:
-        # 固化轮不做混池重复：基线值取各用例码率/清晰度平均即可，
-        # 重复样本反而让前 2 用例权重×3、偏置均值；10 个用例各 1 次共 10 次生成
-        repeats = 1
-        log(f"固化轮：每用例只跑 1 次（跳过混池重复），共 {len(cases)} 次生成")
+        log(f"固化轮：每用例只跑 1 次（跳过混池重复），共 {len(tasks)} 次生成")
 
     # 2) 执行用例（串行）
     case_results: List[Dict[str, Any]] = []
@@ -120,12 +151,10 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
     scores_by_case: Dict[int, List[float]] = {}  # 一致性统计（按用例分组，同用例跨轮算混池）
     anomalies: List[Dict[str, Any]] = []
 
-    total_runs = len(cases) + (repeats - 1) * min(2, len(cases))
+    total_runs = len(tasks)
     done = 0
     for ci, case in enumerate(cases):
-        for rnd in range(1, repeats + 1):
-            if rnd > 1 and ci >= 2:
-                break  # 重复只用前 2 个用例做混池检测
+        for rnd in (r for idx, r in tasks if idx == ci):
             done += 1
             name = case.get("name", f"case{ci}")
             log(f"({done}/{total_runs}) {name} 第{rnd}轮 提交…")
@@ -149,8 +178,13 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
                 vpath.write_bytes(data)
                 # 分析
                 fdir = str(frames_dir / f"{ci:02d}_{name}_r{rnd}") if cfg.run.save_frames else None
-                meta = analyze_video(str(vpath), frames_dir=fdir,
-                                     frame_prefix=f"{ci:02d}_{name}_r{rnd}")
+                try:
+                    meta = analyze_video(str(vpath), frames_dir=fdir,
+                                         frame_prefix=f"{ci:02d}_{name}_r{rnd}",
+                                         detect_upscale=detect_upscale)
+                except TypeError:
+                    meta = analyze_video(str(vpath), frames_dir=fdir,
+                                         frame_prefix=f"{ci:02d}_{name}_r{rnd}")
                 # 评分
                 p = scorer.score_params(meta, req)
                 cap = scorer.score_capability(meta, case)
@@ -258,6 +292,20 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
                     if ratios else "unknown"),
     }
 
+    # Base64 参数校验不进入上述评分、稳定性、计费或基线统计。
+    image_result = (run_capabilities(client, image_cases, simulated=image_demo, log=log)
+                    if with_capabilities else summarize_capabilities(reason_code=capability_skip_reason))
+    if detect_upscale and summarize_upscale is not None:
+        upscale_result = summarize_upscale([
+            {"case": c["name"], "round": c["round"], "analysis": c["meta"].get("upscale_risk")}
+            for c in case_results
+        ])
+        upscale_result["enabled"] = True
+    else:
+        upscale_result = {"enabled": False, "status": "not_tested",
+                          "reason": upscale_skip_reason or ("超分模块未安装。" if detect_upscale else ""),
+                          "items": []}
+
     # 4) 落盘
     result = {
         "channel": target.channel,
@@ -275,6 +323,8 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
         "stability": stab,
         "consistency": cons,
         "token_audit": token_audit,
+        "capabilities": image_result,
+        "upscale_risk": upscale_result,
         "anomalies": anomalies,
         "cases": case_results,
         "runs": run_records,
@@ -432,13 +482,16 @@ def _append_index(cfg: Config, target: Target, stamp: str, agg: Dict[str, Any],
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Seedance 渠道满血质检（通用）")
     ap.add_argument("--config", required=True, help="config 路径（yaml，models 列表可含多个目标）")
-    ap.add_argument("--suite", choices=["quick", "full"], help="覆盖套件（默认取 config）")
+    ap.add_argument("--suite", choices=["quick", "full"],
+                    help="覆盖套件；full 自动包含超分分析与 Base64 参数校验，固化轮跳过（默认取 config）")
     ap.add_argument("--save-baseline", action="store_true",
                     help="固化满血基线（full 套件每用例跑 1 次即固化，无分数门槛；"
                          "固化值写入 baselines/baselines.yaml，不生成 HTML/PDF 报告；"
                          "人工抄进 config 的 baseline: 字段后生效，工具不自动回填 config）")
     ap.add_argument("--demo", action="store_true", help="本地合成演练（不花额度）")
-    ap.add_argument("--only", help="只测 models 列表中 model 名匹配此值的第一个目标")
+    # 兼容旧命令；是否执行仅由 full / 固化状态决定。
+    ap.add_argument("--with-capabilities", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--only", help="只测 model 名匹配此值的目标；无匹配则退出")
     args = ap.parse_args(argv)
 
     try:
@@ -449,6 +502,7 @@ def main(argv=None) -> int:
 
     demo = args.demo or all(t.api.type == "mock" for t in cfg.targets)
     suite = args.suite or cfg.run.suite
+    with_capabilities = suite == "full" and not args.save_baseline
     save_baseline = args.save_baseline and not demo
 
     # 依赖检查（真实渠道质检必须 ffprobe；demo 走 OpenCV 兜底）
@@ -467,16 +521,37 @@ def main(argv=None) -> int:
 
     targets = cfg.targets
     if args.only:
-        targets = [t for t in cfg.targets if args.only in t.model] or cfg.targets[:1]
+        targets = [t for t in cfg.targets if args.only in t.model]
+        if not targets:
+            print("❌ --only 未匹配任何目标，未提交任务。", file=sys.stderr)
+            return 2
 
     if not demo:
-        # 固化轮跳过混池重复（每目标仅 len(cases) 次生成）
-        extra = 0 if save_baseline else 2 * (cfg.run.repeats - 1)
-        total_gen = sum(len(cases) + extra for _ in targets)
+        _, quality_tasks = quality_plan(cases, suite, cfg.run.repeats, save_baseline, demo)
+        total_gen = 0
+        image_max = 0
+        for t in targets:
+            local = t.api.type == "mock"
+            plan = plan_capabilities(cfg, t, demo=local) if with_capabilities else []
+            extra = sum(c.record["outcome"] == "planned" for c in plan)
+            if not local:
+                image_max += extra
+                total_gen += len(quality_tasks)
+            mode = "（本地模拟，不耗额度）" if local else ""
+            print(f"  {t.channel}/{t.model}: 文生 {len(quality_tasks)} 次，Base64 参数校验至多 {extra} 次{mode}")
+            for c in plan:
+                r = c.record
+                print(f"    {r['name']} / 素材 {r['asset_id']} / {r['transport']}: "
+                      f"{OUTCOMES[r['outcome']]}")
+        total_gen += image_max
         print(f"⚠️  即将对 {len(targets)} 个目标执行 {suite} 套件，"
-              f"预计消耗约 {total_gen} 次生成额度。", flush=True)
+              f"生成提交上限 {total_gen} 次（含 Base64 参数校验至多 {image_max} 次）。", flush=True)
+        if with_capabilities:
+            print("确认后才读取图片素材，并以 Base64 参数发送给上列待执行目标。"
+                  "只验证提交响应，不轮询、不下载或分析专项视频；"
+                  "提交仍可能创建生成任务并计费，超时也可能计费，不自动重提。")
         try:
-            input("按回车继续（Ctrl+C 取消）…")
+            input("按回车确认上述调用与素材发送（Ctrl+C 取消）…")
         except (KeyboardInterrupt, EOFError):
             print("已取消。")
             return 0
@@ -484,7 +559,9 @@ def main(argv=None) -> int:
     overall = []
     for t in targets:
         try:
-            r = run_target(cfg, t, cases, suite, save_baseline, demo)
+            r = run_target(cfg, t, cases, suite, save_baseline, demo,
+                           with_capabilities=with_capabilities,
+                           baseline_requested=args.save_baseline)
             overall.append(r)
         except KeyboardInterrupt:
             print("\n中断。")

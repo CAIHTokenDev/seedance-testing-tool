@@ -1,0 +1,20 @@
+# 小规模 CLI 演练，所有生成与素材都在本地；使用独立输出索引。
+run:
+  suite: quick           # 追加 --suite full 自动演练超分分析与 Base64 参数校验
+  repeats: 1
+  output_root: output/capabilities-demo
+  prompts_path: prompts.json
+  save_frames: true
+  save_videos: true
+models:
+  - channel: capabilities-demo
+    model: mock-capabilities
+    api: {type: mock}
+    resolution: 480p
+    mock:
+      width: 854
+      height: 480
+      duration_s: 1
+      fps: 6
+      complexity: high
+      seed: 42

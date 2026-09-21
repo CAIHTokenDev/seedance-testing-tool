@@ -12,9 +12,21 @@ run:
   prompts_path: prompts.json #10 条能力指纹用例库
   save_videos: true      # 保留回传视频原件（对质物证）
   save_frames: true      # 保留抽帧图（嵌入报告用）
+  # full 自动分析超分，不增加生成请求；quick / 固化基线跳过，无需单独开关。
   baselines_dir: baselines # 固化值统一输出文件夹：--save-baseline 通过后把固化值写进 <此目录>/baselines.yaml
                          # （键为 渠道/模型，所有 config 共用一份）；生效需人工把数值抄进
                          # 各 config 的 baseline: 字段（工具运行时不读该文件、不自动回填 config）
+
+# ------- Base64 请求参数校验：full 自动执行，quick / 固化基线跳过 -------
+capabilities:
+  duration_s: 5                   # 提交参数，不表示工具会等待视频生成
+  control_image:
+    url: ""                      # 无 path 时下载此 HTTP(S) 素材并转 Base64，不发送 URL 对照请求
+    path: ""                     # PNG/JPEG，相对本配置目录；配置后优先使用，失败不回退 URL
+# 每图上限 10 MiB / 2500 万像素；确认前不读取，素材本体和签名 URL 不进入报告。
+# 仅适配 ark / ark-lytokens / mock；openai_video 标记“工具未适配”。
+# 每目标最多额外 1 次提交；不轮询/下载/分析专项视频，提交仍可能创建任务并计费。
+# 固化轮不读取素材、不提交参数校验；不改变五维评分或文生计费核对。
 
 # ------- 待测目标列表（串行逐个执行）-------
 models:

@@ -129,6 +129,108 @@ def _bar(score: float) -> str:
             f'background:{color}"></div><span class="bar-num">{score:.1f}</span></div>')
 
 
+def _capability_sections(result: Dict[str, Any]) -> str:
+    from .capabilities import OUTCOMES, REASONS, EVIDENCE_SCOPE, IMAGE_TESTS, VERIFICATION_MODE
+
+    def verdict(rec):
+        if rec and rec.get("verification_mode") != VERIFICATION_MODE:
+            old_label = {"success": "已接收并有效出片", "artifact_error": "视频下载或解码失败"}.get(
+                rec.get("outcome"), OUTCOMES.get(rec.get("outcome"), "未知"))
+            return "历史记录（非本次参数验证）", f"旧流程状态：{old_label}；不能据此判断本次参数是否被接收。"
+        reason = rec.get("reason_code", cap.get("reason_code") or (
+            "not_enabled" if not cap.get("enabled") else "missing_asset"))
+        return (OUTCOMES.get(rec.get("outcome", "not_tested"), "未知"),
+                REASONS.get(reason, "失败阶段和安全错误码见下方；不能据失败笼统判断不支持。"))
+
+    cap = result.get("capabilities") or {}
+    upscale = result.get("upscale_risk") or {}
+    tests = [r for r in cap.get("tests") or []
+             if isinstance(r, dict) and isinstance(r.get("test_id"), str)
+             and r["test_id"] in IMAGE_TESTS]
+    by_id = {r["test_id"]: r for r in tests}
+    upscale_labels = {"suspected": "疑似低分放大", "no_obvious_signs": "未见明显放大迹象（不证明原生）",
+                      "insufficient_evidence": "证据不足", "not_tested": "未执行"}
+    up_label = upscale_labels.get(upscale.get("status"), "未测试")
+    up_note = (upscale.get("reason") or "本轮未执行超分分析。") if upscale.get("enabled") is False else (
+        ("full 自动执行；" if upscale.get("enabled") is True else "")
+        + "输出尺寸足额不证明原生；统计指标不作为生成来源鉴定。")
+    rows = (f"<tr><td>是否低分放大（超分风险）</td><td>{_esc(up_label)}</td>"
+            f"<td>{_esc(up_note)}</td></tr>")
+    rec = by_id.get("image_base64") or {}
+    label, note = verdict(rec)
+    rows += f"<tr><td>Base64 请求参数校验</td><td>{_esc(label)}</td><td>{_esc(note)}</td></tr>"
+    simulation = "<p><b>本地模拟：使用合成图片，不代表真实渠道支持。</b></p>" if cap.get("simulated") else ""
+    html = f"""
+  <h2>专项结论：超分 / Base64</h2>
+  <div class="panel">{simulation}<table>
+    <thead><tr><th>项目</th><th>结论</th><th>证据边界</th></tr></thead><tbody>{rows}</tbody>
+  </table><p>{_esc(EVIDENCE_SCOPE)}真实提交仍可能创建生成任务并计费；不自动重提。参数校验不计入原有五维分数及 token 虚增判定。</p></div>"""
+    if tests:
+        details = ""
+        for rec in tests:
+            asset = rec.get("asset") or {}
+            digest = str(asset.get("sha256") or "")[:12] or "未读取"
+            label, reason = verdict(rec)
+            if rec.get("submission_uncertain"):
+                reason += " 提交结果不确定，可能已创建任务/计费；未自动重提。"
+            error_code = rec.get("error_code") or "-"
+            name, transport = IMAGE_TESTS[rec["test_id"]]
+            details += (f"<tr><td>{_esc(name)}<br/>{_esc(transport)}</td>"
+                        f"<td>{_esc(label)}<br/>"
+                        f"{_esc(rec.get('stage'))} / {_esc(error_code)}</td>"
+                        f"<td>素材 SHA256: {_esc(digest)}<br/>{_esc(reason)}</td></tr>")
+        html += f"""
+  <h2>Base64 参数校验记录（含跳过与失败）</h2><div class="panel"><table>
+    <thead><tr><th>测试项 / 传输</th><th>状态 / 阶段 / 错误码</th><th>安全证据</th></tr></thead>
+    <tbody>{details}</tbody></table></div>"""
+    if upscale and upscale.get("enabled") is not False:
+        evidence = ""
+        for item in upscale.get("items", []):
+            analysis = item.get("analysis") or {}
+            scales = analysis.get("scales") or []
+            shown = [s for s in scales if s.get("consistent_evidence")] or scales
+            metrics = "；".join(
+                f"比例候选 {s.get('scale')}：误差 {s.get('reconstruction_error')}，"
+                f"高频 {s.get('high_frequency_ratio')}，谱衰减 {s.get('cutoff_drop')}"
+                + (f"，差分周期 {s.get('difference_periodicity')}，"
+                   f"梯度周期 {s.get('gradient_periodicity')}，频率 {s.get('period_frequency')}"
+                   if "difference_periodicity" in s else "")
+                for s in shown[:2])
+            reasons = "；".join(analysis.get("reasons") or [])
+            calibration = analysis.get("calibration") or {}
+            calibration_labels = {"uncalibrated": "未校准", "synthetic_validated": "仅经合成验证"}
+            cal_status = calibration.get("status", "未记录（旧结果或诊断异常）")
+            cal_label = calibration_labels.get(cal_status, cal_status)
+            enabled = calibration.get("automatic_decision_enabled")
+            decision = "已启用" if enabled is True else ("未启用" if enabled is False else "未记录")
+            scale_status = (analysis.get("scale_estimation") or {}).get("status")
+            scale_note = {"ambiguous": "比例不唯一：多个比例解释同一插值周期，不反推原生尺寸。",
+                          "unique": "单一分析比例候选，不是已鉴定的原生尺寸。",
+                          "unavailable": "没有可用的比例估计。"}.get(scale_status, "")
+            counts = (f"{_esc(analysis.get('valid_frames', 0))} 帧 / "
+                      f"{_esc(analysis.get('valid_patches', 0))} 图块")
+            if "nonduplicate_frames" in analysis:
+                counts += (f"<br/>非重复证据：{_esc(analysis.get('nonduplicate_frames'))} 帧 / "
+                           f"{_esc(analysis.get('nonduplicate_patches', 0))} 图块"
+                           f"<br/>重复帧：{_esc(analysis.get('duplicate_frames', 0))}")
+            evidence += (
+                f"<tr><td>{_esc(item.get('case'))} 第{_esc(item.get('round'))}轮<br/>"
+                f"{_esc(analysis.get('algorithm_version'))}<br/>"
+                f"视频结论：{_esc(upscale_labels.get(analysis.get('status'), '未记录'))}<br/>"
+                f"校准：{_esc(cal_label)}；自动判定：{decision}</td>"
+                f"<td>{counts}</td>"
+                f"<td>{_esc(reasons)}<br/>{_esc(metrics)}<br/>{_esc(scale_note)}<br/>"
+                f"{_esc(calibration.get('scope') or '')}</td></tr>")
+        html += f"""
+  <h2>超分风险证据与验证状态</h2><div class="panel">
+    <p>{_esc(upscale.get('limitations'))}</p>
+    <table><thead><tr><th>视频 / 算法版本</th><th>有效采样</th><th>理由 / 尺度指标</th></tr></thead>
+    <tbody>{evidence or '<tr><td colspan="3">无可分析的视频</td></tr>'}</tbody></table>
+    <p>每个视频最多展示两条尺度指标，全部指标保存在 result.json。比例为分析尺度，不是已鉴定的原生分辨率。非重复帧不等于统计独立样本；未检出插值痕迹不证明原生，也不排除神经网络超分。</p>
+  </div>"""
+    return html
+
+
 def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
     ch = _esc(result.get("channel"))
     model = _esc(result.get("model"))
@@ -305,6 +407,7 @@ def render_report(result: Dict[str, Any], frames_base: str = "") -> str:
         </div>"""
 
     advice = _advice(verdict, total)
+    capability_sections = _capability_sections(result)
 
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
@@ -390,6 +493,7 @@ footer{{color:var(--mut);font-size:12px;margin-top:30px;text-align:center}}
     <div class="panel" style="display:flex;justify-content:center">{radar}</div>
   </div>
 
+{capability_sections}
   <h2>五维得分</h2>
   <div class="panel">
     {''.join(f'<div class="dim"><div class="lbl"><span>{_esc(lbl)}（{weights.get(k,0):.0f}%）</span></div>{_bar(dims.get(k,0))}</div>' for k,lbl in [("capability","能力指纹"),("params","参数兑现"),("quality","质量基线"),("stability","稳定性"),("consistency","一致性")])}

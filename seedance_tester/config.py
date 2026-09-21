@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -106,11 +107,50 @@ class RunConf:
 
 
 @dataclass
+class ImageAssetConf:
+    url: str = field(default="", repr=False)
+    path: str = field(default="", repr=False)
+
+
+@dataclass
+class CapabilitiesConf:
+    duration_s: int = 5
+    control_image: ImageAssetConf = field(default_factory=ImageAssetConf)
+
+
+def _parse_capabilities(d: Any) -> CapabilitiesConf:
+    if d is None:
+        return CapabilitiesConf()
+    if not isinstance(d, dict):
+        raise ValueError("capabilities 必须为对象")
+    if "face_image" in d:
+        raise ValueError("capabilities.face_image 已移除，请删除该配置块；不会读取或发送其素材")
+    duration = d.get("duration_s", 5)
+    if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= 30:
+        raise ValueError("capabilities.duration_s 必须为 1-30 的整数")
+
+    def asset(key: str) -> ImageAssetConf:
+        value = d.get(key) or {}
+        if not isinstance(value, dict):
+            raise ValueError(f"capabilities.{key} 必须为对象")
+        for name in ("url", "path"):
+            if not isinstance(value.get(name, ""), str):
+                raise ValueError(f"capabilities.{key}.{name} 必须为字符串")
+        if "authorized" in value:
+            raise ValueError(f"capabilities.{key}.authorized 已移除，请删除该字段")
+        return ImageAssetConf(url=value.get("url", "").strip(),
+                              path=value.get("path", "").strip())
+
+    return CapabilitiesConf(duration_s=duration, control_image=asset("control_image"))
+
+
+@dataclass
 class Config:
     run: RunConf
     targets: List[Target]
     raw: Dict[str, Any] = field(default_factory=dict)
     config_path: str = ""
+    capabilities: CapabilitiesConf = field(default_factory=CapabilitiesConf)
 
 
 def _parse_api(d: Dict[str, Any]) -> ApiConf:
@@ -167,6 +207,9 @@ def load_config(path: str) -> Config:
     raw = _expand_env(raw)
 
     run_d = raw.get("run", {}) or {}
+    if "detect_upscale" in run_d:
+        warnings.warn("run.detect_upscale 已移除并忽略；full 自动执行超分分析，"
+                      "quick 和固化请求跳过。", UserWarning, stacklevel=2)
     run = RunConf(
         suite=str(run_d.get("suite", "full")).lower(),
         repeats=int(run_d.get("repeats", 3)),
@@ -219,4 +262,5 @@ def load_config(path: str) -> Config:
 
     # 注意：baselines/baselines.yaml 是固化轮的输出记录，运行时不读——
     # 生效的基线只来自 config 内显式填写的 baseline:（留空用内置默认值）
-    return Config(run=run, targets=targets, raw=raw, config_path=str(p))
+    return Config(run=run, targets=targets, raw=raw, config_path=str(p),
+                  capabilities=_parse_capabilities(raw.get("capabilities")))

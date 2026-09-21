@@ -24,6 +24,7 @@ usage 为从任务状态回应提取的 token 用量（billing.audit 的输入�
 from __future__ import annotations
 
 import time
+from urllib.parse import urljoin, urlsplit
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -33,10 +34,76 @@ from .config import Target
 
 
 class ApiError(RuntimeError):
-    def __init__(self, message: str, status: Optional[int] = None, body: str = ""):
+    def __init__(self, message: str, status: Optional[int] = None, body: str = "",
+                 *, code: str = "", category: str = "api_error", stage: str = "",
+                 unsupported_scope: str = "", task_status: str = ""):
         super().__init__(message)
         self.status = status
         self.body = body
+        self.code = code
+        self.category = category
+        self.stage = stage
+        self.unsupported_scope = unsupported_scope
+        self.task_status = task_status
+
+
+# 只按明确的错误码识别；HTTP 400/403 或任意平台文案都不能证明能力不支持。
+_IMAGE_ERROR_CODES = {
+    "unsupported_base64": ("api_unsupported", "base64"),
+    "base64_not_supported": ("api_unsupported", "base64"),
+    "unsupported_data_url": ("api_unsupported", "base64"),
+    "unsupported_image_url": ("api_unsupported", "url"),
+    "image_input_not_supported": ("api_unsupported", "image"),
+    "unsupported_image_input": ("api_unsupported", "image"),
+    "invalid_image": ("input_invalid", ""),
+    "invalid_image_format": ("input_invalid", ""),
+    "inputimagesensitivecontentdetected": ("moderation_rejected", ""),
+    "inputtextsensitivecontentdetected": ("moderation_rejected", ""),
+    "outputsensitivecontentdetected": ("moderation_rejected", ""),
+    "sensitivecontentdetected": ("moderation_rejected", ""),
+    "contentpolicyviolation": ("moderation_rejected", ""),
+    "content_policy_violation": ("moderation_rejected", ""),
+    "moderation_blocked": ("moderation_rejected", ""),
+}
+
+
+def _safe_api_error(status: Optional[int], data: Any, stage: str) -> ApiError:
+    """解析内存中的响应，异常只携带白名单错误码，不回显响应或图片载荷。"""
+    known = ""
+
+    def scan(value, depth=0):
+        nonlocal known
+        if known or depth > 5 or not isinstance(value, dict):
+            return
+        code = value.get("code")
+        if isinstance(code, str) and code.lower() in _IMAGE_ERROR_CODES:
+            known = code.lower()
+        for key in ("error", "data", "raw"):
+            scan(value.get(key), depth + 1)
+
+    scan(data)
+    category, scope = _IMAGE_ERROR_CODES.get(known, ("api_error", ""))
+    if status == 401:
+        category = "auth_error"
+    elif status == 429:
+        category = "rate_limited"
+    return ApiError(f"接口任务失败（阶段 {stage}，HTTP {status or '-'}）", status,
+                    code=known or "unrecognized", category=category, stage=stage,
+                    unsupported_scope=scope)
+
+
+def _response_data(response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return {}
+
+
+def _origin(url: str):
+    p = urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+        raise ApiError("媒体 URL 无效", category="artifact_error", stage="download")
+    return p.scheme, p.hostname.lower(), p.port or (443 if p.scheme == "https" else 80)
 
 
 def _ark_base(base_url: str) -> str:
@@ -138,17 +205,53 @@ class BaseClient:
     def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
         raise NotImplementedError
 
+    def image_input_support(self, transport: str) -> bool:
+        """本地协议实现声明，不代表远端渠道已经验证支持。"""
+        return False
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        raise ApiError("本工具尚未适配此协议的图片输入", category="tool_unsupported",
+                       stage="prepare")
+
     def poll(self, task_id: str) -> Dict[str, Any]:
         raise NotImplementedError
 
     # --- 公共 ---
     def download(self, url: str) -> bytes:
-        r = self.session.get(url, timeout=self.t.api.timeout_s, stream=True)
-        if r.status_code != 200:
-            # 某些签名 URL 不需要鉴权头，重试一次不带自定义头
-            r = requests.get(url, timeout=self.t.api.timeout_s, stream=True)
-        r.raise_for_status()
-        return r.content
+        # 视频可能位于跨域签名 CDN；绝不先把渠道 Bearer 发给 CDN 再尝试匿名。
+        api_origin = _origin(self.t.base_url)
+        anonymous = requests.Session()
+        anonymous.trust_env = False
+        anonymous_only = False
+        try:
+            for _ in range(6):
+                same_origin = _origin(url) == api_origin
+                anonymous_only = anonymous_only or not same_origin
+                session = self.session if not anonymous_only else anonymous
+                r = session.get(url, timeout=self.t.api.timeout_s, stream=True,
+                                allow_redirects=False)
+                if session is self.session and r.status_code in (401, 403):
+                    # 同源签名媒体可能拒绝多余认证头；只回退匿名一次，之后不再带 key。
+                    r.close()
+                    anonymous_only = True
+                    r = anonymous.get(url, timeout=self.t.api.timeout_s, stream=True,
+                                      allow_redirects=False)
+                if r.status_code in (301, 302, 303, 307, 308):
+                    location = r.headers.get("Location", "")
+                    r.close()
+                    if not location:
+                        break
+                    url = urljoin(url, location)
+                    continue
+                try:
+                    r.raise_for_status()
+                    return r.content
+                finally:
+                    r.close()
+            raise ApiError("媒体下载重定向无效或次数超限", category="artifact_error",
+                           stage="download")
+        finally:
+            anonymous.close()
 
     def wait_for_video(self, task_id: str,
                        log: Optional[Callable[[str], None]] = None) -> Tuple[str, float, Dict[str, Any]]:
@@ -170,12 +273,16 @@ class BaseClient:
             if status in ("succeeded", "success", "completed", "done", "finished"):
                 url = last.get("video_url")
                 if not url:
-                    raise ApiError("任务成功但未返回视频 URL", body=str(last)[:300])
+                    raise ApiError("任务成功但未返回视频 URL", stage="poll",
+                                   category="artifact_error", task_status="succeeded")
                 return url, time.time() - start, last
             if status in ("failed", "error", "cancelled", "canceled"):
-                raise ApiError(f"任务失败: {status}", body=str(last)[:300])
+                error = _safe_api_error(None, last, "poll")
+                error.args = (f"任务失败: {status}",)  # 保留原状态提示，但不回显平台正文。
+                error.task_status = "failed"
+                raise error
             time.sleep(self.t.api.poll_interval_s)
-        raise ApiError(f"轮询超时（>{self.t.api.max_wait_s}s）", body=str(last)[:300])
+        raise ApiError(f"轮询超时（>{self.t.api.max_wait_s}s）", stage="poll", category="timeout")
 
 
 class ArkClient(BaseClient):
@@ -206,17 +313,51 @@ class ArkClient(BaseClient):
             body["fps"] = int(params["fps"])
         return body
 
+    def image_input_support(self, transport: str) -> bool:
+        return transport in ("url", "base64")
+
+    def _build_image_body(self, prompt: str, params: Dict[str, Any], image_url: str):
+        body = self._build_body(prompt, params)
+        body["content"].append({"type": "image_url", "image_url": {"url": image_url},
+                                "role": "first_frame"})
+        return body
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        return self._submit_body(self._build_image_body(prompt, params, image_url), safe=True)
+
     def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        return self._submit_body(self._build_body(prompt, params))
+
+    def _submit_body(self, body: Dict[str, Any], safe: bool = False) -> SubmitResult:
         url = self.submit_url()
-        r = self.session.post(url, json=self._build_body(prompt, params),
-                              timeout=self.t.api.timeout_s)
+        options = {"allow_redirects": False} if safe else {}
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s, **options)
         if r.status_code not in (200, 201, 202):
+            if safe:
+                raise _safe_api_error(r.status_code, _response_data(r), "submit")
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
             raise ApiError(f"Ark 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
                            r.status_code, r.text[:300])
-        data = r.json()
-        task_id = data.get("id") or data.get("task_id") or (data.get("data") or {}).get("id")
+        data = _response_data(r) if safe else r.json()
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "submit")
+        wrapped = data.get("data")
+        if safe:
+            error = _safe_api_error(r.status_code, data, "submit")
+            if error.code != "unrecognized" or any(
+                    isinstance(node, dict) and (node.get("error") or node.get("success") is False
+                    or str(node.get("status", "")).strip().lower()
+                    in ("failed", "error", "rejected", "cancelled", "canceled"))
+                    for node in (data, wrapped)):
+                raise error  # 即使含任务 ID，明确失败的响应也不能算参数接收成功。
+        task_id = data.get("id") or data.get("task_id") or (
+            wrapped.get("id") if isinstance(wrapped, dict) else None)
+        if safe and not ((isinstance(task_id, str) and task_id.strip())
+                         or (type(task_id) is int and task_id > 0)):
+            raise _safe_api_error(r.status_code, data, "submit")
         if not task_id:
+            if safe:
+                raise _safe_api_error(r.status_code, data, "submit")
             raise ApiError(f"Ark 提交响应缺少任务 id: {r.text[:200]}", body=r.text[:300])
         return SubmitResult(task_id=str(task_id), raw=data)
 
@@ -225,7 +366,7 @@ class ArkClient(BaseClient):
         url = _join(self.ark_base, path)
         r = self.session.get(url, timeout=self.t.api.timeout_s)
         if r.status_code != 200:
-            raise ApiError(f"Ark 查询失败 HTTP {r.status_code}", r.status_code, r.text[:300])
+            raise _safe_api_error(r.status_code, _response_data(r), "poll")
         data = r.json()
         status = data.get("status") or (data.get("data") or {}).get("status") or ""
         video_url = (
@@ -366,6 +507,24 @@ class MockClient(BaseClient):
     def __init__(self, target: Target):
         super().__init__(target)
         self._counter = 0
+        self.image_fixtures: Dict[str, bytes] = {}
+        self.image_submissions = []
+
+    def image_input_support(self, transport: str) -> bool:
+        return transport in ("url", "base64")
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        import base64
+        from .image_inputs import image_from_bytes
+        if image_url.startswith("data:image/"):
+            data = base64.b64decode(image_url.split(",", 1)[1], validate=True)
+        else:
+            data = self.image_fixtures.get(image_url)
+        if not data:
+            raise ApiError("Mock 未收到有效图片", category="input_invalid", stage="submit")
+        image = image_from_bytes(data)
+        self.image_submissions.append(image.safe_metadata())
+        return self.submit(prompt, params)
 
     def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
         self._counter += 1

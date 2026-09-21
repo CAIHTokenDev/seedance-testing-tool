@@ -135,6 +135,140 @@ class ReportTests(unittest.TestCase):
         self.assertIn("print-color-adjust:exact", text)
         self.assertIn("break-inside:avoid", text)
 
+    def test_removed_image_tests_are_not_rendered_from_legacy_results(self):
+        removed = [{"test_id": "real_person_image", "name": "真人照片图生视频",
+                    "outcome": "success", "transport": "base64"},
+                   {"test_id": "image_url_control", "name": "普通图 URL 对照", "outcome": "success"}]
+        retained = {"test_id": "image_base64", "name": "STALE_NAME_CANARY",
+                    "transport": "STALE_TRANSPORT", "outcome": "success", "reason_code": "generated"}
+        for tests in ([], removed, [None, {"test_id": []}] + removed, [retained] + removed):
+            with self.subTest(count=len(tests)):
+                self.result["capabilities"] = {
+                    "enabled": True, "simulated": True, "tests": tests,
+                    "summary": {"real_person_image": {"outcome": "success"}},
+                    "evidence_scope": "LEGACY_SCOPE_CANARY",
+                }
+                before = copy.deepcopy(self.result)
+                text = self.render()
+                self.assertEqual(self.result, before)
+                for removed_text in ("真人", "活体", "real_person_image", "普通图 URL 对照",
+                                     "STALE_NAME_CANARY", "STALE_TRANSPORT", "LEGACY_SCOPE_CANARY"):
+                    self.assertNotIn(removed_text, text)
+                self.assertIn("专项结论：超分 / Base64", text)
+                self.assertEqual("Base64 参数校验记录（含跳过与失败）" in text, tests == [retained] + removed)
+                if tests == [retained] + removed:
+                    self.assertIn("历史记录（非本次参数验证）", text)
+                    self.assertNotIn("请求参数已接收", text)
+
+    def test_base64_skip_reasons_do_not_request_an_extra_flag(self):
+        for reason, text in (("not_full", "仅在 full 全量评估时执行"),
+                             ("baseline_run", "固化基线不执行 Base64 请求参数校验")):
+            self.result["capabilities"] = {
+                "enabled": False, "tests": [], "reason_code": reason,
+                "summary": {"image_base64": {"outcome": "not_tested", "reason_code": reason}},
+            }
+            rendered = self.render()
+            self.assertIn(text, rendered)
+            self.assertNotIn("--with-capabilities", rendered)
+            self.assertNotIn("请求参数已接收", rendered)
+
+    def test_request_acceptance_is_not_generation_success(self):
+        self.result["capabilities"] = {"enabled": True, "tests": [{
+            "test_id": "image_base64", "verification_mode": "request_acceptance",
+            "outcome": "request_accepted", "reason_code": "request_accepted", "stage": "submit",
+        }]}
+        text = self.render()
+        for expected in ("请求参数已接收", "不证明图片被使用或生成成功", "仍可能创建生成任务并计费"):
+            self.assertIn(expected, text)
+        for absent in ("有效出片", "URL 素材对照", "历史记录"):
+            self.assertNotIn(absent, text)
+
+    def test_legacy_generation_failures_are_not_parameter_rejections(self):
+        for outcome, stage in (("api_unsupported", "poll"), ("artifact_error", "download")):
+            self.result["capabilities"] = {"enabled": True, "tests": [{
+                "test_id": "image_base64", "outcome": outcome, "stage": stage,
+            }]}
+            before = copy.deepcopy(self.result)
+            text = self.render()
+            self.assertIn("历史记录（非本次参数验证）", text)
+            self.assertNotIn("请求参数已接收", text)
+            self.assertEqual(before, self.result)
+
+    def test_upscale_new_evidence_and_legacy_fields_remain_readable(self):
+        legacy = {"status": "insufficient_evidence", "algorithm_version": "v1",
+                  "valid_frames": 8, "valid_patches": 24,
+                  "reasons": ["证据不足"], "scales": [{"scale": 0.5, "reconstruction_error": 0.1,
+                  "high_frequency_ratio": 0.01, "cutoff_drop": 5}]}
+        enhanced = copy.deepcopy(legacy)
+        enhanced.update(algorithm_version="v2", nonduplicate_frames=4, nonduplicate_patches=16,
+                        duplicate_frames=4, calibration={"status": "uncalibrated",
+                        "automatic_decision_enabled": False, "scope": "synthetic <only>"})
+        enhanced["scales"][0].update(difference_periodicity=0.6, gradient_periodicity=0.7,
+                                      period_frequency=0.5)
+        for analysis in (legacy, enhanced):
+            self.result["upscale_risk"] = {"status": "insufficient_evidence",
+                "limitations": "不证明原生", "items": [{"case": "sample", "round": 1, "analysis": analysis}]}
+            before = copy.deepcopy(self.result)
+            text = self.render()
+            self.assertEqual(self.result, before)
+            self.assertIn("证据不足", text)
+            self.assertNotIn("未见明显放大迹象", text)
+            self.assertIn("误差 0.1", text)
+            if analysis is enhanced:
+                self.assertIn("非重复证据：4 帧 / 16 图块", text)
+                self.assertIn("差分周期 0.6", text)
+                self.assertIn("校准：未校准；自动判定：未启用", text)
+                self.assertIn("synthetic &lt;only&gt;", text)
+            else:
+                self.assertIn("未记录（旧结果或诊断异常）", text)
+
+    def test_disabled_upscale_shows_skip_reason_without_evidence_table(self):
+        for reason in ("固化基线不执行超分检测。", "超分检测仅在 full 全量评估时执行。"):
+            with self.subTest(reason=reason):
+                self.result["upscale_risk"] = {
+                    "enabled": False, "status": "not_tested", "reason": reason, "items": [],
+                }
+                before = copy.deepcopy(self.result)
+                text = self.render()
+                self.assertEqual(self.result, before)
+                self.assertIn("未执行", text)
+                self.assertIn(reason, text)
+                for absent in ("差分周期", "非重复证据", "校准：", "未见明显放大迹象"):
+                    self.assertNotIn(absent, text)
+
+    def test_upscale_execution_validation_and_scale_ambiguity_are_separate(self):
+        for enabled, status, expected in (
+                (True, "synthetic_validated", "已启用"),
+                (False, "uncalibrated", "未启用"),
+                ("true", "unknown", "未记录")):
+            with self.subTest(enabled=enabled):
+                analysis = {"status": "insufficient_evidence", "algorithm_version": "v3",
+                            "valid_frames": 8, "valid_patches": 32,
+                            "scale_estimation": {"status": "ambiguous", "candidates": [0.4, 0.6]},
+                            "calibration": {"status": status, "automatic_decision_enabled": enabled,
+                                            "scope": "synthetic <only>"}}
+                self.result["upscale_risk"] = {
+                    "enabled": True, "status": "insufficient_evidence",
+                    "items": [{"case": "sample", "round": 1, "analysis": analysis}]}
+                before = copy.deepcopy(self.result)
+                text = self.render()
+                self.assertEqual(before, self.result)
+                self.assertIn("full 自动执行", text)
+                self.assertIn("视频结论：证据不足", text)
+                self.assertIn("自动判定：" + expected, text)
+                self.assertIn("比例不唯一", text)
+                self.assertIn("不反推原生尺寸", text)
+                self.assertIn("synthetic &lt;only&gt;", text)
+                self.assertNotIn("未见明显放大迹象", text)
+                if enabled is True:
+                    self.assertIn("仅经合成验证", text)
+
+    def test_unexecuted_upscale_without_reason_has_neutral_label(self):
+        self.result["upscale_risk"] = {"enabled": False, "status": "not_tested", "items": []}
+        text = self.render()
+        self.assertIn("本轮未执行超分分析", text)
+        self.assertNotIn("超分检测已关闭", text)
+
     def fake_playwright(self):
         module = ModuleType("playwright.sync_api")
         module.sync_playwright = MagicMock()

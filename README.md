@@ -83,7 +83,7 @@ python newapi_smoke.py --config configs/mychannel.yaml
 #    --resolution 720p 临时摸底；长期适配在 config 对应目标设 resolution，
 #    之后冒烟与全量都按该分辨率发请求（全量的兑现下限宽/高同步改写）
 
-# 2) 全量质检（10 用例 14 次运行，约 20-40 分钟，约 14 次生成额度）
+# 2) 全量质检（文生 10 用例 14 次运行；自动加 Base64 参数校验，最多 15 次提交）
 python -m seedance_tester.run --config configs/mychannel.yaml --suite full
 
 # 3) 固化满血基线（一次 full 套件即固化，无分数门槛；固化轮 10 次生成——自动跳过混池重复；固化值写入统一文件）
@@ -91,11 +91,33 @@ python -m seedance_tester.run --config configs/mychannel.yaml --save-baseline
 #    固化值自动写入 baselines/baselines.yaml（键 渠道/模型/分辨率）→ 自己抄进 config 的 baseline: 字段后生效
 #    机制详见下文「五、满血基线固化」
 
-# 4) 日常巡检（极限参数+时延，约 5 次额度）
+# 4) 日常巡检（真实渠道对当前用例库各跑 1 次，次数以确认清单为准）
 python -m seedance_tester.run --config configs/mychannel.yaml --suite quick
 ```
 
 一份 config 配多个目标时，全量会**串行逐个测试**，每个目标各产出独立结果文件夹。
+
+### Base64 请求参数校验
+
+```powershell
+# 小规模本地演练：不读取真实照片、不下载配置里的 URL，不代表渠道支持
+# 产物写入独立的 output/capabilities-demo/，不影响普通报告索引
+python -m seedance_tester.run --config _test/capabilities_demo.yaml --demo --suite full
+
+# 实测：full 已包含 Base64 参数校验；先填写 capabilities 素材，再确认总提交次数
+python -m seedance_tester.run --config configs/mychannel.yaml --suite full
+```
+
+- **Base64 请求参数校验已并入 full 全量评估，自动执行，不需要附加开关。** 每目标最多追加 **1 次 Base64 请求参数提交**，发送 `data:image/...;base64,...`；不发送 URL 对照请求，不自动重提、跟随提交重定向或切换协议。`quick` 和 `--save-baseline` 一律跳过，包括基线的本地演练；旧 `--with-capabilities` 仅兼容解析，不能绕过跳过规则。
+- 参数校验仅适配 **Ark / ark-lytokens**，OpenAI 风格中转显示“工具未适配”，不是“渠道不支持”。不把图片悄悄当纯文本发送。
+- `capabilities.control_image` 的 `path` / `url` 只是测试载荷的素材来源：配置 `path` 就读取本地，否则下载 `url` 并转 Base64；选定来源读取失败不自动换源，也不再比较两份素材。相对路径以配置文件目录为准，支持 PNG/JPEG，每图最多 10 MiB、2500 万像素。
+- 本地解码、MIME 与 Base64 编码校验通过只说明载荷格式合法。接口成功提交且返回有效任务 ID 后记“请求参数已接收”，**不证明图片被实际使用或视频生成成功**。明确参数拒绝、审核拒绝、鉴权/限流/超时、缺素材分别列出；不把所有失败笼统判为不支持。
+- **不轮询、不下载、不分析或保存专项视频**；接口没有独立校验端点时，这一次提交仍可能创建生成任务并计费，超时或无法识别的成功响应也可能已产生费用。`duration_s` 只是提交参数，`save_videos` 不适用于此项。
+- 参数校验结果合并进全量评估的同一份 JSON/HTML/PDF，但不进入原五维评分、稳定性、混池或文生 token 推算；固化轮不读取素材、不做参数提交。缺少素材会明确标记“未配置所需素材”，不冒充已验证。源图、Base64 本体、完整路径、签名 URL、任务 ID 和原始响应不进入报告。
+- 旧配置中的 `capabilities.face_image` 和 `control_image.authorized` 已移除，加载时会提示删除；不会读取这些字段对应的素材，也不会自动迁移到普通图配置。历史文件不改写；重新渲染时隐藏旧 URL/真人项，旧 Base64 出片记录明确标为历史记录，不冒充本版参数验证。
+- 素材下载使用匿名会话，不继承 `.netrc`、环境代理或环境 CA bundle；限制 URL/DNS 私网地址、重定向、大小和超时，但并非完整 DNS 重绑定防护沙箱，只应配置可信素材 URL。回传媒体跨域下载不携带渠道 key。
+
+专项结论与全部跳过/失败记录合并进同一份 JSON/HTML/PDF；旧结果缺字段时显示未测试。真实 `quick` 保持现有行为：当前用例库每项一次；只有 demo 的 quick 使用标记子集。执行次数从实际任务清单计算，`--only` 无匹配时直接退出，不再回退到首个目标。
 
 ## 四、产物
 
@@ -133,10 +155,10 @@ python -m playwright install chromium
 
 | 轮次 | 生成次数 | 说明 |
 |---|---|---|
-| 普通全量 `--suite full` | 14 | 10 用例 + 前 2 用例各重复 3 轮（混池检测） |
+| 普通全量 `--suite full` | 最多 **15** | 文生 14 次（含混池重复）+ Base64 请求参数校验最多 1 次 |
 | 固化轮 `--suite full --save-baseline` | **10** | 每用例只跑 1 次（自动跳过重复），跑完即固化 |
 
-固化轮**必须用 full 套件**——quick（2 用例）样本太少，会被拒绝。
+固化轮**必须用 full 套件**；quick 不用于基线固化。
 
 ```powershell
 python -m seedance_tester.run --config configs/caih.yaml --suite full --save-baseline
@@ -223,7 +245,7 @@ _test/                    # 离线回归测试（本地 mock 网关，可随时�
 
 ## 八、注意事项
 
-- **额度**：每个目标 full 一轮约 14 次 1080p/10s 生成（10 用例 + 前 2 用例各重复 3 轮测混池）；固化轮（`--save-baseline`）自动跳过重复、仅 10 次。跑前确认余额（全量运行前工具会提示确认）。
+- **额度**：每个目标 full 一轮文生约 14 次（10 用例 + 前 2 用例各重复 3 轮测混池），另自动做最多 1 次 Base64 参数提交，总计最多 15 次，均可能计费；固化轮（`--save-baseline`）不做 Base64 校验，自动跳过混池重复，仅 10 次。跑前确认余额与素材发送清单。
 - **协议差异**：new-api 各部署视频路径不统一。**冒烟自动适配**：`--base-url` 直连默认 `--api-type auto`，按候选顺序真实提交探测（`/v1/video/generations` → `/v1/videos` → ark `/api/v3/contents/generations/tasks`），404 换下一个不耗额度，命中后打印回填写法；用 `--config` 时若配置的 type 提交 404 也会自动回退（`ark-lytokens` 除外）。**全量质检要求 config 显式固化** `api.type`（`ark`｜`ark-lytokens`（专用协议，不参与 auto）｜`openai_video`（网关用 `/v1/videos` 时加 `submit_path: /videos`）｜`mock`），不支持 auto。实测案例（vshiai）：其 `/api/v3` ark 路由是残缺兼容层（文本后缀参数传不进去、又拒绝 JSON 字段），真实接口是 `/v1/video/generations`（`openai_video`）——ark 提交屡屡 400 时先用 auto/openai_video 试。
 - **基线公信力**：`--save-baseline` 一次 full 固化轮（10 次生成）即固化，无分数门槛——固化的是渠道该轮实测均值，自己核对 `result.json` 和视频/抽帧确认这轮可信，再采用固化值；固化值写入统一文件 `baselines/baselines.yaml`（键 渠道/模型/分辨率），由人工抄进 config 的 `baseline:` 后生效，机制详见第五节；该文件不含 key，可单独留存或共享给同事。
 - **时延边界**：时延受网络与排队影响，单日时延异常不单独定参水，需结合参数与指纹维度。
