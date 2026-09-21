@@ -1,0 +1,53 @@
+{
+  "automatic_decision_enabled": false,
+  "candidate_id": "C08",
+  "candidate_reservation_sha256": "11ea0d5ff5a83bfdc2b3c836cf880ffd95bd85d5a6177d7d55c779941815a2c9",
+  "cause_of_exit": "unknown",
+  "event_log_sha256": "253e329c9ce4ee4964d7e722919991fa144e6d9494f5eb56727d49f6e182606b",
+  "expected_cases": 744,
+  "experiment_id": "upscale-v4-20260917",
+  "finalized_candidates": [
+    "C01",
+    "C02",
+    "C03",
+    "C04",
+    "C05",
+    "C06",
+    "C07"
+  ],
+  "infrastructure_error": true,
+  "interrupted_row_audit_sha256": "21c69555504fa595ada92a647ddeb8765bd2a79161ab2d173ed0576243b57168",
+  "interruption_inventory_sha256": "9fb0d39d45e2888ca31ce4ba7e1430291d31ba1a017d2856f4f6424c45cf23df",
+  "manual_post_interruption_record": true,
+  "missing_cases": 382,
+  "not_a_candidate_outcome_or_summary": true,
+  "observed_at_utc": "2026-09-18T01:21:53.967612+00:00",
+  "original_output": "C:\\Users\\67445\\AppData\\Local\\Temp\\seedance-upscale-v4-b6hvwbi4\\development-C08",
+  "persisted_rows": 362,
+  "process_observation": {
+    "cause_of_exit": "unknown",
+    "interpretation": "ERROR_INVALID_PARAMETER: recorded PID absent",
+    "open_process_error": 87,
+    "recorded_pid": 55596
+  },
+  "reason": "evaluator_process_absent_without_finalized_candidate_outcome",
+  "rerun": false,
+  "reserved_candidates": [
+    "C01",
+    "C02",
+    "C03",
+    "C04",
+    "C05",
+    "C06",
+    "C07",
+    "C08"
+  ],
+  "schema": "seedance-upscale-manual-infrastructure-stop-v1",
+  "slot_refunded": false,
+  "unstarted_candidates": [
+    "C09",
+    "C10",
+    "C11",
+    "C12"
+  ]
+}

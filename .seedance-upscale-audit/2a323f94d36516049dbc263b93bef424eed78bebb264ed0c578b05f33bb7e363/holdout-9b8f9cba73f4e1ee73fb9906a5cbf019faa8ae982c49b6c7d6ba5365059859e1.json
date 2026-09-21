@@ -1,0 +1,11 @@
+{
+  "attempt": 1,
+  "freeze_digest": "c3abc91234035343eceee64bd85f9020d8f79a7606e0d06cb4ca2fc2da684c3f",
+  "holdout_identity": "9b8f9cba73f4e1ee73fb9906a5cbf019faa8ae982c49b6c7d6ba5365059859e1",
+  "output": "C:\\Users\\67445\\AppData\\Local\\Temp\\seedance-upscale-v3-nbmecaes\\validation-v3-once",
+  "pid": 68836,
+  "repository_identity": "2a323f94d36516049dbc263b93bef424eed78bebb264ed0c578b05f33bb7e363",
+  "schema": "seedance-upscale-consumption-v3",
+  "started_ns": 1789558512373280400,
+  "state": "consumed"
+}

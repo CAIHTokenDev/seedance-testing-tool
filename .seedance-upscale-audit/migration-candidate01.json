@@ -1,0 +1,16 @@
+{
+  "schema": "seedance-upscale-ledger-migration-v1",
+  "performed_ns": 1789557279233953300,
+  "reason": "Adopt persistent repository identity after correcting legacy Git common-dir parsing",
+  "legacy_namespace": "D:\\桌面\\中国东信\\.seedance-upscale-audit\\2a323f94d36516049dbc263b93bef424eed78bebb264ed0c578b05f33bb7e363",
+  "repository_identity": "2a323f94d36516049dbc263b93bef424eed78bebb264ed0c578b05f33bb7e363",
+  "preserved_candidates": [
+    1
+  ],
+  "holdout_records_found": 0,
+  "legacy_modified": false,
+  "copied_sha256": {
+    "development-fc63962785813cc7efd86d3f0b89548aeb5d7c9341b1d1fffd23f56a5ea5abeb\\candidate-01.json": "cfde114ed6b775c5a193112ac80a896a87b8be9f021cd1a53ff480a1f373a3bb"
+  },
+  "calibration_summary_sha256": "319d570273b6a2f6cc0b4f5d21e6828209f2b074e3fa21587f3846f88bb61d4d"
+}

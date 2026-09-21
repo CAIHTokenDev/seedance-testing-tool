@@ -210,7 +210,7 @@ def _colorfulness(img_bgr: np.ndarray) -> float:
 
 def analyze_frames(path: str, n_samples: int = 8,
                    frames_dir: Optional[str] = None,
-                   frame_prefix: str = "frame") -> FrameMetrics:
+                   frame_prefix: str = "frame", diagnostics: Optional[Dict] = None) -> FrameMetrics:
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise ProbeError(f"无法打开视频: {path}")
@@ -219,6 +219,9 @@ def analyze_frames(path: str, n_samples: int = 8,
         # 兜底：顺序读取
         total = n_samples * 30
     idxs = np.linspace(0, max(0, total - 1), num=min(n_samples, max(1, total))).astype(int)
+    if diagnostics:
+        diagnostics["sampling"] = {"requested_indices": [int(i) for i in idxs],
+                                   "decoded_indices": [], "decode_failures": 0}
 
     sharp_vals, bright_vals, contrast_vals, color_vals = [], [], [], []
     prev_gray = None
@@ -232,9 +235,18 @@ def analyze_frames(path: str, n_samples: int = 8,
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
         ok, frame = cap.read()
         if not ok or frame is None:
+            if diagnostics:
+                diagnostics["sampling"]["decode_failures"] += 1
             continue
         got += 1
+        if diagnostics:
+            diagnostics["sampling"]["decoded_indices"].append(int(fi))
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if diagnostics and not diagnostics.get("failed"):
+            try:
+                diagnostics["upscale"].add_frame(gray)
+            except Exception:
+                diagnostics["failed"] = True  # 新诊断故障不影响原出片和质量分。
         sharp_vals.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
         bright_vals.append(float(np.mean(gray)))
         contrast_vals.append(float(np.std(gray)))
@@ -269,9 +281,44 @@ def analyze_frames(path: str, n_samples: int = 8,
 
 
 def analyze_video(path: str, frames_dir: Optional[str] = None,
-                  frame_prefix: str = "frame") -> Dict[str, Any]:
+                  frame_prefix: str = "frame", *, detect_upscale: bool = False) -> Dict[str, Any]:
     meta = probe_metadata(path)
-    fm = analyze_frames(path, frames_dir=frames_dir, frame_prefix=frame_prefix)
+    diagnostics = {}
+    if detect_upscale:
+        from .upscale import UpscaleAccumulator, ALGORITHM_VERSION, LIMITATIONS
+        try:
+            diagnostics["upscale"] = UpscaleAccumulator()
+        except Exception:
+            diagnostics["failed"] = True
+    fm = analyze_frames(path, frames_dir=frames_dir, frame_prefix=frame_prefix,
+                        diagnostics=diagnostics)
     out = dict(meta)
     out["quality"] = asdict(fm)
+    if not detect_upscale:
+        return out
+    try:
+        sampling = diagnostics.get("sampling", {})
+        requested = sampling.get("requested_indices", [])
+        if (not requested or sampling.get("decode_failures", 0)
+                or sampling.get("decoded_indices") != requested
+                or fm.n_frames != len(requested)):
+            diagnostics["failed"] = True
+        if diagnostics.get("failed"):
+            raise RuntimeError("diagnostic failed")
+        out["upscale_risk"] = diagnostics["upscale"].result()
+    except Exception:
+        calibration = {"status": "uncalibrated", "automatic_decision_enabled": False}
+        try:
+            from .upscale import parameter_digest, SCOPE
+            from .upscale_validation import validation_state
+            calibration = validation_state(ALGORITHM_VERSION, parameter_digest(), SCOPE)
+        except Exception:
+            pass  # 校验器故障同样不能影响质量分析，也不能冒充已经验证。
+        out["upscale_risk"] = {
+            "status": "insufficient_evidence", "algorithm_version": ALGORITHM_VERSION,
+            "valid_frames": 0, "valid_patches": 0, "scales": [],
+            "evidence_eligible": False, "diagnostic_failed": True, "calibration": calibration,
+            "reasons": ["诊断处理失败；不影响原出片结果和质量评分。"], "limitations": LIMITATIONS,
+        }
+    out["upscale_risk"]["sampling"] = diagnostics.get("sampling", {})
     return out

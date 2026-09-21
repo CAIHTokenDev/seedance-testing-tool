@@ -4,4 +4,5 @@ configs/*
 !configs/config.example.yaml
 __pycache__/
 *.pyc
-.claude/settings.local.json
+.idea/
+.claude/
