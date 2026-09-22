@@ -20,7 +20,8 @@ _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 # 支持的测试分辨率（宽×高）。config 的 run.resolution / 目标级 resolution 用它校验。
 RESOLUTIONS = {
-    "480p": (854, 480), "720p": (1280, 720), "1080p": (1920, 1080),
+    "480p": (854, 480), "720p": (1280, 720), "768p": (1366, 768),
+    "1080p": (1920, 1080), "2k": (2048, 1152),
     "1440p": (2560, 1440), "2160p": (3840, 2160),
 }
 
@@ -48,7 +49,7 @@ def _expand_env(value: Any) -> Any:
 
 @dataclass
 class ApiConf:
-    type: str = "ark"           # ark | ark-lytokens | openai_video | mock（必填，不自动探测）
+    type: str = "ark"           # ark | ark-lytokens | openai_video | minimax | mock（必填，不自动探测）
     submit_path: str = ""
     query_path: str = ""
     timeout_s: int = 60
@@ -158,13 +159,16 @@ def _parse_api(d: Dict[str, Any]) -> ApiConf:
     t = str(d.get("type", "") or "").strip().lower()
     if t in ("openai", "openai-video"):
         t = "openai_video"
-    valid = ("ark", "ark-lytokens", "openai_video", "mock")
+    if t in ("minimax_video", "minimax-video", "minimax-h3"):
+        t = "minimax"
+    valid = ("ark", "ark-lytokens", "openai_video", "minimax", "mock")
     if t not in valid:
         raise ValueError(
             f"api.type 必填且必须为 {' | '.join(valid)}（当前: {d.get('type')!r}）。"
             "\n  ark          → 火山方舟风格 /api/v3/contents/generations/tasks"
             "\n  ark-lytokens → lytokens Ark 兼容（同 Ark 路径，仅 JSON 携参，不发 fps）"
             "\n  openai_video → OpenAI 风格 /v1/video/generations（或 submit_path 用 /videos）"
+            "\n  minimax      → MiniMax V2 风格 /v2/video_generation"
             "\n  mock         → 本地合成演练"
             "\n不确定填什么：先跑 python newapi_smoke.py --api-type auto 自动适配，"
             "按打印结果回填。"

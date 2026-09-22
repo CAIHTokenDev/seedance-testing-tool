@@ -138,6 +138,32 @@ class H(BaseHTTPRequestHandler):
             else:
                 t["done"] = True
                 self._send(200, json.dumps({"id": tid, "status": "processing"}).encode())
+        elif p.startswith("/v2/query/video_generation/") and MODE == "minimax":
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid, {})
+            if t.get("done"):
+                res = t.get("resolution", "2K")
+                dur = t.get("duration", 5)
+                tokens = 243000 if res == "2K" else 108000
+                self._send(200, json.dumps({
+                    "task": {
+                        "id": tid,
+                        "model": t.get("model", "MiniMax-H3"),
+                        "status": "succeeded",
+                        "content": {"url": f"http://127.0.0.1:{self.server.server_port}/video.mp4"},
+                        "usage": {"total_seconds": dur, "completion_tokens": tokens, "total_tokens": tokens},
+                    }
+                }).encode())
+            elif not t.get("queued"):
+                t["queued"] = True
+                self._send(200, json.dumps({
+                    "task": {"id": tid, "status": "queued"}
+                }).encode())
+            else:
+                t["done"] = True
+                self._send(200, json.dumps({
+                    "task": {"id": tid, "status": "running"}
+                }).encode())
         elif p == "/video.mp4":
             self._send(200, _mp4(), ctype="video/mp4")
         elif p.startswith("/dur") and MODE == "suffix":
@@ -201,6 +227,30 @@ class H(BaseHTTPRequestHandler):
             tid = f"v-{len(TASKS)+1:04d}"
             TASKS[tid] = {}
             self._send(200, json.dumps({"id": tid}).encode())
+        elif p == "/v2/video_generation" and MODE == "minimax":
+            body = json.loads(raw or b"{}")
+            content = body.get("content") or []
+            text = (content[0].get("text") if content and isinstance(content[0], dict) else "")
+            if re.search(r"--(fps|duration|resolution|ratio)\b", text):
+                self._send(400, json.dumps({
+                    "base_resp": {"status_code": 1001, "status_msg": "prompt text should not contain command flags"}
+                }).encode())
+                return
+            model = body.get("model", "MiniMax-H3")
+            res = body.get("resolution", "768P")
+            is_max = "max" in model.lower().replace("minimax", "").replace("mini-max", "")
+            # 严格校验 MiniMax-H3-Max 不支持 2K
+            if is_max and res == "2K":
+                self._send(400, json.dumps({
+                    "base_resp": {"status_code": 1002, "status_msg": "MiniMax-H3-Max does not support 2K resolution"}
+                }).encode())
+                return
+            tid = f"mm-task-{len(TASKS)+1:04d}"
+            TASKS[tid] = {"model": model, "resolution": res, "duration": body.get("duration", 5)}
+            self._send(200, json.dumps({
+                "task_id": tid,
+                "base_resp": {"status_code": 0, "status_msg": "success"}
+            }).encode())
         else:
             self._send(404, json.dumps({"error": {"message": f"Invalid URL (POST {p})"}}).encode())
 

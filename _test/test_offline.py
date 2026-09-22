@@ -446,6 +446,9 @@ def test_auto_detect(port, mode):
     elif mode == "openai":
         check("auto-detect openai mode → openai_video", label == "openai_video")
         check("openai hit submit path", spath == "/video/generations")
+    elif mode == "minimax":
+        check("auto-detect minimax mode → minimax", label == "minimax")
+        check("minimax hit submit path default", spath == "/v2/video_generation")
     else:
         check("auto-detect videos mode → openai_video", label == "openai_video")
         check("videos hit submit path", spath == "/videos")
@@ -459,7 +462,8 @@ def test_auto_detect_exhausted(port):
     from seedance_tester.client import detect_client, ApiError
     base = f"http://127.0.0.1:{port}"
     skip = {f"{base}/v1/video/generations", f"{base}/v1/videos",
-            f"{base}/api/v3/contents/generations/tasks"}
+            f"{base}/api/v3/contents/generations/tasks",
+            f"{base}/v2/video_generation"}
     try:
         detect_client(mk_target(port, "ark"), "a red apple", {}, skip_urls=skip)
         check("all candidates skipped → error", False, "no error raised")
@@ -661,6 +665,105 @@ def test_resolution_override():
               "测试请求分辨率：<b>720p（1280×720）" in report.read_text(encoding="utf-8"))
 
 
+def test_minimax_unit():
+    """MiniMax V2 协议单元测试：配置解析、地址规整、报文构造、分辨率与时长映射、查询解析。"""
+    print("[minimax unit]")
+    from unittest.mock import Mock
+    from seedance_tester.client import make_client, MiniMaxClient, _minimax_base, ApiError
+    from seedance_tester.config import _parse_api, Target, ApiConf
+
+    check("配置识别 minimax", _parse_api({"type": "minimax"}).type == "minimax")
+    check("配置识别 minimax_video", _parse_api({"type": "minimax_video"}).type == "minimax")
+    check("配置识别 minimax-h3", _parse_api({"type": "minimax-h3"}).type == "minimax")
+
+    # 地址规整
+    check("MiniMax 地址规整裸域名", _minimax_base("https://api.minimax.cn") == "https://api.minimax.cn")
+    check("MiniMax 地址规整末尾斜杠", _minimax_base("https://api.minimax.cn/") == "https://api.minimax.cn")
+    check("MiniMax 地址规整剥离 /v2", _minimax_base("https://api.minimax.cn/v2") == "https://api.minimax.cn")
+    check("MiniMax 地址规整剥离 /v1", _minimax_base("http://proxy.com/v1") == "http://proxy.com")
+
+    # MiniMax-H3 客户端分发与报文构造
+    target_h3 = Target(channel="mm", base_url="https://api.minimax.cn", model="MiniMax-H3",
+                       api=ApiConf(type="minimax"))
+    c_h3 = make_client(target_h3)
+    check("make_client 分发 MiniMaxClient", isinstance(c_h3, MiniMaxClient))
+    check("默认提交 URL", c_h3.submit_url() == "https://api.minimax.cn/v2/video_generation")
+    check("明确声明不支持图生视频（仅支持文生视频）", c_h3.image_input_support("base64") is False)
+
+    # 报文构造与参数映射 - MiniMax-H3
+    body_h3 = c_h3._build_body("test prompt", {"resolution": "1080p", "duration_s": 10, "aspect_ratio": "16:9"})
+    check("H3 1080p 映射为 2K", body_h3["resolution"] == "2K")
+    check("H3 保持纯净文本无后缀", body_h3["content"] == [{"type": "text", "text": "test prompt"}])
+    check("H3 时长为 10", body_h3["duration"] == 10)
+    check("H3 ratio 为 16:9", body_h3["ratio"] == "16:9")
+
+    # H3 720p/768p 映射为 768P
+    check("H3 720p 映射为 768P", c_h3._build_body("p", {"resolution": "720p"})["resolution"] == "768P")
+    check("H3 768p 映射为 768P", c_h3._build_body("p", {"resolution": "768p"})["resolution"] == "768P")
+    check("H3 2k 映射为 2K", c_h3._build_body("p", {"resolution": "2k"})["resolution"] == "2K")
+    # H3 时长截断 4~15s
+    check("H3 时长下限 4s", c_h3._build_body("p", {"duration_s": 2})["duration"] == 4)
+    check("H3 时长上限 15s", c_h3._build_body("p", {"duration_s": 20})["duration"] == 15)
+    check("纯文本 adaptive 回退 16:9", c_h3._build_body("p", {"aspect_ratio": "adaptive"})["ratio"] == "16:9")
+
+    # 报文构造与参数映射 - MiniMax-H3-Max（不支持 2K，时长 5~15s）
+    target_max = Target(channel="mm", base_url="https://api.minimax.cn", model="MiniMax-H3-Max",
+                        api=ApiConf(type="minimax"))
+    c_max = make_client(target_max)
+    body_max_1080 = c_max._build_body("test", {"resolution": "1080p", "duration_s": 3})
+    check("H3-Max 不支持 2K（1080p 限制为 768P）", body_max_1080["resolution"] == "768P")
+    check("H3-Max 时长下限 5s（3s 截断为 5s）", body_max_1080["duration"] == 5)
+    check("H3-Max 支持 480P", c_max._build_body("test", {"resolution": "480p"})["resolution"] == "480P")
+
+    # 提交与查询 Mock 测试
+    c_h3.session.post = Mock(return_value=Mock(status_code=200, text='{"task_id": "mm-test-123"}', json=lambda: {
+        "task_id": "mm-test-123",
+        "base_resp": {"status_code": 0, "status_msg": "success"},
+    }))
+    sub = c_h3.submit("a cute cat", {"resolution": "768p", "duration_s": 5})
+    check("H3 提交成功并提取 task_id", sub.task_id == "mm-test-123")
+
+    # base_resp 业务错误校验
+    c_h3.session.post = Mock(return_value=Mock(status_code=200, text='{"base_resp": {"status_code": 1001, "status_msg": "param error"}}', json=lambda: {
+        "task_id": "mm-err",
+        "base_resp": {"status_code": 1001, "status_msg": "param error"},
+    }))
+    try:
+        c_h3.submit("error prompt", {})
+        check("base_resp 错误触发异常", False)
+    except ApiError as e:
+        check("base_resp 错误触发异常", "1001" in str(e) and "param error" in str(e))
+
+    # 轮询状态与用量提取
+    c_h3.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "task": {
+            "id": "mm-test-123",
+            "status": "succeeded",
+            "content": {"url": "https://cdn.example.com/out.mp4"},
+            "usage": {"total_seconds": 5, "total_tokens": 108000, "completion_tokens": 108000},
+        }
+    }))
+    res = c_h3.poll("mm-test-123")
+    check("poll 提取 status", res["status"] == "succeeded")
+    check("poll 提取 video_url", res["video_url"] == "https://cdn.example.com/out.mp4")
+    check("poll 从 task.usage 提取 token 用量", res["usage"].get("completion_tokens") == 108000)
+
+
+def test_minimax_gateway(port):
+    print(f"[minimax client :{port}]")
+    from seedance_tester.client import make_client
+    target = mk_target(port, "minimax")
+    target.model = "MiniMax-H3"
+    client = make_client(target)
+    sub = client.submit("a red apple", {"resolution": "768p", "duration_s": 5})
+    check("minimax submit task id", sub.task_id.startswith("mm-task-"), sub.task_id)
+    url, _, last = client.wait_for_video(sub.task_id)
+    check("minimax poll returns video url", url.endswith(".mp4"), url)
+    check("minimax poll extracts usage", last.get("usage", {}).get("completion_tokens") == 108000)
+    data = client.download(url)
+    check("minimax download mp4 works", len(data) > 100000)
+
+
 def test_wrong_type(port):
     print(f"[wrong type error :{port}]")
     from seedance_tester.client import make_client, ApiError
@@ -703,6 +806,7 @@ if __name__ == "__main__":
     test_ark_body_fields()
     test_ark_lytokens_body_fields()
     test_openai_body_fields()
+    test_minimax_unit()
     test_ark_base()
     test_resolution_override()
     test_baseline_flow()
@@ -712,7 +816,8 @@ if __name__ == "__main__":
         for mode, port, fn in [("ark", 8901, test_ark),
                                ("openai", 8902, test_openai),
                                ("videos", 8903, test_videos),
-                               ("suffix", 8905, test_suffix_only_gateway)]:
+                               ("suffix", 8905, test_suffix_only_gateway),
+                               ("minimax", 8906, test_minimax_gateway)]:
             procs.append(run_gateway(mode, port))
             fn(port)
             if mode != "suffix":  # suffix 网关不参与 detect 候选验证

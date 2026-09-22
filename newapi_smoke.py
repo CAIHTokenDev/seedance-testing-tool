@@ -51,7 +51,7 @@ def _resolution_cap(e: ApiError, requested: str) -> str:
     if e.status != 400 or "resolution" not in str(e).lower():
         return ""
     found = sorted((r for r in RES_DIMS if r in str(e).lower() and r != requested),
-                   key=lambda r: int(r[:-1]))
+                   key=lambda r: RES_DIMS[r][1])
     return found[-1] if found else ""
 
 
@@ -78,6 +78,8 @@ def _print_fix_advice(ctype: str, cpath: str) -> None:
     print("💡 请把命中的协议固化进 config（对应渠道条目的 api: 段）：")
     if ctype in ("ark", "ark-lytokens"):
         print(f"      type: {ctype}           # submit_path 留空用默认")
+    elif ctype == "minimax":
+        print("      type: minimax           # submit_path 留空用默认 (/v2/video_generation)")
     elif cpath == "/videos":
         print("      type: openai_video")
         print("      submit_path: /videos")
@@ -102,7 +104,7 @@ def main(argv=None) -> int:
     ap.add_argument("--base-url", help="覆盖：网关地址（如 https://token.caih.com/v1）")
     ap.add_argument("--key", help="覆盖：API key（也可用环境变量 SEEDANCE_API_KEY）")
     ap.add_argument("--model", help="覆盖/筛选：模型名")
-    ap.add_argument("--api-type", choices=["auto", "ark", "ark-lytokens", "openai_video", "mock"],
+    ap.add_argument("--api-type", choices=["auto", "ark", "ark-lytokens", "openai_video", "minimax", "mock"],
                     help="协议类型：默认取 config 的 api.type；--base-url 直连默认 auto（自动适配）")
     ap.add_argument("--resolution", choices=list(RES_DIMS),
                     help="单发请求分辨率；默认取 config 的 resolution（目标级 > run 段），"

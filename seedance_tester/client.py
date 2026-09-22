@@ -78,7 +78,7 @@ def _safe_api_error(status: Optional[int], data: Any, stage: str) -> ApiError:
         code = value.get("code")
         if isinstance(code, str) and code.lower() in _IMAGE_ERROR_CODES:
             known = code.lower()
-        for key in ("error", "data", "raw"):
+        for key in ("error", "data", "raw", "task"):
             scan(value.get(key), depth + 1)
 
     scan(data)
@@ -120,6 +120,16 @@ def _ark_base(base_url: str) -> str:
     if b.endswith("/v1"):
         return b[: -len("/v1")] + "/api/v3"
     return b + "/api/v3"
+
+
+def _minimax_base(base_url: str) -> str:
+    """规整出 MiniMax 基础路径（去掉末尾 /v2 或 /v1，避免拼接 /v2/video_generation 造成路径叠合）。"""
+    b = (base_url or "https://api.minimax.cn").rstrip("/")
+    if b.endswith("/v2"):
+        return b[: -len("/v2")]
+    if b.endswith("/v1"):
+        return b[: -len("/v1")]
+    return b
 
 
 def _join(base: str, path: str) -> str:
@@ -180,7 +190,7 @@ def _extract_usage(data: Any) -> Dict[str, Any]:
                 found[k] = d[k]
         if found:
             return
-        for key in ("data", "result"):
+        for key in ("data", "result", "task"):
             _scan(d.get(key), depth + 1)
 
     _scan(data)
@@ -457,8 +467,18 @@ class OpenAIVideoClient(BaseClient):
         def _from_dict(d: Dict[str, Any]) -> Optional[str]:
             for key in ("video_url", "url", "download_url", "result_url"):
                 v = d.get(key)
-                if isinstance(v, str) and v:
+                if isinstance(v, str) and v and (v.startswith("http://") or v.startswith("https://")):
                     return v
+            c = d.get("content")
+            if isinstance(c, dict):
+                u = c.get("url") or c.get("video_url")
+                if isinstance(u, str) and u and (u.startswith("http://") or u.startswith("https://")):
+                    return u
+            t = d.get("task")
+            if isinstance(t, dict):
+                hit_task = _from_dict(t)
+                if hit_task:
+                    return hit_task
             return None
 
         if not isinstance(data, dict):
@@ -555,6 +575,127 @@ class MockClient(BaseClient):
         return synthesize_video_bytes(self.t.mock)
 
 
+def _is_minimax_max(model: str) -> bool:
+    # 排除 MiniMax 品牌前缀自带的 "max"，识别 -Max / _Max 等变体
+    m = (model or "").lower().replace("minimax", "").replace("mini-max", "")
+    return "max" in m
+
+
+def _map_minimax_resolution(model: str, res: Optional[str]) -> str:
+    """根据 MiniMax 模型规范映射分辨率：
+    - MiniMax-H3: 支持 768P、2K（默认 2K，720p/768p -> 768P）
+    - MiniMax-H3-Max: 支持 480P、768P（不支持 2K；默认 768P，480p -> 480P）
+    """
+    is_max = _is_minimax_max(model)
+    r = str(res or "").strip().lower()
+    up = str(res or "").strip().upper()
+
+    if is_max:
+        if r in ("480p", "480") or up == "480P":
+            return "480P"
+        return "768P"  # H3-Max 不支持 2K，1080p/2k/720p 等均限制到最高 768P
+
+    # MiniMax-H3
+    if r in ("720p", "768p", "768", "480p", "480") or up == "768P":
+        return "768P"
+    return "2K"
+
+
+def _clamp_minimax_duration(model: str, dur: Optional[Any]) -> int:
+    """MiniMax-H3 时长 4~15s，MiniMax-H3-Max 时长 5~15s。"""
+    min_s = 5 if _is_minimax_max(model) else 4
+    if dur is None:
+        return 5
+    try:
+        val = int(round(float(dur)))
+        return max(min_s, min(15, val))
+    except (ValueError, TypeError):
+        return 5
+
+
+class MiniMaxClient(BaseClient):
+    """MiniMax V2 视频生成客户端：POST {base}/v2/video_generation，查询 GET {base}/v2/query/video_generation/{id}。
+
+    仅支持文生视频（T2V）：纯净 JSON 提示词，无 Ark 文本后缀。
+    模型适配：
+      - MiniMax-H3: 分辨率 768P / 2K，时长 4~15 秒；
+      - MiniMax-H3-Max: 分辨率 480P / 768P（不支持 2K），时长 5~15 秒。
+    """
+
+    def __init__(self, target: Target):
+        super().__init__(target)
+        self.minimax_base = _minimax_base(target.base_url)
+        self.submit_path = target.api.submit_path or "/v2/video_generation"
+        self.query_path = target.api.query_path or "/v2/query/video_generation/{id}"
+
+    def submit_url(self) -> str:
+        return _join(self.minimax_base, self.submit_path)
+
+    def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        model = self.t.model or "MiniMax-H3"
+        resolution = _map_minimax_resolution(model, params.get("resolution"))
+        duration = _clamp_minimax_duration(model, params.get("duration_s"))
+        ratio = params.get("aspect_ratio") or "16:9"
+        if ratio == "adaptive":
+            ratio = "16:9"  # MiniMax 纯文本生成不支持 adaptive，须显式指定比例
+
+        body: Dict[str, Any] = {
+            "model": model,
+            "content": [{"type": "text", "text": prompt}],
+            "resolution": resolution,
+            "duration": duration,
+            "ratio": ratio,
+        }
+        return body
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        url = self.submit_url()
+        body = self._build_body(prompt, params)
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
+        if r.status_code not in (200, 201, 202):
+            hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
+            raise ApiError(f"MiniMax 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
+                           r.status_code, r.text[:300])
+        try:
+            data = r.json()
+        except Exception:
+            hint = f"\n{TYPE_HINT}" if "html" in (r.headers.get("content-type") or "").lower() else ""
+            raise ApiError(f"MiniMax 提交响应不是有效 JSON (HTTP {r.status_code})，网关可能为 OpenAI 代理（可尝试 api.type: openai_video）: {r.text[:200]}{hint}",
+                           r.status_code, r.text[:300])
+        if not isinstance(data, dict):
+            raise ApiError("MiniMax 提交响应格式无效", r.status_code, r.text[:300])
+        base_resp = data.get("base_resp")
+        if isinstance(base_resp, dict) and base_resp.get("status_code", 0) != 0:
+            code = base_resp.get("status_code")
+            msg = base_resp.get("status_msg") or ""
+            raise ApiError(f"MiniMax 业务错误 ({code}): {msg}", r.status_code, r.text[:300], code=str(code))
+        task_id = data.get("task_id") or data.get("id") or (data.get("task") or {}).get("id")
+        if not task_id:
+            raise ApiError(f"MiniMax 提交响应缺少 task_id: {r.text[:200]}", body=r.text[:300])
+        return SubmitResult(task_id=str(task_id), raw=data)
+
+    def image_input_support(self, transport: str) -> bool:
+        # 用户明确要求仅支持文生视频，不扩展图生视频
+        return False
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        path = self.query_path.format(id=task_id)
+        url = _join(self.minimax_base, path)
+        r = self.session.get(url, timeout=self.t.api.timeout_s)
+        if r.status_code != 200:
+            raise _safe_api_error(r.status_code, _response_data(r), "poll")
+        try:
+            data = r.json()
+        except Exception:
+            raise ApiError(f"MiniMax 查询响应不是有效 JSON (HTTP {r.status_code}): {r.text[:200]}", r.status_code, r.text[:300])
+        task = data.get("task") if isinstance(data.get("task"), dict) else data
+        status = (task.get("status") or data.get("status") or "").strip().lower()
+        content = task.get("content")
+        video_url = (content.get("url") if isinstance(content, dict) else None) or task.get("video_url") or task.get("url")
+        usage = _extract_usage(data)
+        return {"status": status, "video_url": video_url, "usage": usage, "raw": data}
+
+
 # --- 客户端构造（协议类型由 config 显式指定，填错直接报错）---
 
 TYPE_HINT = (
@@ -562,13 +703,14 @@ TYPE_HINT = (
     "  api.type: ark           → 火山方舟风格  POST <base>/../api/v3/contents/generations/tasks\n"
     "  api.type: ark-lytokens  → lytokens Ark 兼容（同 Ark 路径，仅 JSON 携参，不发 fps）\n"
     "  api.type: openai_video  → OpenAI 风格   POST <base>/video/generations（或 submit_path: /videos）\n"
+    "  api.type: minimax       → MiniMax V2 视频  POST <base>/v2/video_generation\n"
     "  api.type: mock          → 本地合成演练\n"
     "不确定填什么：python newapi_smoke.py --api-type auto（自动适配并打印应固化的写法）。"
 )
 
 
 def make_client(target: Target) -> BaseClient:
-    """按 target.api.type 构造客户端。type 必填：ark | ark-lytokens | openai_video | mock。"""
+    """按 target.api.type 构造客户端。type 必填：ark | ark-lytokens | openai_video | minimax | mock。"""
     t = (target.api.type or "").strip().lower()
     if t == "ark":
         return ArkClient(target)
@@ -578,10 +720,12 @@ def make_client(target: Target) -> BaseClient:
         # submit_path 含 videos 则用 /videos 变体，默认 /video/generations
         v = "videos" if "videos" in (target.api.submit_path or "") else "video/generations"
         return OpenAIVideoClient(target, v)
+    if t in ("minimax", "minimax_video", "minimax-video", "minimax-h3"):
+        return MiniMaxClient(target)
     if t == "mock":
         return MockClient(target)
     raise ValueError(
-        f"api.type 填写无效: {target.api.type!r}。必须为 ark | ark-lytokens | openai_video | mock。\n{TYPE_HINT}"
+        f"api.type 填写无效: {target.api.type!r}。必须为 ark | ark-lytokens | openai_video | minimax | mock。\n{TYPE_HINT}"
     )
 
 
@@ -596,6 +740,7 @@ def _candidate_specs():
         ("openai_video", "video/generations"),
         ("openai_video", "videos"),
         ("ark", ""),
+        ("minimax", ""),
     ]
 
 
@@ -615,7 +760,12 @@ def detect_client(target: Target, prompt: str, params: Dict[str, Any],
     target.api.submit_path = ""  # 自动适配一律用各候选默认路径
     try:
         for ctype, variant in _candidate_specs():
-            client = ArkClient(target) if ctype == "ark" else OpenAIVideoClient(target, variant)
+            if ctype == "ark":
+                client = ArkClient(target)
+            elif ctype == "minimax":
+                client = MiniMaxClient(target)
+            else:
+                client = OpenAIVideoClient(target, variant)
             url = client.submit_url()
             if url in skip:
                 continue
