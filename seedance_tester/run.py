@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-from . import __version__
+from . import __version__, ensure_utf8_stdio
 from . import billing
 from .analyzer import analyze_video, ProbeError, require_ffprobe
 from .client import BaseClient, make_client, ApiError
@@ -421,10 +421,12 @@ def _write_central_baseline(cfg: Config, target: Target, baseline: Dict[str, Any
     import filelock  # 延迟导入：不用 --save-baseline 的运行零依赖
     p = Path(cfg.run.baselines_dir) / "baselines.yaml"
     lock_p = p.with_suffix(".lock")
+    # 建目录必须在加锁之前：filelock 打开锁文件时父目录必须已存在，
+    # 否则首次固化（目录尚未创建）直接 FileNotFoundError，固化值全丢。
+    p.parent.mkdir(parents=True, exist_ok=True)
     with filelock.FileLock(str(lock_p), timeout=120):
         data: Dict[str, Any] = {}
         try:
-            p.parent.mkdir(parents=True, exist_ok=True)
             if p.exists():
                 data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         except Exception:
@@ -463,6 +465,8 @@ def _append_index(cfg: Config, target: Target, stamp: str, agg: Dict[str, Any],
     """追加本轮汇总到 index.json（固化轮 report 为 null）。多终端并发时加文件锁串行写。"""
     import filelock
     idx_path = Path(cfg.run.output_root) / "index.json"
+    # 同 _write_central_baseline：锁文件要求父目录先存在（首次运行 output/ 还没建）
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
     with filelock.FileLock(str(idx_path) + ".lock", timeout=120):
         rows = []
         if idx_path.exists():
@@ -480,6 +484,7 @@ def _append_index(cfg: Config, target: Target, stamp: str, agg: Dict[str, Any],
 
 
 def main(argv=None) -> int:
+    ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Seedance 渠道满血质检（通用）")
     ap.add_argument("--config", required=True, help="config 路径（yaml，models 列表可含多个目标）")
     ap.add_argument("--suite", choices=["quick", "full"],

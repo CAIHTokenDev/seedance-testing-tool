@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from seedance_tester import billing  # noqa: E402
+from seedance_tester import billing, ensure_utf8_stdio  # noqa: E402
 from seedance_tester.analyzer import probe_metadata, ProbeError  # noqa: E402
 from seedance_tester.client import (ApiError, detect_client,  # noqa: E402
                                     make_client)
@@ -99,6 +99,7 @@ def list_models(base_url: str, api_key: str) -> list:
 
 
 def main(argv=None) -> int:
+    ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="New API 网关视频协议冒烟")
     ap.add_argument("--config", help="config 路径（取 models[0] 或 --model 匹配项）")
     ap.add_argument("--base-url", help="覆盖：网关地址（如 https://token.caih.com/v1）")

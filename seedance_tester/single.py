@@ -1,0 +1,359 @@
+"""单用例执行入口：平台（Go 侧）逐用例起一个进程，而不是一次跑完整套件。
+
+为什么不是一次跑完（`run.py --suite full`）：
+  · 平台靠断点快照实现暂停/恢复。黑盒进程只能杀，恢复得从头重跑，白烧生成额度。
+  · 逐用例起进程时，暂停在用例边界生效、恢复跳过已完成的用例。
+  · 进度天然准确，不必解析 stdout 日志。
+代价是每个进程多付一次解释器 + OpenCV 导入（约 0.5s）。full 套件 14 次生成要
+20-40 分钟，这点开销占比 <2%，可以忽略。
+
+用法：
+    python -m seedance_tester.single --target-json '{...}' --case-json '{...}' \\
+        --out-dir /tmp/xxx [--ffprobe /path] [--ffmpeg /path] [--cv2-threads 1]
+
+    python -m seedance_tester.single --list-cases          # 枚举用例库（供平台冻结指纹）
+    python -m seedance_tester.single --probe               # 自检：依赖是否齐备
+
+约定（Go 侧按此对接）：
+  · 结果写入 <out-dir>/result.json，成功失败都写；Go 读文件而不解析 stdout。
+  · stdout 只打一行 `RESULT <path>`，其余进度信息走 stderr。
+  · 退出码：0 成功 | 1 生成/分析失败 | 2 参数或配置错误 | 3 依赖缺失
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import analyzer, billing, ensure_utf8_stdio, scorer
+from .analyzer import ProbeError
+from .client import ApiError, BaseClient, make_client
+from .config import ApiConf, BaselineConf, RESOLUTIONS, Target, VlmConf
+
+# 与 run.py 的 resolution_wh 同口径：分辨率只按目标配置，没有全局设置
+_EXIT_OK, _EXIT_RUN, _EXIT_CONF, _EXIT_DEP = 0, 1, 2, 3
+
+
+def log(msg: str) -> None:
+    """进度一律走 stderr：stdout 留给机器读的那一行结果路径。"""
+    print(f"[{_dt.datetime.now().strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+# ======================== 目标构造 ========================
+
+def target_from_json(raw: str) -> Target:
+    """把平台传来的目标 JSON 还原成 Target。
+
+    字段与 config.yaml 的 models[] 一致，但 api_key 由平台在调用时刻注入明文
+    （平台侧密钥是 AES-GCM 加密存储的，子进程只能收明文；临时目录由平台负责
+    0600 权限与退出清理）。
+    """
+    try:
+        d = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"--target-json 不是合法 JSON: {e}") from e
+    if not isinstance(d, dict):
+        raise ValueError("--target-json 须为 JSON 对象")
+
+    api_d = d.get("api") or {}
+    api_type = str(api_d.get("type", "") or "").strip().lower()
+    # 与 config.py 的 _parse_api 同口径归一化：别名都折回规范值
+    if api_type in ("openai", "openai-video"):
+        api_type = "openai_video"
+    if api_type in ("minimax_video", "minimax-video", "minimax-h3"):
+        api_type = "minimax"
+    valid = ("ark", "ark-lytokens", "openai_video", "minimax", "mock")
+    if api_type not in valid:
+        raise ValueError(f"api.type 必填且须为 {' | '.join(valid)}（当前 {api_d.get('type')!r}）")
+
+    api = ApiConf(
+        type=api_type,
+        submit_path=str(api_d.get("submit_path", "") or ""),
+        query_path=str(api_d.get("query_path", "") or ""),
+        timeout_s=int(api_d.get("timeout_s", 60)),
+        poll_interval_s=int(api_d.get("poll_interval_s", 5)),
+        max_wait_s=int(api_d.get("max_wait_s", 900)),
+    )
+
+    base_url = str(d.get("base_url", "") or "").rstrip("/")
+    model = str(d.get("model", "") or "")
+    if api_type != "mock":
+        if not base_url:
+            raise ValueError("非 mock 目标缺少 base_url")
+        if not model:
+            raise ValueError("非 mock 目标缺少 model")
+    else:
+        base_url = base_url or "mock://local"
+        model = model or "mock-seedance"
+
+    res = d.get("resolution") or None
+    if res not in (None, ""):
+        res = str(res).strip().lower()
+        if res not in RESOLUTIONS:
+            raise ValueError(f"resolution 无效: {res!r}，可选 {' | '.join(RESOLUTIONS)}")
+    else:
+        res = None
+
+    b = d.get("baseline") or {}
+    v = d.get("vlm") or {}
+    return Target(
+        channel=str(d.get("channel", "") or "ch"),
+        base_url=base_url,
+        model=model,
+        api_key=str(d.get("api_key", "") or ""),
+        group=str(d.get("group", "") or ""),
+        api=api,
+        baseline=BaselineConf(
+            bitrate_kbps_ref=b.get("bitrate_kbps_ref"),
+            sharpness_ref=b.get("sharpness_ref"),
+            latency_p50_ref=(float(b["latency_p50_ref"])
+                             if b.get("latency_p50_ref") not in (None, "") else None),
+        ),
+        vlm=VlmConf(
+            enabled=bool(v.get("enabled", False)),
+            base_url=str(v.get("base_url", "") or ""),
+            model=str(v.get("model", "") or ""),
+            api_key=str(v.get("api_key", "") or ""),
+        ),
+        mock=d.get("mock") or {},
+        resolution=res,
+    )
+
+
+def load_prompts(path: str) -> List[Dict[str, Any]]:
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"指纹用例库不存在: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        data = data.get("cases", [])
+    if not data:
+        raise ValueError("指纹用例库为空")
+    return data
+
+
+# ======================== 单用例执行 ========================
+
+def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
+             out_dir: Path, save_video: bool, save_frames: bool,
+             case_index: int, round_no: int) -> Dict[str, Any]:
+    """提交一个用例、等出片、下载、实测、评分。返回结果 dict（不抛异常，失败也返回）。"""
+    videos_dir = out_dir / "videos"
+    frames_dir = out_dir / "frames"
+    videos_dir.mkdir(parents=True, exist_ok=True)
+    if save_frames:
+        frames_dir.mkdir(parents=True, exist_ok=True)
+
+    name = case.get("name", f"case{case_index}")
+    # 分辨率覆盖口径与 run.py 一致：目标级 > 用例默认。覆盖时请求与兑现下限
+    # （min_width/min_height）同步改写，时长/帧率下限不变。
+    if target.resolution:
+        ow, oh = RESOLUTIONS[target.resolution]
+        case = dict(case, resolution=target.resolution, min_width=ow, min_height=oh)
+
+    req_w, req_h = RESOLUTIONS.get(str(case.get("resolution", "1080p")).lower(), (1920, 1080))
+    req = {
+        "resolution": case.get("resolution", "1080p"),
+        "width": req_w, "height": req_h,
+        "duration_s": case.get("duration_s", 10),
+        "fps": case.get("fps", 24),
+    }
+    params = {"resolution": req["resolution"], "duration_s": req["duration_s"],
+              "fps": req["fps"]}
+
+    out: Dict[str, Any] = {
+        "ok": False, "case": name, "index": case_index, "round": round_no,
+        "prompt": case.get("prompt", ""), "request": req, "error": None,
+        "video": None, "frames": [], "meta": None,
+        "params_score": None, "capability_score": None, "quality_score": None,
+        "score": None, "latency_s": None,
+        "usage_tokens": None, "expected_tokens": None, "token_ratio": None,
+        "token_verdict": "unknown", "anomalies": [],
+    }
+
+    try:
+        log(f"提交用例「{name}」（{req['resolution']}/{req['duration_s']}s/{req['fps']}fps）…")
+        sub = client.submit(case.get("prompt", ""), params)
+        url, elapsed, raw = client.wait_for_video(sub.task_id, log=log)
+        log(f"出片 {elapsed:.0f}s，下载中…")
+        data = client.download(url)
+
+        vname = f"{case_index:02d}_{name}_r{round_no}.mp4"
+        if save_video:
+            (videos_dir / vname).write_bytes(data)
+            vpath = videos_dir / vname
+        else:
+            # 不留物证时也要能分析：落临时文件，分析完即删
+            vpath = videos_dir / f".{vname}.tmp"
+            vpath.write_bytes(data)
+
+        fdir = str(frames_dir / f"{case_index:02d}_{name}_r{round_no}") if save_frames else None
+        try:
+            meta = analyzer.analyze_video(str(vpath), frames_dir=fdir,
+                                          frame_prefix=f"{case_index:02d}_{name}_r{round_no}")
+        finally:
+            if not save_video:
+                vpath.unlink(missing_ok=True)
+
+        p = scorer.score_params(meta, req)
+        cap = scorer.score_capability(meta, case)
+        q = scorer.score_quality(meta, meta.get("quality", {}),
+                                 target.baseline.bitrate_kbps_ref,
+                                 target.baseline.sharpness_ref)
+        per_score = round(0.5 * cap["score"] + 0.3 * p["score"] + 0.2 * q["score"], 1)
+
+        # token 计费核对：必测项，但不计入五维分数——计费作弊与画质参水分开呈现
+        ta = billing.audit((raw or {}).get("usage"), meta.get("width"),
+                           meta.get("height"), meta.get("fps"), meta.get("duration_s"))
+
+        frames_rel: List[str] = []
+        if fdir:
+            fp = Path(fdir)
+            if fp.exists():
+                frames_rel = sorted(f"{fp.name}/{f.name}" for f in fp.glob("*.jpg"))
+
+        out.update(
+            ok=True, latency_s=round(elapsed, 1), meta=meta,
+            params_score=p, capability_score=cap, quality_score=q, score=per_score,
+            video=vname if save_video else None, frames=frames_rel,
+            usage_tokens=ta["reported_tokens"], expected_tokens=ta["expected_tokens"],
+            token_ratio=ta["ratio"], token_verdict=ta["verdict"],
+        )
+        if ta["verdict"] == "inflated":
+            out["anomalies"].append({
+                "kind": "token_inflated",
+                "request": f"{req['resolution']}/{req['duration_s']}s/{req['fps']}fps",
+                "actual": f"上报 {ta['reported_tokens']:,} tokens（推算 {ta['expected_tokens']:,}）",
+                "issue": f"token 明显虚增 +{(ta['ratio'] - 1) * 100:.0f}%（比值 {ta['ratio']:.2f}）",
+            })
+
+        # 参数兑现异常：逐项对照请求值与实测值，固定证据
+        issues = []
+        if meta.get("width") and meta["width"] < req["width"] * 0.97:
+            issues.append(f"宽度 {meta['width']} < 请求 {req['width']}")
+        if meta.get("height") and meta["height"] < req["height"] * 0.97:
+            issues.append(f"高度 {meta['height']} < 请求 {req['height']}")
+        if meta.get("duration_s") and meta["duration_s"] < req["duration_s"] * 0.9:
+            issues.append(f"时长 {meta['duration_s']}s < 请求 {req['duration_s']}s")
+        if meta.get("fps") and meta["fps"] < req["fps"] * 0.9:
+            issues.append(f"帧率 {meta['fps']} < 请求 {req['fps']}")
+        if issues:
+            out["anomalies"].append({
+                "kind": "param_shortfall",
+                "request": f"{req['resolution']}/{req['duration_s']}s/{req['fps']}fps",
+                "actual": (f"{meta.get('width')}×{meta.get('height')}/"
+                           f"{meta.get('duration_s')}s/{meta.get('fps')}fps/"
+                           f"{meta.get('bitrate_kbps')}kbps"),
+                "issue": "；".join(issues),
+            })
+        log(f"完成：{meta.get('width')}×{meta.get('height')} {meta.get('duration_s')}s "
+            f"{meta.get('fps')}fps {meta.get('bitrate_kbps')}kbps 得分 {per_score}")
+
+    except (ApiError, ProbeError) as e:
+        out["error"] = str(e)
+        log(f"失败: {e}")
+    except Exception as e:  # noqa: BLE001 — 子进程要把任何异常转成结构化结果，不能裸崩
+        out["error"] = f"{type(e).__name__}: {e}"
+        log(f"异常: {e}")
+    return out
+
+
+# ======================== CLI ========================
+
+def _write_result(out_dir: Path, result: Dict[str, Any]) -> Path:
+    p = out_dir / "result.json"
+    p.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ensure_utf8_stdio()
+    ap = argparse.ArgumentParser(description="Seedance 单用例执行（平台逐用例调用）")
+    ap.add_argument("--target-json", help="目标配置 JSON（见 target_from_json）")
+    ap.add_argument("--case-json", help="单个用例 JSON（取自 prompts.json 的一条）")
+    ap.add_argument("--case-index", type=int, help="用例序号（写入产物文件名，用于回溯）")
+    ap.add_argument("--round", type=int, default=1, help="第几轮（基线固化重跑时递增）")
+    ap.add_argument("--out-dir", help="产物与 result.json 的输出目录")
+    ap.add_argument("--prompts", default="prompts.json", help="指纹用例库路径（--list-cases 用）")
+    ap.add_argument("--no-save-video", action="store_true", help="不保留视频原件（只做分析）")
+    ap.add_argument("--no-save-frames", action="store_true", help="不保留抽帧图")
+    # 外部二进制与线程数：平台侧做成配置项下发（弱服务器必须限制 OpenCV 线程数）
+    ap.add_argument("--ffprobe", default=None, help="ffprobe 绝对路径；留空自动探测")
+    ap.add_argument("--ffmpeg", default=None, help="ffmpeg 绝对路径；留空自动探测")
+    ap.add_argument("--cv2-threads", type=int, default=0, help="OpenCV 线程数，0=不限制")
+    ap.add_argument("--list-cases", action="store_true", help="枚举用例库并退出（供平台冻结指纹）")
+    ap.add_argument("--probe", action="store_true", help="自检依赖并退出")
+    args = ap.parse_args(argv)
+
+    # 先应用运行时配置，再走任何需要 cv2/ffprobe 的分支
+    analyzer.configure(ffprobe=args.ffprobe, ffmpeg=args.ffmpeg,
+                       cv2_threads=args.cv2_threads)
+
+    if args.probe:
+        exe = analyzer._find_ffprobe()
+        import cv2
+        print(json.dumps({
+            "ok": bool(exe),
+            "ffprobe": exe or None,
+            "ffmpeg": analyzer.FFMPEG_PATH or None,
+            "cv2_threads": cv2.getNumThreads(),
+            "cv2_version": cv2.__version__,
+        }, ensure_ascii=False))
+        return _EXIT_OK if exe else _EXIT_DEP
+
+    if args.list_cases:
+        try:
+            cases = load_prompts(args.prompts)
+        except Exception as e:  # noqa: BLE001
+            print(f"用例库加载失败: {e}", file=sys.stderr)
+            return _EXIT_CONF
+        print(json.dumps({"cases": cases}, ensure_ascii=False))
+        return _EXIT_OK
+
+    if not args.target_json or not args.case_json or not args.out_dir:
+        print("缺少 --target-json / --case-json / --out-dir", file=sys.stderr)
+        return _EXIT_CONF
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        target = target_from_json(args.target_json)
+        case = json.loads(args.case_json)
+        if not isinstance(case, dict):
+            raise ValueError("--case-json 须为 JSON 对象")
+    except (ValueError, json.JSONDecodeError) as e:
+        _write_result(out_dir, {"ok": False, "error": f"参数错误: {e}"})
+        print(f"参数错误: {e}", file=sys.stderr)
+        return _EXIT_CONF
+
+    # 真实渠道必须有 ffprobe：OpenCV 兜底拿不到码率，质量维度会失真
+    if target.api.type != "mock" and not analyzer._find_ffprobe():
+        _write_result(out_dir, {"ok": False, "error": analyzer.FFPROBE_HINT})
+        print(analyzer.FFPROBE_HINT, file=sys.stderr)
+        return _EXIT_DEP
+
+    try:
+        client = make_client(target)
+    except ValueError as e:
+        _write_result(out_dir, {"ok": False, "error": f"配置错误: {e}"})
+        print(f"配置错误: {e}", file=sys.stderr)
+        return _EXIT_CONF
+
+    log(f"目标 {target.channel}/{target.model}（协议 {target.api.type}）")
+    result = run_case(client, target, case,
+                      out_dir=out_dir,
+                      save_video=not args.no_save_video,
+                      save_frames=not args.no_save_frames,
+                      case_index=args.case_index if args.case_index is not None else 0,
+                      round_no=args.round)
+    p = _write_result(out_dir, result)
+    print(f"RESULT {p}")
+    return _EXIT_OK if result.get("ok") else _EXIT_RUN
+
+
+if __name__ == "__main__":
+    sys.exit(main())
