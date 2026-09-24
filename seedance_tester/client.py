@@ -99,6 +99,25 @@ def _response_data(response) -> Any:
         return {}
 
 
+def _json_or_raise(response, stage: str, what: str) -> Any:
+    """HTTP 200 但响应体不是 JSON 时给出可诊断的报错。
+
+    中转网关在路径不对、后端异常或鉴权失效时常返回 HTML 错误页（HTTP 200 + text/html），
+    直接调 r.json() 会抛裸 JSONDecodeError——报错信息里既没有 URL 也没有响应内容，
+    排查时完全不知道渠道返回了什么。这里统一转成 ApiError：
+    带上 URL、Content-Type 与响应正文前 200 字符（正文含中文，截断按字符而非字节）。
+    """
+    try:
+        return response.json()
+    except ValueError:
+        ctype = (response.headers.get("content-type") or "").split(";")[0].strip()
+        snippet = (response.text or "").strip().replace("\n", " ")[:200]
+        raise ApiError(
+            f"{what}响应不是 JSON（阶段 {stage}，HTTP {response.status_code}，"
+            f"Content-Type: {ctype or '未知'}，POST/GET {response.url}）: {snippet}",
+            response.status_code, (response.text or "")[:300], stage=stage)
+
+
 def _origin(url: str):
     p = urlsplit(url)
     if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
@@ -377,7 +396,9 @@ class ArkClient(BaseClient):
         r = self.session.get(url, timeout=self.t.api.timeout_s)
         if r.status_code != 200:
             raise _safe_api_error(r.status_code, _response_data(r), "poll")
-        data = r.json()
+        data = _json_or_raise(r, "poll", "Ark 查询")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "poll")
         status = data.get("status") or (data.get("data") or {}).get("status") or ""
         video_url = (
             (data.get("content") or {}).get("video_url")
@@ -444,7 +465,7 @@ class OpenAIVideoClient(BaseClient):
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
             raise ApiError(f"OpenAI视频 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
                            r.status_code, r.text[:300])
-        data = r.json()
+        data = _json_or_raise(r, "submit", "OpenAI视频 提交")
         task_id = data.get("id") or data.get("task_id") or (data.get("data") or {}).get("id")
         if not task_id:
             raise ApiError(f"OpenAI视频 提交响应缺少任务 id: {r.text[:200]}", body=r.text[:300])
@@ -456,7 +477,10 @@ class OpenAIVideoClient(BaseClient):
         r = self.session.get(url, timeout=self.t.api.timeout_s)
         if r.status_code != 200:
             raise ApiError(f"OpenAI视频 查询失败 HTTP {r.status_code}", r.status_code, r.text[:300])
-        data = r.json()
+        data = _json_or_raise(r, "poll", "OpenAI视频 查询")
+        if not isinstance(data, dict):
+            raise ApiError(f"OpenAI视频 查询响应格式无效（HTTP {r.status_code}）",
+                           r.status_code, (r.text or "")[:300], stage="poll")
         status = data.get("status") or (data.get("data") or {}).get("status") or ""
         video_url = self._extract_url(data)
         return {"status": status, "video_url": video_url,
