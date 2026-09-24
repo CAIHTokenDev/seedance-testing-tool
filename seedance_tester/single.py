@@ -97,7 +97,13 @@ def target_from_json(raw: str) -> Target:
     else:
         res = None
 
+    # 基线参照值：平台以「资源维度」持有（同一渠道固化一次供所有任务复用），
+    # 传 '{}' 即未固化 → 用以下内置默认值（与 scorer.py 内置参考值等价）。
+    # 不要传 null——下游 scorer._ratio 会把 None 当"有值"做除数。
     b = d.get("baseline") or {}
+    bitrate_ref = b.get("bitrate_kbps_ref") if b.get("bitrate_kbps_ref") not in (None, "") else 8000.0
+    sharpness_ref = b.get("sharpness_ref") if b.get("sharpness_ref") not in (None, "") else 500.0
+    latency_ref = b.get("latency_p50_ref") if b.get("latency_p50_ref") not in (None, "") else None
     v = d.get("vlm") or {}
     return Target(
         channel=str(d.get("channel", "") or "ch"),
@@ -107,10 +113,9 @@ def target_from_json(raw: str) -> Target:
         group=str(d.get("group", "") or ""),
         api=api,
         baseline=BaselineConf(
-            bitrate_kbps_ref=b.get("bitrate_kbps_ref"),
-            sharpness_ref=b.get("sharpness_ref"),
-            latency_p50_ref=(float(b["latency_p50_ref"])
-                             if b.get("latency_p50_ref") not in (None, "") else None),
+            bitrate_kbps_ref=bitrate_ref,
+            sharpness_ref=sharpness_ref,
+            latency_p50_ref=(float(latency_ref) if latency_ref is not None else None),
         ),
         vlm=VlmConf(
             enabled=bool(v.get("enabled", False)),
