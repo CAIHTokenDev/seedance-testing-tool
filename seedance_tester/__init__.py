@@ -1,11 +1,16 @@
-"""Seedance 渠道满血质检工具（通用版）。
+"""Seedance 视频测试工具（通用版）。
 
-对任意 New API 网关上宣称"满血 Seedance 2.0"的渠道做实证质检：
-不轻信 API 声明参数，一切以下载回传视频的 ffprobe 实测 + 能力指纹为准。
+两大子模块：
+- 满血质检（single.py）：对任意 New API 网关上宣称"满血 Seedance 2.0"的渠道做实证质检，
+  不轻信 API 声明参数，一切以下载回传视频的 ffprobe 实测 + 能力指纹为准。
+- 视频压测（videostress/ + videostress_single.py）：文生视频 T2V 性能与容量压测
+  （并发梯度、端到端延迟、服务端推理耗时、吞吐、SLA 红线、Token 计费审计），
+  移植自 general-video-model-testing-tool；VLM 视频理解压测为二期能力。
+独立 CLI：python -m seedance_tester.videostress_cli -f configs/stress_*.yaml
 """
 import sys
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 
 def ensure_utf8_stdio() -> None:

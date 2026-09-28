@@ -1,0 +1,870 @@
+"""多厂商视频生成协议适配层 (Video Generation Protocol Adapters)
+
+将不同云服务商及中转网关（火山方舟 Ark、Lytokens 网关规范、OpenAI 视频规范、MiniMax V2 等）
+统一抽象为一致的异步生命周期交互协议：
+1. 提交任务 Payload 打包与路径规范化 (build_submit_request)
+2. 提交响应解析与任务 ID 提取 (parse_submit_response)
+3. 状态查询 Payload 打包 (build_poll_request)
+4. 轮询结果归一化解析 (parse_poll_response)
+5. 媒体跨域下载安全策略 (build_download_headers)
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+import json
+from typing import Any
+from urllib.parse import urlparse
+
+
+@dataclass
+class SubmitRequestSpec:
+    """提交任务请求规范"""
+    url: str
+    headers: dict[str, str]
+    json_data: dict[str, Any]
+
+
+@dataclass
+class PollRequestSpec:
+    """轮询任务状态请求规范"""
+    url: str
+    headers: dict[str, str]
+
+
+@dataclass
+class PollResult:
+    """统一轮询结果对象"""
+    state: str                          # "WAITING" | "SUCCESS" | "FAILED"
+    job_id: str
+    video_url: str | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+    inference_time_s: float | None = None
+    peak_memory_mb: float | None = None
+    error_message: str | None = None
+    raw_data: dict[str, Any] = field(default_factory=dict)
+
+
+def _normalize_ark_base(base_url: str) -> str:
+    """规范化火山方舟 API 基础路径
+    - 若以 /api/v3 结尾：原样保留
+    - 若以 /v1 结尾：替换为 /api/v3
+    - 其余情况：末尾自动补全 /api/v3
+    """
+    clean = base_url.rstrip("/")
+    if clean.endswith("/api/v3"):
+        return clean
+    if clean.endswith("/v1"):
+        return clean[:-3] + "/api/v3"
+    return f"{clean}/api/v3"
+
+
+def _normalize_minimax_base(base_url: str) -> str:
+    """规范化 MiniMax 基础路径：自动剔除尾部的 /v1 或 /v2 防止路径重叠"""
+    clean = base_url.rstrip("/")
+    if clean.endswith("/v2"):
+        return clean[:-3]
+    if clean.endswith("/v1"):
+        return clean[:-3]
+    return clean
+
+
+def _build_ark_param_suffix(params: dict[str, Any]) -> str:
+    """构造火山方舟 prompt 文本后缀 (--resolution 1080p --duration 10 --fps 24 --ratio 16:9)
+    用于在丢弃 JSON 字段的中转网关中保障参数透传
+    """
+    parts = []
+    res = params.get("resolution") or params.get("size")
+    if res:
+        parts.append(f"--resolution {res}")
+    dur = params.get("duration") or params.get("duration_s") or params.get("seconds")
+    if dur:
+        parts.append(f"--duration {dur}")
+    fps = params.get("fps")
+    if fps:
+        parts.append(f"--fps {fps}")
+    ratio = params.get("ratio") or params.get("aspect_ratio")
+    if ratio:
+        parts.append(f"--ratio {ratio}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _extract_usage(data: Any, depth: int = 0) -> dict[str, Any]:
+    """递归深度扫描响应提取 usage 信息 (completion_tokens, total_tokens, prompt_tokens)"""
+    if depth > 4 or not isinstance(data, dict):
+        return {}
+    res = {}
+    if "usage" in data and isinstance(data["usage"], dict):
+        u = data["usage"]
+        for k in ("completion_tokens", "total_tokens", "prompt_tokens"):
+            if k in u and u[k] is not None:
+                res[k] = u[k]
+        if res:
+            return res
+
+    for k in ("completion_tokens", "total_tokens", "prompt_tokens"):
+        if k in data and data[k] is not None:
+            res[k] = data[k]
+    if res:
+        return res
+
+    for key, val in data.items():
+        if isinstance(val, dict):
+            sub = _extract_usage(val, depth + 1)
+            if sub:
+                return sub
+    return {}
+
+
+def _extract_video_url(data: Any, depth: int = 0) -> str | None:
+    """递归多层扫描响应报文提取视频下载 URL"""
+    if depth > 5 or not data:
+        return None
+    if isinstance(data, dict):
+        for key in ("video_url", "download_url", "result_url"):
+            val = data.get(key)
+            if isinstance(val, str) and (val.startswith("http://") or val.startswith("https://")):
+                return val
+        if "url" in data and isinstance(data["url"], str):
+            val = data["url"]
+            if val.startswith("http://") or val.startswith("https://"):
+                return val
+
+        for sub_key in ("content", "task", "data", "result"):
+            sub_val = data.get(sub_key)
+            if sub_val is not None:
+                found = _extract_video_url(sub_val, depth + 1)
+                if found:
+                    return found
+    elif isinstance(data, list):
+        for item in data:
+            found = _extract_video_url(item, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def is_cross_origin(url_a: str, url_b: str) -> bool:
+    """对比两组 URL 判断是否跨域 (Scheme + Hostname + Port)"""
+    try:
+        p_a = urlparse(url_a)
+        p_b = urlparse(url_b)
+        return (p_a.scheme, p_a.hostname, p_a.port) != (p_b.scheme, p_b.hostname, p_b.port)
+    except Exception:
+        return False
+
+
+def clean_download_headers(base_url: str, download_url: str, base_headers: dict[str, str]) -> dict[str, str]:
+    """跨域下载安全策略：若下载 URL 与 API 服务端非同源（如属于 OSS/TOS/S3 CDN），
+    则主动剥离 Authorization Header，防止 Token 泄露以及对象存储预签名鉴权报 403 阻断。
+    """
+    headers = dict(base_headers)
+    if is_cross_origin(base_url, download_url):
+        headers.pop("Authorization", None)
+        headers.pop("authorization", None)
+    return headers
+
+
+class BaseT2VProtocol(ABC):
+    """文生视频协议抽象适配器基类"""
+
+    name: str = "base"
+
+    @abstractmethod
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        """构建提交任务请求规范"""
+        pass
+
+    @abstractmethod
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        """解析提交任务响应，返回 (job_id, error_message)"""
+        pass
+
+    @abstractmethod
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        """构建状态轮询请求规范"""
+        pass
+
+    @abstractmethod
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        """归一化解析轮询状态响应"""
+        pass
+
+    def build_download_headers(
+        self,
+        base_url: str,
+        video_url: str,
+        api_key: str | None,
+        headers: dict[str, str],
+    ) -> dict[str, str]:
+        """构造用于下载视频媒体的请求头（默认具备跨域剔除鉴权安全机制）"""
+        req_headers = {"Accept": "*/*"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return clean_download_headers(base_url, video_url, req_headers)
+
+
+class StandardT2VProtocol(BaseT2VProtocol):
+    """原生 OpenAI / SGLang /v1/videos 异步视频生成规范"""
+
+    name = "standard_t2v"
+
+    def _resolve_submit_url(self, base_url: str, submit_path: str | None) -> str:
+        if submit_path:
+            return f"{base_url.rstrip('/')}/{submit_path.lstrip('/')}"
+        base = base_url.rstrip("/")
+        if not base.endswith("/v1/videos") and not base.endswith("/videos"):
+            if "/v1" in base:
+                return f"{base}/videos"
+            return f"{base}/v1/videos"
+        return base
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        url = self._resolve_submit_url(base_url, submit_path)
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt,
+        }
+        if extra:
+            payload.update(extra)
+
+        return SubmitRequestSpec(url=url, headers=req_headers, json_data=payload)
+
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        if status_code not in (200, 201, 202):
+            return None, f"HTTP {status_code}: {response_json}"
+        job_id = response_json.get("id") or response_json.get("job_id") or response_json.get("task_id")
+        if not job_id:
+            data = response_json.get("data")
+            if isinstance(data, dict):
+                job_id = data.get("id") or data.get("task_id")
+        if not job_id:
+            return None, f"No job id in submit response: {response_json}"
+        return str(job_id), None
+
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        if query_path:
+            url = f"{base_url.rstrip('/')}/{query_path.lstrip('/')}".replace("{id}", job_id).replace("{job_id}", job_id)
+        else:
+            submit_url = self._resolve_submit_url(base_url, None)
+            url = f"{submit_url.rstrip('/')}/{job_id}"
+
+        req_headers = {"Accept": "application/json"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return PollRequestSpec(url=url, headers=req_headers)
+
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        job_id = str(response_json.get("id") or response_json.get("job_id") or "")
+        status = str(response_json.get("status", "")).lower()
+
+        if status in ("completed", "complete", "succeeded", "success"):
+            inf_s = response_json.get("inference_time_s") or response_json.get("inference_time")
+            peak_mem = response_json.get("peak_memory_mb") or response_json.get("peak_memory")
+            video_url = _extract_video_url(response_json)
+            usage = _extract_usage(response_json)
+            return PollResult(
+                state="SUCCESS",
+                job_id=job_id,
+                video_url=video_url,
+                usage=usage,
+                inference_time_s=float(inf_s) if inf_s is not None else None,
+                peak_memory_mb=float(peak_mem) if peak_mem is not None else None,
+                raw_data=response_json,
+            )
+        elif status in ("failed", "error", "cancelled", "canceled"):
+            err = response_json.get("error") or response_json.get("message") or "Unknown generation failure"
+            return PollResult(
+                state="FAILED",
+                job_id=job_id,
+                error_message=str(err),
+                raw_data=response_json,
+            )
+        else:
+            return PollResult(
+                state="WAITING",
+                job_id=job_id,
+                raw_data=response_json,
+            )
+
+
+class ArkProtocol(BaseT2VProtocol):
+    """火山引擎方舟官方规范 (Ark)
+    - 基础路径规整为 /api/v3
+    - 任务提交端点: POST /api/v3/contents/generations/tasks
+    - 任务轮询端点: GET /api/v3/contents/generations/tasks/{id}
+    - 双形式携参: 显式 JSON 字段 + prompt 文本后缀
+    """
+
+    name = "ark"
+
+    def _resolve_ark_base(self, base_url: str) -> str:
+        return _normalize_ark_base(base_url)
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        ark_base = self._resolve_ark_base(base_url)
+        path = submit_path or "/contents/generations/tasks"
+        url = f"{ark_base}/{path.lstrip('/')}"
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        # 提取参数
+        resolution = str(extra.get("resolution") or extra.get("size") or "720p").lower()
+        duration = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
+        fps = int(extra.get("fps") or 24)
+        ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
+
+        # 构造携带参数后缀的 Prompt，兼容透传上游
+        suffix = _build_ark_param_suffix({
+            "resolution": resolution,
+            "duration": duration,
+            "fps": fps,
+            "ratio": ratio,
+        })
+        full_prompt = f"{prompt}{suffix}"
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "content": [
+                {
+                    "type": "text",
+                    "text": full_prompt,
+                }
+            ],
+            "resolution": resolution,
+            "duration": duration,
+            "fps": fps,
+        }
+        if "ratio" in extra or "aspect_ratio" in extra:
+            payload["ratio"] = ratio
+
+        # 允许外部额外字段补充
+        for k, v in extra.items():
+            if k not in payload and k not in ("size", "duration_s", "seconds", "aspect_ratio"):
+                payload[k] = v
+
+        return SubmitRequestSpec(url=url, headers=req_headers, json_data=payload)
+
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        if status_code not in (200, 201, 202):
+            return None, f"Ark submit HTTP {status_code}: {response_json}"
+        job_id = response_json.get("id") or response_json.get("task_id")
+        if not job_id and "data" in response_json:
+            data = response_json["data"]
+            if isinstance(data, dict):
+                job_id = data.get("id") or data.get("task_id")
+        if not job_id:
+            return None, f"No job id in Ark submit response: {response_json}"
+        return str(job_id), None
+
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        ark_base = self._resolve_ark_base(base_url)
+        path = query_path or f"/contents/generations/tasks/{job_id}"
+        url = f"{ark_base}/{path.lstrip('/')}".replace("{id}", job_id)
+
+        req_headers = {"Accept": "application/json"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return PollRequestSpec(url=url, headers=req_headers)
+
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        job_id = str(response_json.get("id") or response_json.get("task_id") or "")
+        status = str(response_json.get("status", "")).lower()
+
+        if status in ("succeeded", "success", "completed", "done", "finished"):
+            video_url = _extract_video_url(response_json)
+            usage = _extract_usage(response_json)
+            inf_s = response_json.get("inference_time_s")
+            peak_mem = response_json.get("peak_memory_mb")
+            return PollResult(
+                state="SUCCESS",
+                job_id=job_id,
+                video_url=video_url,
+                usage=usage,
+                inference_time_s=float(inf_s) if inf_s is not None else None,
+                peak_memory_mb=float(peak_mem) if peak_mem is not None else None,
+                raw_data=response_json,
+            )
+        elif status in ("failed", "error", "cancelled", "canceled"):
+            err = response_json.get("error") or response_json.get("message") or "Ark task failed"
+            return PollResult(
+                state="FAILED",
+                job_id=job_id,
+                error_message=str(err),
+                raw_data=response_json,
+            )
+        else:
+            # queued, processing, running
+            return PollResult(
+                state="WAITING",
+                job_id=job_id,
+                raw_data=response_json,
+            )
+
+
+class ArkLytokensProtocol(ArkProtocol):
+    """Lytokens 网关专用规范 (基于 Ark，但有严格字段白名单校验)
+    - 仅允许字段: model, content, resolution, duration, ratio
+    - 严禁携带 fps 字段或在 prompt 中出现 --fps，否则网关报 HTTP 400
+    """
+
+    name = "ark-lytokens"
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        ark_base = self._resolve_ark_base(base_url)
+        path = submit_path or "/contents/generations/tasks"
+        url = f"{ark_base}/{path.lstrip('/')}"
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        resolution = str(extra.get("resolution") or extra.get("size") or "480p").lower()
+        duration = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
+        ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
+
+        # 严格纯净 Prompt，绝不追加 --fps
+        payload: dict[str, Any] = {
+            "model": model,
+            "content": [
+                {
+                    "type": "text",
+                    "text": prompt,
+                }
+            ],
+            "resolution": resolution,
+            "duration": duration,
+            "ratio": ratio,
+        }
+        return SubmitRequestSpec(url=url, headers=req_headers, json_data=payload)
+
+
+class OpenAIVideoProtocol(BaseT2VProtocol):
+    """OpenAI 视频规范及其转接网关变体
+    - 端点通常为 /video/generations 或 /videos
+    - 支持多层容错字段 (size/resolution, duration/duration_s, aspect_ratio/ratio)
+    """
+
+    name = "openai_video"
+
+    def _resolve_paths(self, base_url: str, submit_path: str | None) -> tuple[str, str]:
+        base = base_url.rstrip("/")
+        if submit_path:
+            clean_sub = submit_path.lstrip("/")
+            return f"{base}/{clean_sub}", f"{base}/{clean_sub}"
+        # 默认优先使用 /video/generations，若 base 已含 videos 则使用 /videos
+        if "/videos" in base:
+            return f"{base}", f"{base}"
+        return f"{base}/video/generations", f"{base}/video/generations"
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        sub_url, _ = self._resolve_paths(base_url, submit_path)
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        resolution = str(extra.get("resolution") or extra.get("size") or "720p")
+        duration = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
+        fps = int(extra.get("fps") or 24)
+        ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
+
+        suffix = _build_ark_param_suffix({
+            "resolution": resolution,
+            "duration": duration,
+            "fps": fps,
+            "ratio": ratio,
+        })
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": f"{prompt}{suffix}",
+            "resolution": resolution,
+            "size": resolution,
+            "duration": duration,
+            "duration_s": duration,
+            "fps": fps,
+            "aspect_ratio": ratio,
+        }
+        for k, v in extra.items():
+            if k not in payload:
+                payload[k] = v
+
+        return SubmitRequestSpec(url=sub_url, headers=req_headers, json_data=payload)
+
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        if status_code not in (200, 201, 202):
+            return None, f"OpenAI Video submit HTTP {status_code}: {response_json}"
+        job_id = response_json.get("id") or response_json.get("task_id")
+        if not job_id and "data" in response_json:
+            data = response_json["data"]
+            if isinstance(data, dict):
+                job_id = data.get("id") or data.get("task_id")
+            elif isinstance(data, list) and data and isinstance(data[0], dict):
+                job_id = data[0].get("id")
+        if not job_id:
+            return None, f"No job id in OpenAI Video submit response: {response_json}"
+        return str(job_id), None
+
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        if query_path:
+            url = f"{base_url.rstrip('/')}/{query_path.lstrip('/')}".replace("{id}", job_id)
+        else:
+            _, poll_base = self._resolve_paths(base_url, None)
+            url = f"{poll_base}/{job_id}"
+
+        req_headers = {"Accept": "application/json"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return PollRequestSpec(url=url, headers=req_headers)
+
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        job_id = str(response_json.get("id") or response_json.get("task_id") or "")
+        status = str(response_json.get("status", "")).lower()
+
+        if status in ("succeeded", "success", "completed", "done"):
+            video_url = _extract_video_url(response_json)
+            usage = _extract_usage(response_json)
+            inf_s = response_json.get("inference_time_s")
+            peak_mem = response_json.get("peak_memory_mb")
+            return PollResult(
+                state="SUCCESS",
+                job_id=job_id,
+                video_url=video_url,
+                usage=usage,
+                inference_time_s=float(inf_s) if inf_s is not None else None,
+                peak_memory_mb=float(peak_mem) if peak_mem is not None else None,
+                raw_data=response_json,
+            )
+        elif status in ("failed", "error", "cancelled", "canceled"):
+            err = response_json.get("error") or response_json.get("message") or "OpenAI Video task failed"
+            return PollResult(
+                state="FAILED",
+                job_id=job_id,
+                error_message=str(err),
+                raw_data=response_json,
+            )
+        else:
+            return PollResult(
+                state="WAITING",
+                job_id=job_id,
+                raw_data=response_json,
+            )
+
+
+class MiniMaxProtocol(BaseT2VProtocol):
+    """MiniMax V2 视频生成规范
+    - 基础路径剔除 /v1 或 /v2
+    - 提交端点: POST /v2/video_generation
+    - 轮询端点: GET /v2/query/video_generation/{id}
+    - 业务状态码校验: base_resp.status_code == 0
+    - 模型参数自动适配:
+      - MiniMax-H3: 768P / 2K, duration [4, 15]s
+      - MiniMax-H3-Max: 480P / 768P (不支持 2K), duration [5, 15]s
+    """
+
+    name = "minimax"
+
+    def _resolve_minimax_base(self, base_url: str) -> str:
+        return _normalize_minimax_base(base_url)
+
+    def _adapt_minimax_params(self, model: str, extra: dict[str, Any]) -> tuple[str, int, str]:
+        raw_res = str(extra.get("resolution") or extra.get("size") or "720p").upper()
+        raw_dur = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
+        ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
+
+        is_max = "max" in model.lower()
+        if is_max:
+            # MiniMax-H3-Max 支持 480P 与 768P (不支持 2K，若输入 1080P/2K 降为 768P)
+            if "480" in raw_res:
+                final_res = "480P"
+            else:
+                final_res = "768P"
+            final_dur = max(5, min(15, raw_dur))
+        else:
+            # MiniMax-H3 支持 768P 与 2K (默认 2K)
+            if "720" in raw_res or "768" in raw_res:
+                final_res = "768P"
+            else:
+                final_res = "2K"
+            final_dur = max(4, min(15, raw_dur))
+
+        return final_res, final_dur, ratio
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        minimax_base = self._resolve_minimax_base(base_url)
+        path = submit_path or "/v2/video_generation"
+        url = f"{minimax_base}/{path.lstrip('/')}"
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        resolution, duration, ratio = self._adapt_minimax_params(model, extra)
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "content": [
+                {
+                    "type": "text",
+                    "text": prompt,
+                }
+            ],
+            "resolution": resolution,
+            "duration": duration,
+            "ratio": ratio,
+        }
+        return SubmitRequestSpec(url=url, headers=req_headers, json_data=payload)
+
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        if status_code not in (200, 201, 202):
+            return None, f"MiniMax submit HTTP {status_code}: {response_json}"
+
+        # 检查 base_resp 业务状态
+        base_resp = response_json.get("base_resp", {})
+        if isinstance(base_resp, dict) and base_resp.get("status_code", 0) != 0:
+            msg = base_resp.get("status_msg") or f"MiniMax business error: {base_resp.get('status_code')}"
+            return None, str(msg)
+
+        job_id = response_json.get("task_id") or response_json.get("id")
+        if not job_id and "data" in response_json:
+            data = response_json["data"]
+            if isinstance(data, dict):
+                job_id = data.get("task_id") or data.get("id")
+        if not job_id:
+            return None, f"No task_id in MiniMax submit response: {response_json}"
+        return str(job_id), None
+
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        minimax_base = self._resolve_minimax_base(base_url)
+        path = query_path or f"/v2/query/video_generation/{job_id}"
+        url = f"{minimax_base}/{path.lstrip('/')}".replace("{id}", job_id)
+
+        req_headers = {"Accept": "application/json"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return PollRequestSpec(url=url, headers=req_headers)
+
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        base_resp = response_json.get("base_resp", {})
+        if isinstance(base_resp, dict) and base_resp.get("status_code", 0) != 0:
+            err = base_resp.get("status_msg") or f"MiniMax poll error: {base_resp.get('status_code')}"
+            return PollResult(state="FAILED", job_id="", error_message=str(err), raw_data=response_json)
+
+        # 状态可能在顶层 status 或 task.status
+        task_obj = response_json.get("task", {})
+        status = ""
+        if isinstance(task_obj, dict):
+            status = str(task_obj.get("status", "")).lower()
+        if not status:
+            status = str(response_json.get("status", "")).lower()
+
+        job_id = str(response_json.get("task_id") or response_json.get("id") or "")
+
+        if status in ("success", "succeeded", "completed"):
+            video_url = _extract_video_url(response_json)
+            usage = _extract_usage(response_json)
+            return PollResult(
+                state="SUCCESS",
+                job_id=job_id,
+                video_url=video_url,
+                usage=usage,
+                raw_data=response_json,
+            )
+        elif status in ("fail", "failed", "error", "cancelled"):
+            err = (isinstance(task_obj, dict) and task_obj.get("error_msg")) or response_json.get("error") or "MiniMax generation failed"
+            return PollResult(
+                state="FAILED",
+                job_id=job_id,
+                error_message=str(err),
+                raw_data=response_json,
+            )
+        else:
+            # Processing, Queueing
+            return PollResult(
+                state="WAITING",
+                job_id=job_id,
+                raw_data=response_json,
+            )
+
+
+# 协议注册表映射
+PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
+    "standard_t2v": StandardT2VProtocol,
+    "video_generation": StandardT2VProtocol,
+    "videos": StandardT2VProtocol,
+    "ark": ArkProtocol,
+    "volcengine": ArkProtocol,
+    "ark-lytokens": ArkLytokensProtocol,
+    "lytokens": ArkLytokensProtocol,
+    "openai_video": OpenAIVideoProtocol,
+    "openai": OpenAIVideoProtocol,
+    "minimax": MiniMaxProtocol,
+}
+
+
+def get_t2v_protocol(name: str) -> BaseT2VProtocol:
+    """按名称获取协议适配器实例"""
+    clean_name = (name or "standard_t2v").lower().strip()
+    cls = PROTOCOL_REGISTRY.get(clean_name, StandardT2VProtocol)
+    return cls()

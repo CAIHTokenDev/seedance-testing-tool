@@ -1,8 +1,25 @@
-﻿# Seedance 渠道满血质检工具
+﻿# Seedance 视频测试工具
 
-对任意 New API 网关上宣称"满血 Seedance 2.0"的渠道做**实证质检**：不轻信 API 声明参数，一切以下载回传视频的 **ffprobe 实测 + 能力指纹**为准，输出可直接用于商务对质的自包含 HTML 报告。
+两大子模块（v1.2.0 起合并自 general-video-model-testing-tool）：
 
-抓什么：偷换旧版模型 · 降分辨率/砍时长/降帧率 · 压码率/二次转码 · 混池调度（部分请求满血、部分降级）。
+1. **满血质检**（`single.py`）：对任意 New API 网关上宣称"满血 Seedance 2.0"的渠道做**实证质检**：不轻信 API 声明参数，一切以下载回传视频的 **ffprobe 实测 + 能力指纹**为准，输出可直接用于商务对质的自包含 HTML 报告。抓什么：偷换旧版模型 · 降分辨率/砍时长/降帧率 · 压码率/二次转码 · 混池调度（部分请求满血、部分降级）。
+2. **视频压测**（`seedance_tester/videostress/` + `videostress_single.py`）：文生视频 T2V 性能与容量压测——并发梯度（warmup→profiling，可爬坡）、端到端延迟/服务端纯推理耗时/显存峰值分布、请求吞吐、SLA 红线判定、Seedance 帧算力 Token 计费虚增审计。VLM（chat/completions 视频理解流式压测）代码已合入，平台接入为二期能力。
+
+压测独立使用（不经平台）：
+
+```powershell
+# 独立 CLI：YAML 模板在 configs/stress_*.yaml（standard_t2v/ark/ark-lytokens/openai_video/minimax/wan2.1/qwen2_vl）
+python -m seedance_tester.videostress_cli -f configs\stress_openai_video_benchmark.yaml
+
+# 平台逐档入口（平台内部调用；也可手动验证）：
+python -m seedance_tester.videostress_single --config-json "<完整配置JSON>" --phase-index 0 --out-dir <目录>
+
+# 自检（8 项，本地 Mock 不花额度）
+python quick_test.py
+
+# 本地 Mock 服务（联调用）
+python -m seedance_tester.videostress_cli mock-server --port 8901 --t2v-duration 1.5
+```
 
 ## 一、安装（一次性）
 
