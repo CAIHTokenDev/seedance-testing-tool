@@ -367,7 +367,10 @@ class ArkClient(BaseClient):
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
             raise ApiError(f"Ark 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
                            r.status_code, r.text[:300])
-        data = _response_data(r) if safe else r.json()
+        # safe=True 走图片输入探测，允许"响应体不是 JSON"并转成结构化 ApiError；
+        # 普通文生视频提交同样不能裸调 r.json()——网关返回 HTML/空正文时会抛
+        # 裸 JSONDecodeError（既无 URL 也无响应内容），与 poll 侧统一用 _json_or_raise。
+        data = _response_data(r) if safe else _json_or_raise(r, "submit", "Ark 提交")
         if not isinstance(data, dict):
             raise _safe_api_error(r.status_code, {}, "submit")
         wrapped = data.get("data")
