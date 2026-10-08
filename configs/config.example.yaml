@@ -12,7 +12,6 @@ run:
   prompts_path: prompts.json #10 条能力指纹用例库
   save_videos: true      # 保留回传视频原件（对质物证）
   save_frames: true      # 保留抽帧图（嵌入报告用）
-  # full 自动分析超分，不增加生成请求；quick / 固化基线跳过，无需单独开关。
   baselines_dir: baselines # 固化值统一输出文件夹：--save-baseline 通过后把固化值写进 <此目录>/baselines.yaml
                          # （键为 渠道/模型，所有 config 共用一份）；生效需人工把数值抄进
                          # 各 config 的 baseline: 字段（工具运行时不读该文件、不自动回填 config）

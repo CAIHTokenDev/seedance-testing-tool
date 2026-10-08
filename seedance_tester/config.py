@@ -212,8 +212,8 @@ def load_config(path: str) -> Config:
 
     run_d = raw.get("run", {}) or {}
     if "detect_upscale" in run_d:
-        warnings.warn("run.detect_upscale 已移除并忽略；full 自动执行超分分析，"
-                      "quick 和固化请求跳过。", UserWarning, stacklevel=2)
+        warnings.warn("run.detect_upscale 已移除并忽略（未启用超分检测）。",
+                      UserWarning, stacklevel=2)
     run = RunConf(
         suite=str(run_d.get("suite", "full")).lower(),
         repeats=int(run_d.get("repeats", 3)),

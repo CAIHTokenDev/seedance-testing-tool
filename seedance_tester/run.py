@@ -33,10 +33,6 @@ from .report import render_report, html_to_pdf, collect_resolutions
 from . import scorer
 from .capabilities import (plan_capabilities, prepare_capabilities, run_capabilities,
                            summarize_capabilities, OUTCOMES)
-try:
-    from .upscale import summarize_upscale
-except ImportError:
-    summarize_upscale = None
 
 
 def log(msg: str) -> None:
@@ -82,7 +78,7 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
                suite: str, save_baseline: bool, demo: bool,
                with_capabilities: bool = True, *,
                baseline_requested: bool = False) -> Dict[str, Any]:
-    """full 自动包含超分分析与 Base64 参数校验；quick/固化请求跳过。"""
+    """full 自动包含 Base64 参数校验；quick/固化请求跳过。"""
     baseline_run = save_baseline or baseline_requested
     with_capabilities = with_capabilities and suite == "full" and not baseline_run
     capability_skip_reason = "baseline_run" if baseline_run else (
@@ -101,15 +97,6 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
         frames_dir.mkdir(parents=True, exist_ok=True)
 
     log(f"=== 目标: {target.channel} / {target.model} (分组: {target.group or '-'}) ===")
-    detect_upscale = suite == "full" and not baseline_run
-    if baseline_run:
-        upscale_skip_reason = "固化基线不执行超分检测。"
-    elif suite != "full":
-        upscale_skip_reason = "超分检测仅在 full 全量评估时执行。"
-    else:
-        upscale_skip_reason = ""
-    log("超分指标：full 自动执行（自动定性仍受校准门槛限制）" if detect_upscale
-        else f"超分指标：跳过（{upscale_skip_reason}）")
 
     # 1) 构造客户端（协议类型由 config 显式指定）
     client: BaseClient
@@ -178,13 +165,8 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
                 vpath.write_bytes(data)
                 # 分析
                 fdir = str(frames_dir / f"{ci:02d}_{name}_r{rnd}") if cfg.run.save_frames else None
-                try:
-                    meta = analyze_video(str(vpath), frames_dir=fdir,
-                                         frame_prefix=f"{ci:02d}_{name}_r{rnd}",
-                                         detect_upscale=detect_upscale)
-                except TypeError:
-                    meta = analyze_video(str(vpath), frames_dir=fdir,
-                                         frame_prefix=f"{ci:02d}_{name}_r{rnd}")
+                meta = analyze_video(str(vpath), frames_dir=fdir,
+                                     frame_prefix=f"{ci:02d}_{name}_r{rnd}")
                 # 评分
                 p = scorer.score_params(meta, req)
                 cap = scorer.score_capability(meta, case)
@@ -295,16 +277,6 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
     # Base64 参数校验不进入上述评分、稳定性、计费或基线统计。
     image_result = (run_capabilities(client, image_cases, simulated=image_demo, log=log)
                     if with_capabilities else summarize_capabilities(reason_code=capability_skip_reason))
-    if detect_upscale and summarize_upscale is not None:
-        upscale_result = summarize_upscale([
-            {"case": c["name"], "round": c["round"], "analysis": c["meta"].get("upscale_risk")}
-            for c in case_results
-        ])
-        upscale_result["enabled"] = True
-    else:
-        upscale_result = {"enabled": False, "status": "not_tested",
-                          "reason": upscale_skip_reason or ("超分模块未安装。" if detect_upscale else ""),
-                          "items": []}
 
     # 4) 落盘
     result = {
@@ -324,7 +296,6 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
         "consistency": cons,
         "token_audit": token_audit,
         "capabilities": image_result,
-        "upscale_risk": upscale_result,
         "anomalies": anomalies,
         "cases": case_results,
         "runs": run_records,
@@ -488,7 +459,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Seedance 渠道满血质检（通用）")
     ap.add_argument("--config", required=True, help="config 路径（yaml，models 列表可含多个目标）")
     ap.add_argument("--suite", choices=["quick", "full"],
-                    help="覆盖套件；full 自动包含超分分析与 Base64 参数校验，固化轮跳过（默认取 config）")
+                    help="覆盖套件；full 自动包含 Base64 参数校验，固化轮跳过（默认取 config）")
     ap.add_argument("--save-baseline", action="store_true",
                     help="固化满血基线（full 套件每用例跑 1 次即固化，无分数门槛；"
                          "固化值写入 baselines/baselines.yaml，不生成 HTML/PDF 报告；"

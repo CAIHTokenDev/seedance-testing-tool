@@ -12,4 +12,4 @@ aiohttp>=3.9
 # 可选：HTML 报告转 PDF（不装则自动回退只出 HTML，不影响测试）
 #   pip install playwright
 #   playwright install chromium
-#playwright>=1.40
+playwright>=1.40

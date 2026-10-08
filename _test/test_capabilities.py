@@ -493,7 +493,6 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(result["capabilities"]["simulated"])
         self.assertEqual(result["capabilities"]["tests"][0]["outcome"], "request_accepted")
         self.assertFalse((report_path.parent / "videos" / "capabilities").exists())
-        self.assertIn("upscale_risk", result)
         self.assertNotIn("真人", report_path.read_text(encoding="utf-8"))
 
     def test_diagnostic_failure_does_not_fail_generation(self):

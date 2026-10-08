@@ -154,7 +154,7 @@ class ReportTests(unittest.TestCase):
                 for removed_text in ("真人", "活体", "real_person_image", "普通图 URL 对照",
                                      "STALE_NAME_CANARY", "STALE_TRANSPORT", "LEGACY_SCOPE_CANARY"):
                     self.assertNotIn(removed_text, text)
-                self.assertIn("专项结论：超分 / Base64", text)
+                self.assertIn("专项结论：Base64 请求参数校验", text)
                 self.assertEqual("Base64 参数校验记录（含跳过与失败）" in text, tests == [retained] + removed)
                 if tests == [retained] + removed:
                     self.assertIn("历史记录（非本次参数验证）", text)
@@ -231,8 +231,9 @@ class ReportTests(unittest.TestCase):
                 before = copy.deepcopy(self.result)
                 text = self.render()
                 self.assertEqual(self.result, before)
-                self.assertIn("未执行", text)
-                self.assertIn(reason, text)
+                self.assertNotIn("是否低分放大", text)
+                self.assertNotIn("超分", text)
+                self.assertNotIn(reason, text)
                 for absent in ("差分周期", "非重复证据", "校准：", "未见明显放大迹象"):
                     self.assertNotIn(absent, text)
 
@@ -266,8 +267,8 @@ class ReportTests(unittest.TestCase):
     def test_unexecuted_upscale_without_reason_has_neutral_label(self):
         self.result["upscale_risk"] = {"enabled": False, "status": "not_tested", "items": []}
         text = self.render()
-        self.assertIn("本轮未执行超分分析", text)
-        self.assertNotIn("超分检测已关闭", text)
+        self.assertNotIn("是否低分放大", text)
+        self.assertNotIn("超分", text)
 
     def fake_playwright(self):
         module = ModuleType("playwright.sync_api")

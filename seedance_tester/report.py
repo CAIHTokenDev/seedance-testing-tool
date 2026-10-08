@@ -144,24 +144,26 @@ def _capability_sections(result: Dict[str, Any]) -> str:
 
     cap = result.get("capabilities") or {}
     upscale = result.get("upscale_risk") or {}
+    upscale_enabled = bool(upscale.get("enabled")) or (upscale.get("enabled") is not False and bool(upscale.get("items")))
     tests = [r for r in cap.get("tests") or []
              if isinstance(r, dict) and isinstance(r.get("test_id"), str)
              and r["test_id"] in IMAGE_TESTS]
     by_id = {r["test_id"]: r for r in tests}
     upscale_labels = {"suspected": "疑似低分放大", "no_obvious_signs": "未见明显放大迹象（不证明原生）",
                       "insufficient_evidence": "证据不足", "not_tested": "未执行"}
-    up_label = upscale_labels.get(upscale.get("status"), "未测试")
-    up_note = (upscale.get("reason") or "本轮未执行超分分析。") if upscale.get("enabled") is False else (
-        ("full 自动执行；" if upscale.get("enabled") is True else "")
-        + "输出尺寸足额不证明原生；统计指标不作为生成来源鉴定。")
-    rows = (f"<tr><td>是否低分放大（超分风险）</td><td>{_esc(up_label)}</td>"
-            f"<td>{_esc(up_note)}</td></tr>")
+    rows = ""
+    if upscale_enabled:
+        up_label = upscale_labels.get(upscale.get("status"), "未测试")
+        up_note = ("full 自动执行；输出尺寸足额不证明原生；统计指标不作为生成来源鉴定。")
+        rows += (f"<tr><td>是否低分放大（超分风险）</td><td>{_esc(up_label)}</td>"
+                f"<td>{_esc(up_note)}</td></tr>")
     rec = by_id.get("image_base64") or {}
     label, note = verdict(rec)
     rows += f"<tr><td>Base64 请求参数校验</td><td>{_esc(label)}</td><td>{_esc(note)}</td></tr>"
     simulation = "<p><b>本地模拟：使用合成图片，不代表真实渠道支持。</b></p>" if cap.get("simulated") else ""
+    title = "专项结论：超分 / Base64" if upscale_enabled else "专项结论：Base64 请求参数校验"
     html = f"""
-  <h2>专项结论：超分 / Base64</h2>
+  <h2>{_esc(title)}</h2>
   <div class="panel">{simulation}<table>
     <thead><tr><th>项目</th><th>结论</th><th>证据边界</th></tr></thead><tbody>{rows}</tbody>
   </table><p>{_esc(EVIDENCE_SCOPE)}真实提交仍可能创建生成任务并计费；不自动重提。参数校验不计入原有五维分数及 token 虚增判定。</p></div>"""
@@ -183,7 +185,7 @@ def _capability_sections(result: Dict[str, Any]) -> str:
   <h2>Base64 参数校验记录（含跳过与失败）</h2><div class="panel"><table>
     <thead><tr><th>测试项 / 传输</th><th>状态 / 阶段 / 错误码</th><th>安全证据</th></tr></thead>
     <tbody>{details}</tbody></table></div>"""
-    if upscale and upscale.get("enabled") is not False:
+    if upscale_enabled and upscale.get("items"):
         evidence = ""
         for item in upscale.get("items", []):
             analysis = item.get("analysis") or {}
