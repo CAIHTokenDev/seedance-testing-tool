@@ -23,7 +23,7 @@ capabilities:
     url: ""                      # 无 path 时下载此 HTTP(S) 素材并转 Base64，不发送 URL 对照请求
     path: ""                     # PNG/JPEG，相对本配置目录；配置后优先使用，失败不回退 URL
 # 每图上限 10 MiB / 2500 万像素；确认前不读取，素材本体和签名 URL 不进入报告。
-# 仅适配 ark / ark-lytokens / mock；openai_video / minimax 标记“工具未适配”。
+# 已适配 ark / ark-lytokens / openai_video / minimax / mock 协议。
 # 每目标最多额外 1 次提交；不轮询/下载/分析专项视频，提交仍可能创建任务并计费。
 # 固化轮不读取素材、不提交参数校验；不改变五维评分或文生计费核对。
 

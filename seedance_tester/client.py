@@ -75,10 +75,10 @@ def _safe_api_error(status: Optional[int], data: Any, stage: str) -> ApiError:
         nonlocal known
         if known or depth > 5 or not isinstance(value, dict):
             return
-        code = value.get("code")
-        if isinstance(code, str) and code.lower() in _IMAGE_ERROR_CODES:
-            known = code.lower()
-        for key in ("error", "data", "raw", "task"):
+        code = value.get("code") or value.get("status_code")
+        if isinstance(code, (str, int)) and str(code).lower() in _IMAGE_ERROR_CODES:
+            known = str(code).lower()
+        for key in ("error", "data", "raw", "task", "base_resp"):
             scan(value.get(key), depth + 1)
 
     scan(data)
@@ -445,8 +445,7 @@ class OpenAIVideoClient(BaseClient):
     def submit_url(self) -> str:
         return _join(self.t.base_url, self.submit_path)
 
-    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
-        url = self.submit_url()
+    def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
         # 参数双形式携带：JSON 显式字段（读 JSON 的网关，如 vshiai）+ prompt 文本
         # 后缀（"OpenAI 皮、Ark 里子"的中转——token.caih 实测丢弃 JSON 参数字段、
         # 上游只认后缀；JSON-only 请求全按上游默认 5s 出片）。两路值相同不冲突。
@@ -458,19 +457,57 @@ class OpenAIVideoClient(BaseClient):
             body["size"] = params["resolution"]
         if params.get("duration_s"):
             body["duration"] = int(params["duration_s"])
-            body["duration_s"] = int(params["duration_s"])
         if params.get("fps"):
             body["fps"] = int(params["fps"])
         if params.get("aspect_ratio"):
             body["aspect_ratio"] = params["aspect_ratio"]
-        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
+        return body
+
+    def image_input_support(self, transport: str) -> bool:
+        return transport in ("url", "base64")
+
+    def _build_image_body(self, prompt: str, params: Dict[str, Any], image_url: str) -> Dict[str, Any]:
+        body = self._build_body(prompt, params)
+        body["image_url"] = image_url
+        body["input_reference"] = image_url
+        return body
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        return self._submit_body(self._build_image_body(prompt, params, image_url), safe=True)
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        return self._submit_body(self._build_body(prompt, params))
+
+    def _submit_body(self, body: Dict[str, Any], safe: bool = False) -> SubmitResult:
+        url = self.submit_url()
+        options = {"allow_redirects": False} if safe else {}
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s, **options)
         if r.status_code not in (200, 201, 202):
+            if safe:
+                raise _safe_api_error(r.status_code, _response_data(r), "submit")
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
             raise ApiError(f"OpenAI视频 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
                            r.status_code, r.text[:300])
-        data = _json_or_raise(r, "submit", "OpenAI视频 提交")
-        task_id = data.get("id") or data.get("task_id") or (data.get("data") or {}).get("id")
+        data = _response_data(r) if safe else _json_or_raise(r, "submit", "OpenAI视频 提交")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "submit")
+        wrapped = data.get("data")
+        if safe:
+            error = _safe_api_error(r.status_code, data, "submit")
+            if error.code != "unrecognized" or any(
+                    isinstance(node, dict) and (node.get("error") or node.get("success") is False
+                    or str(node.get("status", "")).strip().lower()
+                    in ("failed", "error", "rejected", "cancelled", "canceled"))
+                    for node in (data, wrapped)):
+                raise error
+        task_id = data.get("id") or data.get("task_id") or (
+            wrapped.get("id") if isinstance(wrapped, dict) else None)
+        if safe and not ((isinstance(task_id, str) and task_id.strip())
+                         or (type(task_id) is int and task_id > 0)):
+            raise _safe_api_error(r.status_code, data, "submit")
         if not task_id:
+            if safe:
+                raise _safe_api_error(r.status_code, data, "submit")
             raise ApiError(f"OpenAI视频 提交响应缺少任务 id: {r.text[:200]}", body=r.text[:300])
         return SubmitResult(task_id=str(task_id), raw=data)
 
@@ -675,35 +712,61 @@ class MiniMaxClient(BaseClient):
         }
         return body
 
-    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
-        url = self.submit_url()
+    def image_input_support(self, transport: str) -> bool:
+        return transport in ("url", "base64")
+
+    def _build_image_body(self, prompt: str, params: Dict[str, Any], image_url: str) -> Dict[str, Any]:
         body = self._build_body(prompt, params)
-        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s)
+        body["first_frame_image"] = image_url
+        return body
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        return self._submit_body(self._build_image_body(prompt, params, image_url), safe=True)
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        return self._submit_body(self._build_body(prompt, params))
+
+    def _submit_body(self, body: Dict[str, Any], safe: bool = False) -> SubmitResult:
+        url = self.submit_url()
+        options = {"allow_redirects": False} if safe else {}
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s, **options)
         if r.status_code not in (200, 201, 202):
+            if safe:
+                raise _safe_api_error(r.status_code, _response_data(r), "submit")
             hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
             raise ApiError(f"MiniMax 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
                            r.status_code, r.text[:300])
-        try:
-            data = r.json()
-        except Exception:
-            hint = f"\n{TYPE_HINT}" if "html" in (r.headers.get("content-type") or "").lower() else ""
-            raise ApiError(f"MiniMax 提交响应不是有效 JSON (HTTP {r.status_code})，网关可能为 OpenAI 代理（可尝试 api.type: openai_video）: {r.text[:200]}{hint}",
-                           r.status_code, r.text[:300])
+        data = _response_data(r) if safe else _json_or_raise(r, "submit", "MiniMax 提交")
         if not isinstance(data, dict):
-            raise ApiError("MiniMax 提交响应格式无效", r.status_code, r.text[:300])
+            raise _safe_api_error(r.status_code, {}, "submit")
         base_resp = data.get("base_resp")
-        if isinstance(base_resp, dict) and base_resp.get("status_code", 0) != 0:
+        if safe:
+            error = _safe_api_error(r.status_code, data, "submit")
+            if isinstance(base_resp, dict) and base_resp.get("status_code", 0) != 0:
+                code = base_resp.get("status_code")
+                msg = base_resp.get("status_msg") or ""
+                if error.code != "unrecognized":
+                    raise error
+                raise ApiError(f"MiniMax 业务错误 ({code}): {msg}", r.status_code, code=str(code))
+            if error.code != "unrecognized" or any(
+                    isinstance(node, dict) and (node.get("error") or node.get("success") is False
+                    or str(node.get("status", "")).strip().lower()
+                    in ("failed", "error", "rejected", "cancelled", "canceled"))
+                    for node in (data, data.get("task"))):
+                raise error
+        elif isinstance(base_resp, dict) and base_resp.get("status_code", 0) != 0:
             code = base_resp.get("status_code")
             msg = base_resp.get("status_msg") or ""
             raise ApiError(f"MiniMax 业务错误 ({code}): {msg}", r.status_code, r.text[:300], code=str(code))
         task_id = data.get("task_id") or data.get("id") or (data.get("task") or {}).get("id")
+        if safe and not ((isinstance(task_id, str) and task_id.strip())
+                         or (type(task_id) is int and task_id > 0)):
+            raise _safe_api_error(r.status_code, data, "submit")
         if not task_id:
+            if safe:
+                raise _safe_api_error(r.status_code, data, "submit")
             raise ApiError(f"MiniMax 提交响应缺少 task_id: {r.text[:200]}", body=r.text[:300])
         return SubmitResult(task_id=str(task_id), raw=data)
-
-    def image_input_support(self, transport: str) -> bool:
-        # 用户明确要求仅支持文生视频，不扩展图生视频
-        return False
 
     def poll(self, task_id: str) -> Dict[str, Any]:
         path = self.query_path.format(id=task_id)

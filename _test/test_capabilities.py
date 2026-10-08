@@ -12,7 +12,7 @@ import requests
 
 from seedance_tester import capabilities as cap, run, analyzer
 from seedance_tester.client import (ApiError, ArkClient, ArkLytokensClient, BaseClient,
-                                    OpenAIVideoClient)
+                                    OpenAIVideoClient, MiniMaxClient)
 from seedance_tester.config import (ApiConf, Config, RunConf, Target, CapabilitiesConf,
                                     ImageAssetConf, _parse_capabilities)
 from seedance_tester.image_inputs import demo_image, ImageInputError
@@ -194,14 +194,59 @@ class CapabilityTests(unittest.TestCase):
             self.assertFalse(client.session.post.call_args.kwargs["allow_redirects"])
             self.assertNotIn("PRIVATE", json.dumps(result))
 
-    def test_openai_unadapted_never_posts_or_reads(self):
-        self.target.api.type = "openai_video"
+    def test_openai_video_image_contract(self):
+        params = {"resolution": "720p", "duration_s": 5, "fps": 24}
         client = OpenAIVideoClient(self.target)
+        self.assertTrue(client.image_input_support("base64"))
+        self.assertTrue(client.image_input_support("url"))
+        client.session.post = MagicMock(return_value=http_response({"id": "task-openai"}))
+        client.submit_image("prompt", params, self.image.data_url())
+        client.session.post.assert_called_once()
+        self.assertFalse(client.session.post.call_args.kwargs["allow_redirects"])
+        body = client.session.post.call_args.kwargs["json"]
+        self.assertEqual(body["image_url"], self.image.data_url())
+        self.assertEqual(body["input_reference"], self.image.data_url())
+        self.assertIn("prompt", body)
+        client.session.post.reset_mock()
+        client.submit("prompt", params)
+        self.assertNotIn("allow_redirects", client.session.post.call_args.kwargs)
+        body_submit = client.session.post.call_args.kwargs["json"]
+        self.assertNotIn("image_url", body_submit)
+        self.assertNotIn("input_reference", body_submit)
+
+    def test_minimax_image_contract(self):
+        params = {"resolution": "768p", "duration_s": 5}
+        client = MiniMaxClient(self.target)
+        self.assertTrue(client.image_input_support("base64"))
+        self.assertTrue(client.image_input_support("url"))
+        client.session.post = MagicMock(return_value=http_response({
+            "task_id": "task-minimax",
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        }))
+        client.submit_image("prompt", params, self.image.data_url())
+        client.session.post.assert_called_once()
+        self.assertFalse(client.session.post.call_args.kwargs["allow_redirects"])
+        body = client.session.post.call_args.kwargs["json"]
+        self.assertEqual(body["first_frame_image"], self.image.data_url())
+        self.assertEqual(body["model"], self.target.model)
+        client.session.post.reset_mock()
+        client.submit("prompt", params)
+        self.assertNotIn("allow_redirects", client.session.post.call_args.kwargs)
+        body_submit = client.session.post.call_args.kwargs["json"]
+        self.assertNotIn("first_frame_image", body_submit)
+
+    def test_unadapted_client_never_posts_or_reads(self):
+        class UnadaptedClient(BaseClient):
+            pass
+
+        client = UnadaptedClient(self.target)
         client.session.post = MagicMock()
+        self.assertFalse(client.image_input_support("base64"))
         with self.assertRaises(ApiError) as error:
             client.submit_image("prompt", {}, self.image.data_url())
         self.assertEqual(error.exception.category, "tool_unsupported")
-        cases = cap.plan_capabilities(self.cfg, self.target)
+        with patch("seedance_tester.capabilities.make_client", return_value=client):
+            cases = cap.plan_capabilities(self.cfg, self.target)
         with patch.object(cap, "load_url_image") as remote, patch.object(cap, "load_local_image") as local:
             cap.prepare_capabilities(self.cfg, cases)
             result = cap.run_capabilities(client, cases)
