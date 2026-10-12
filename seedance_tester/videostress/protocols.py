@@ -70,6 +70,14 @@ def _normalize_minimax_base(base_url: str) -> str:
     return clean
 
 
+def _normalize_qianfan_base(base_url: str) -> str:
+    """规范化千帆基础路径：剔除尾部 /v1（平台侧会自动补 /v1，千帆官方地址无版本段）"""
+    clean = base_url.rstrip("/")
+    if clean.endswith("/v1"):
+        return clean[:-3]
+    return clean
+
+
 def _build_ark_param_suffix(params: dict[str, Any]) -> str:
     """构造火山方舟 prompt 文本后缀 (--resolution 1080p --duration 10 --fps 24 --ratio 16:9)
     用于在丢弃 JSON 字段的中转网关中保障参数透传
@@ -848,6 +856,133 @@ class MiniMaxProtocol(BaseT2VProtocol):
             )
 
 
+class QianfanProtocol(BaseT2VProtocol):
+    """百度千帆 Fire 系列 (Seedance S2.0/S2.0-Fast/S2.0-Mini)
+    - 提交端点: POST /beta/video/generations/qianfan-video/fireseries
+      响应 {code, message, data:{task_id, task_status}}，code != 0 为业务失败
+    - 轮询端点: GET 同路径?task_id={id}（query 参数携带任务 ID，非路径段）
+      响应扁平：status ∈ created|processing|success|failed（顶层），
+      视频位于 result.content.video_url，usage.total_tokens 为 token 用量
+    - 纯 JSON 携参：千帆是第一方网关不会丢 JSON 字段，**禁止** Ark 文本后缀
+      （--resolution 会被当 prompt 正文生成进视频）
+    """
+
+    name = "qianfan"
+    DEFAULT_PATH = "/beta/video/generations/qianfan-video/fireseries"
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        url = f"{_normalize_qianfan_base(base_url)}/{(submit_path or self.DEFAULT_PATH).lstrip('/')}"
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        resolution = str(extra.get("resolution") or extra.get("size") or "720p").lower()
+        duration = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
+        ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
+        if ratio == "adaptive":
+            ratio = "16:9"  # 千帆 ratio 枚举无 adaptive，纯文本生成须显式指定
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "content": [{"type": "text", "text": prompt, "role": "user"}],
+            "resolution": resolution,
+            "duration": duration,
+            "ratio": ratio,
+        }
+        # 允许外部额外字段补充（fps 非千帆字段，不透传）
+        for k, v in extra.items():
+            if k not in payload and k not in ("size", "duration_s", "seconds", "aspect_ratio", "fps"):
+                payload[k] = v
+
+        return SubmitRequestSpec(url=url, headers=req_headers, json_data=payload)
+
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        if status_code not in (200, 201, 202):
+            return None, f"千帆 submit HTTP {status_code}: {response_json}"
+        code = response_json.get("code")
+        if isinstance(code, int) and code != 0:
+            return None, f"千帆业务错误 code={code}: {response_json.get('message') or response_json}"
+        data = response_json.get("data")
+        job_id = response_json.get("id") or response_json.get("task_id")
+        if isinstance(data, dict):
+            job_id = job_id or data.get("task_id") or data.get("id")
+        if not job_id:
+            return None, f"No task_id in 千帆 submit response: {response_json}"
+        return str(job_id), None
+
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        # 查询端点用 query 参数携带任务 ID（文档约定），不做路径段替换
+        url = f"{_normalize_qianfan_base(base_url)}/{(query_path or self.DEFAULT_PATH).lstrip('/')}"
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}task_id={job_id}"
+
+        req_headers = {"Accept": "application/json"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return PollRequestSpec(url=url, headers=req_headers)
+
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        job_id = str(response_json.get("id") or response_json.get("task_id") or "")
+        status = str(response_json.get("status", "")).strip().lower()
+
+        if status in ("succeeded", "success", "completed", "done", "finished"):
+            result = response_json.get("result") if isinstance(response_json.get("result"), dict) else {}
+            content = result.get("content") if isinstance(result.get("content"), dict) else {}
+            video_url = content.get("video_url") or _extract_video_url(response_json)
+            return PollResult(
+                state="SUCCESS",
+                job_id=job_id,
+                video_url=video_url,
+                usage=_extract_usage(response_json),
+                raw_data=response_json,
+            )
+        elif status in ("failed", "error", "cancelled", "canceled"):
+            err = response_json.get("err_code") or response_json.get("message") or "千帆 task failed"
+            return PollResult(
+                state="FAILED",
+                job_id=job_id,
+                error_message=str(err),
+                raw_data=response_json,
+            )
+        else:
+            # created / processing
+            return PollResult(
+                state="WAITING",
+                job_id=job_id,
+                raw_data=response_json,
+            )
+
+
 # 协议注册表映射
 PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
     "standard_t2v": StandardT2VProtocol,
@@ -860,6 +995,7 @@ PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
     "openai_video": OpenAIVideoProtocol,
     "openai": OpenAIVideoProtocol,
     "minimax": MiniMaxProtocol,
+    "qianfan": QianfanProtocol,
 }
 
 

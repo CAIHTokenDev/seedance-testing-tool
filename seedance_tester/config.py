@@ -161,7 +161,7 @@ def _parse_api(d: Dict[str, Any]) -> ApiConf:
         t = "openai_video"
     if t in ("minimax_video", "minimax-video", "minimax-h3"):
         t = "minimax"
-    valid = ("ark", "ark-lytokens", "openai_video", "minimax", "mock")
+    valid = ("ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "mock")
     if t not in valid:
         raise ValueError(
             f"api.type 必填且必须为 {' | '.join(valid)}（当前: {d.get('type')!r}）。"
@@ -169,6 +169,7 @@ def _parse_api(d: Dict[str, Any]) -> ApiConf:
             "\n  ark-lytokens → lytokens Ark 兼容（同 Ark 路径，仅 JSON 携参，不发 fps）"
             "\n  openai_video → OpenAI 风格 /v1/video/generations（或 submit_path 用 /videos）"
             "\n  minimax      → MiniMax V2 风格 /v2/video_generation"
+            "\n  qianfan      → 百度千帆 Fire 系列（Seedance）/beta/video/generations/qianfan-video/fireseries"
             "\n  mock         → 本地合成演练"
             "\n不确定填什么：先跑 python newapi_smoke.py --api-type auto 自动适配，"
             "按打印结果回填。"

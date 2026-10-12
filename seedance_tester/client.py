@@ -151,6 +151,18 @@ def _minimax_base(base_url: str) -> str:
     return b
 
 
+def _qianfan_base(base_url: str) -> str:
+    """规整出千帆 Fire 系列基础路径（去掉末尾 /v1，避免拼出 /v1/beta/... 叠加）。
+
+    千帆官方地址（https://qianfan.baidubce.com）没有版本段；平台侧会把裸 base
+    统一补 /v1（与文本门类口径一致），这里剥掉以保证 {base}/beta/video/... 正确。
+    """
+    b = (base_url or "https://qianfan.baidubce.com").rstrip("/")
+    if b.endswith("/v1"):
+        return b[: -len("/v1")]
+    return b
+
+
 def _join(base: str, path: str) -> str:
     if path.startswith("http://") or path.startswith("https://"):
         return path
@@ -794,13 +806,119 @@ TYPE_HINT = (
     "  api.type: ark-lytokens  → lytokens Ark 兼容（同 Ark 路径，仅 JSON 携参，不发 fps）\n"
     "  api.type: openai_video  → OpenAI 风格   POST <base>/video/generations（或 submit_path: /videos）\n"
     "  api.type: minimax       → MiniMax V2 视频  POST <base>/v2/video_generation\n"
+    "  api.type: qianfan       → 百度千帆 Fire 系列（Seedance S2.0）  POST <base>/beta/video/generations/qianfan-video/fireseries\n"
     "  api.type: mock          → 本地合成演练\n"
     "不确定填什么：python newapi_smoke.py --api-type auto（自动适配并打印应固化的写法）。"
 )
 
 
+class QianfanClient(BaseClient):
+    """百度千帆 Fire 系列（Seedance S2.0/S2.0-Fast/S2.0-Mini）客户端。
+
+    异步任务制、Ark 近亲（content 数组 + resolution/duration/ratio），但三处硬差异：
+    - 提交: POST {base}/beta/video/generations/qianfan-video/fireseries
+      响应 {code, message, data:{task_id, task_status}}，code != 0 为业务失败，
+      任务 ID 嵌在 data.task_id（Ark/OpenAI 客户端都解析不到这一层）；
+    - 查询: GET 同路径?task_id={id}——query 参数而非路径段；响应扁平：
+      status ∈ created|processing|success|failed（顶层），视频在 result.content.video_url；
+    - 纯 JSON 携参：千帆是第一方网关不会丢 JSON 字段，**禁止** Ark 文本后缀
+      （--resolution 会被当 prompt 正文生成进视频）。
+    """
+
+    DEFAULT_PATH = "/beta/video/generations/qianfan-video/fireseries"
+
+    def __init__(self, target: Target):
+        super().__init__(target)
+        self.qianfan_base = _qianfan_base(target.base_url)
+        # submit/query 同一路径；query_path 覆盖时 task_id 仍以 query 参数追加
+        self.submit_path = target.api.submit_path or self.DEFAULT_PATH
+        self.query_path = target.api.query_path or self.DEFAULT_PATH
+
+    def submit_url(self) -> str:
+        return _join(self.qianfan_base, self.submit_path)
+
+    def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "model": self.t.model,
+            "content": [{"type": "text", "text": prompt, "role": "user"}],
+        }
+        if params.get("resolution"):
+            body["resolution"] = params["resolution"]
+        if params.get("duration_s"):
+            body["duration"] = int(params["duration_s"])
+        if params.get("aspect_ratio"):
+            body["ratio"] = params["aspect_ratio"]
+        return body
+
+    def image_input_support(self, transport: str) -> bool:
+        return transport in ("url", "base64")
+
+    def _build_image_body(self, prompt: str, params: Dict[str, Any], image_url: str) -> Dict[str, Any]:
+        body = self._build_body(prompt, params)
+        body["content"].append({"type": "image_url", "image_url": {"url": image_url},
+                                "role": "first_frame"})
+        return body
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        return self._submit_body(self._build_image_body(prompt, params, image_url), safe=True)
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        return self._submit_body(self._build_body(prompt, params))
+
+    def _submit_body(self, body: Dict[str, Any], safe: bool = False) -> SubmitResult:
+        url = self.submit_url()
+        options = {"allow_redirects": False} if safe else {}
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s, **options)
+        if r.status_code not in (200, 201, 202):
+            if safe:
+                raise _safe_api_error(r.status_code, _response_data(r), "submit")
+            hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
+            raise ApiError(f"千帆 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
+                           r.status_code, r.text[:300])
+        data = _response_data(r) if safe else _json_or_raise(r, "submit", "千帆 提交")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "submit")
+        if safe:
+            error = _safe_api_error(r.status_code, data, "submit")
+            if error.code != "unrecognized":
+                raise error
+        code = data.get("code")
+        if isinstance(code, int) and code != 0:
+            raise ApiError(f"千帆 业务错误 code={code}: {data.get('message') or ''}",
+                           r.status_code, body=r.text[:300], code=str(code))
+        wrapped = data.get("data")
+        task_id = data.get("id") or data.get("task_id")
+        if isinstance(wrapped, dict):
+            task_id = task_id or wrapped.get("task_id") or wrapped.get("id")
+        if safe and not ((isinstance(task_id, str) and task_id.strip())
+                         or (type(task_id) is int and task_id > 0)):
+            raise _safe_api_error(r.status_code, data, "submit")
+        if not task_id:
+            if safe:
+                raise _safe_api_error(r.status_code, data, "submit")
+            raise ApiError(f"千帆 提交响应缺少 task_id: {r.text[:200]}", body=r.text[:300])
+        return SubmitResult(task_id=str(task_id), raw=data)
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        # 查询端点用 query 参数携带任务 ID（文档约定），不做路径段替换
+        url = _join(self.qianfan_base, self.query_path)
+        sep = "&" if "?" in url else "?"
+        r = self.session.get(f"{url}{sep}task_id={task_id}", timeout=self.t.api.timeout_s)
+        if r.status_code != 200:
+            raise _safe_api_error(r.status_code, _response_data(r), "poll")
+        data = _json_or_raise(r, "poll", "千帆 查询")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "poll")
+        status = str(data.get("status") or "").strip().lower()
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        content = result.get("content") if isinstance(result.get("content"), dict) else {}
+        video_url = content.get("video_url") or data.get("video_url")
+        return {"status": status, "video_url": video_url,
+                "usage": _extract_usage(data), "raw": data}
+
+
 def make_client(target: Target) -> BaseClient:
-    """按 target.api.type 构造客户端。type 必填：ark | ark-lytokens | openai_video | minimax | mock。"""
+    """按 target.api.type 构造客户端。type 必填：ark | ark-lytokens | openai_video | minimax | qianfan | mock。"""
     t = (target.api.type or "").strip().lower()
     if t == "ark":
         return ArkClient(target)
@@ -812,10 +930,12 @@ def make_client(target: Target) -> BaseClient:
         return OpenAIVideoClient(target, v)
     if t in ("minimax", "minimax_video", "minimax-video", "minimax-h3"):
         return MiniMaxClient(target)
+    if t == "qianfan":
+        return QianfanClient(target)
     if t == "mock":
         return MockClient(target)
     raise ValueError(
-        f"api.type 填写无效: {target.api.type!r}。必须为 ark | ark-lytokens | openai_video | minimax | mock。\n{TYPE_HINT}"
+        f"api.type 填写无效: {target.api.type!r}。必须为 ark | ark-lytokens | openai_video | minimax | qianfan | mock。\n{TYPE_HINT}"
     )
 
 
