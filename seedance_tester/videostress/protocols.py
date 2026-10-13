@@ -898,7 +898,8 @@ class QianfanProtocol(BaseT2VProtocol):
 
         payload: dict[str, Any] = {
             "model": model,
-            "content": [{"type": "text", "text": prompt, "role": "user"}],
+            # text 项不带 role：接口报 "role is not supported in text content"（2026-10-13）
+            "content": [{"type": "text", "text": prompt}],
             "resolution": resolution,
             "duration": duration,
             "ratio": ratio,

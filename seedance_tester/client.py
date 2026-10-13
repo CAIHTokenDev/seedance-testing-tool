@@ -99,6 +99,25 @@ def _response_data(response) -> Any:
         return {}
 
 
+def _failure_detail(last: Any) -> str:
+    """从轮询终态响应里提取人类可读的失败原因（err_code/err_msg 或 error.message）。
+
+    各渠道字段名不一：千帆是顶层 err_code/err_msg，Ark/OpenAI 风格是 error 对象或
+    message。提取不到返回空串，调用方回退为只报状态。
+    """
+    raw = last.get("raw") if isinstance(last, dict) else None
+    if not isinstance(raw, dict):
+        return ""
+    code = str(raw.get("err_code") or raw.get("code") or "")
+    msg = str(raw.get("err_msg") or raw.get("message") or "")
+    if not msg:
+        err = raw.get("error")
+        if isinstance(err, dict):
+            msg = str(err.get("message") or err.get("msg") or "")
+    parts = [p for p in (code, msg) if p]
+    return ": ".join(parts)[:300]
+
+
 def _json_or_raise(response, stage: str, what: str) -> Any:
     """HTTP 200 但响应体不是 JSON 时给出可诊断的报错。
 
@@ -319,7 +338,11 @@ class BaseClient:
                 return url, time.time() - start, last
             if status in ("failed", "error", "cancelled", "canceled"):
                 error = _safe_api_error(None, last, "poll")
-                error.args = (f"任务失败: {status}",)  # 保留原状态提示，但不回显平台正文。
+                # 失败原因必须透出（千帆 err_code/err_msg、通用 error.message）：
+                # 否则平台任务里每个失败用例只剩干巴巴的 "任务失败: failed"，
+                # 排障都得手 curl。轮询响应不含密钥，无脱敏顾虑。
+                detail = _failure_detail(last)
+                error.args = (f"任务失败: {status}" + (f"（{detail}）" if detail else ""),)
                 error.task_status = "failed"
                 raise error
             time.sleep(self.t.api.poll_interval_s)
@@ -838,9 +861,12 @@ class QianfanClient(BaseClient):
         return _join(self.qianfan_base, self.submit_path)
 
     def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        # 千帆实测（2026-10-13）：text 项不能带 role——文档示例里有 role: user，
+        # 但接口报 "role is not supported in text content" 异步失败；role 只在
+        # image 项上有意义（role: first_frame 标记首帧位置）。
         body: Dict[str, Any] = {
             "model": self.t.model,
-            "content": [{"type": "text", "text": prompt, "role": "user"}],
+            "content": [{"type": "text", "text": prompt}],
         }
         if params.get("resolution"):
             body["resolution"] = params["resolution"]
