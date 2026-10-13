@@ -65,13 +65,13 @@ def build_parser() -> argparse.ArgumentParser:
     # 快捷覆盖参数
     parser.add_argument(
         "--type",
-        choices=["video_generation", "chat", "t2v", "vlm", "ark", "ark-lytokens", "openai_video", "minimax"],
+        choices=["video_generation", "chat", "t2v", "vlm", "ark", "ark-lytokens", "openai_video", "minimax", "qianfan"],
         help="接口类型或协议别名"
     )
     parser.add_argument(
         "--protocol",
-        choices=["standard_t2v", "ark", "ark-lytokens", "openai_video", "minimax"],
-        help="指定文生视频协议适配器 (如 ark, ark-lytokens, openai_video, minimax)"
+        choices=["standard_t2v", "ark", "ark-lytokens", "openai_video", "minimax", "qianfan"],
+        help="指定文生视频协议适配器 (如 ark, ark-lytokens, openai_video, minimax, qianfan)"
     )
     parser.add_argument("--verify-billing", action="store_true", help="开启基于 Seedance 官方标准帧算力模型的 Token 计费审计")
     parser.add_argument("--download-video", action="store_true", help="任务完成后主动下载视频二进制流 (带跨域安全剥离)")
@@ -115,7 +115,7 @@ async def async_main(args: argparse.Namespace):
         raw_type = args.type or "video_generation"
         protocol = args.protocol or "standard_t2v"
 
-        if raw_type in ("ark", "ark-lytokens", "volcengine", "lytokens", "openai_video", "minimax"):
+        if raw_type in ("ark", "ark-lytokens", "volcengine", "lytokens", "openai_video", "minimax", "qianfan"):
             protocol = raw_type
             ep_type = "video_generation"
         elif raw_type == "t2v":

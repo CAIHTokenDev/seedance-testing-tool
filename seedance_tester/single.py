@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 from . import analyzer, billing, ensure_utf8_stdio, scorer
 from .analyzer import ProbeError
 from .client import ApiError, BaseClient, make_client
-from .config import ApiConf, BaselineConf, RESOLUTIONS, Target, VlmConf
+from .config import ApiConf, BaselineConf, RESOLUTIONS, VALID_API_TYPES, Target, VlmConf
 
 # 与 run.py 的 resolution_wh 同口径：分辨率只按目标配置，没有全局设置
 _EXIT_OK, _EXIT_RUN, _EXIT_CONF, _EXIT_DEP = 0, 1, 2, 3
@@ -65,7 +65,9 @@ def target_from_json(raw: str) -> Target:
         api_type = "openai_video"
     if api_type in ("minimax_video", "minimax-video", "minimax-h3"):
         api_type = "minimax"
-    valid = ("ark", "ark-lytokens", "openai_video", "minimax", "mock")
+    # 与 config._parse_api 同一份权威清单（VALID_API_TYPES）：硬编码副本曾在新协议
+    # 上线时漏同步，导致平台传 qianfan 被这里拒收（2026-10-13）。
+    valid = VALID_API_TYPES
     if api_type not in valid:
         raise ValueError(f"api.type 必填且须为 {' | '.join(valid)}（当前 {api_d.get('type')!r}）")
 

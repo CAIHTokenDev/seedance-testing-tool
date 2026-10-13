@@ -47,9 +47,15 @@ def _expand_env(value: Any) -> Any:
     return value
 
 
+# api.type 的全部合法值。这是唯一权威清单：config._parse_api 与 single --target-json
+# 的入口校验都必须引用本常量——曾经两处各自硬编码，新增 qianfan 时漏改 single.py
+# 导致平台传 qianfan 被入口拒收（2026-10-13）。
+VALID_API_TYPES = ("ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "mock")
+
+
 @dataclass
 class ApiConf:
-    type: str = "ark"           # ark | ark-lytokens | openai_video | minimax | mock（必填，不自动探测）
+    type: str = "ark"           # 取值见 VALID_API_TYPES（必填，不自动探测）
     submit_path: str = ""
     query_path: str = ""
     timeout_s: int = 60
@@ -161,7 +167,7 @@ def _parse_api(d: Dict[str, Any]) -> ApiConf:
         t = "openai_video"
     if t in ("minimax_video", "minimax-video", "minimax-h3"):
         t = "minimax"
-    valid = ("ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "mock")
+    valid = VALID_API_TYPES
     if t not in valid:
         raise ValueError(
             f"api.type 必填且必须为 {' | '.join(valid)}（当前: {d.get('type')!r}）。"
