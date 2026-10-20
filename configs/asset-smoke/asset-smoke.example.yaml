@@ -28,7 +28,8 @@ video:
 # 素材配置
 asset:
   # 创建素材用的图片 URL（必须公网可访问）
-  test_image_url: "https://ark-project.tos-cn-beijing.ivolces.com/images/view.png"
+  # 随仓库自持的测试图（assets/test_image.png，1024x1024）；素材库要求边长 300~6000px
+  test_image_url: "https://gitee.com/he-bin-gitee/seedance-testing-tool/raw/master/assets/test_image.png"
 
 # 超时与轮询控制（秒）
 timeouts:
