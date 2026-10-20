@@ -1,10 +1,12 @@
 output/
 baselines/
-configs/*
-!configs/config.example.yaml
+configs/**
+!configs/quality-check/
+!configs/quality-check/quality-check.example.yaml
+!configs/asset-smoke/
+!configs/asset-smoke/asset-smoke.example.yaml
 __pycache__/
 *.pyc
 .claude/settings.local.json
 
-# quick_test 默认输出目录（reporter 的 ROOT_DIR 随包位置变化）
 seedance_tester/results/

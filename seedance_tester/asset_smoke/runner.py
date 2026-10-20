@@ -1,0 +1,499 @@
+"""素材库冒烟编排：argparse → 12 步执行 → 报告归档 → 退出码。
+
+退出码约定（与 ``newapi_smoke.py`` 保持同一风格）：
+  0  全部通过
+  1  有步骤失败（异常已打印，报告仍会写出）
+  2  配置或用法错误（缺 key、配置文件读不了等）
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import random
+import string
+import sys
+import time
+from typing import Any, Dict
+
+from .. import ensure_utf8_stdio
+from .asset_client import AssetClient
+from .base_client import AssetApiError, ExchangeRecorder
+from .logger import SmokeLogger
+from .reporter import SmokeReporter, file_sha256
+from .settings import Settings
+from .video_client import VideoClient
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_CONFIG = 2
+
+METHODOLOGY_VERSION = "asset-library-action-v1"
+
+# 步骤元数据：case_id / group / note 与 ``retained_assets.json`` 的 details 对应
+STEPS = {
+    1: ("create-asset-group", "group", "CreateAssetGroup：创建持久保留素材组"),
+    2: ("list-asset-groups", "group", "ListAssetGroups：按 GroupId 过滤能查到该组"),
+    3: ("get-asset-group", "group", "GetAssetGroup：详情 Id 一致"),
+    4: ("update-asset-group", "group", "UpdateAssetGroup：描述回显"),
+    5: ("create-asset", "asset", "CreateAsset：创建素材并返回 asset- 前缀 ID"),
+    6: ("get-asset", "asset", "GetAsset：轮询至 Active 后核验属性"),
+    7: ("list-assets", "asset", "ListAssets：素材组内可见"),
+    8: ("update-asset", "asset", "UpdateAsset：名称回显"),
+    9: ("submit-video", "video", "以 asset://<asset_id> 提交视频生成"),
+    10: ("download-video", "video", "轮询出片并下载到本地"),
+    11: ("delete-asset-isolated", "delete", "DeleteAsset：仅在临时素材上验证"),
+    12: ("delete-asset-group-isolated", "delete", "DeleteAssetGroup：仅在临时素材组上验证"),
+}
+
+
+def _parse_args(argv=None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Token 平台素材库（10 个 Action）与视频生成冒烟测试")
+    ap.add_argument("--config", help="YAML 配置路径，默认 configs/asset-smoke/asset-smoke.yaml")
+    ap.add_argument("--api-key", help="覆盖配置中的 API Key（也可用环境变量 SEEDANCE_API_KEY）")
+    ap.add_argument("--base-url", help="覆盖配置中的服务根地址")
+    ap.add_argument("--task-tag", help="覆盖任务标识（支持中文，用于产物目录名）")
+    ap.add_argument("--model", help="覆盖视频生成模型")
+    ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材库 10 个 Action")
+    return ap.parse_args(argv)
+
+
+def _job_id() -> str:
+    stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+    return f"j_{stamp}_{suffix}"
+
+
+def _new_step(reporter: SmokeReporter, no: int):
+    case_id, group, note = STEPS[no]
+    return reporter.new_step(no, note.split("：")[0], case_id=case_id, group=group, note=note)
+
+
+def _close_step(reporter: SmokeReporter, step) -> None:
+    step.attach_exchanges(reporter.recorder.take())
+
+
+def run_smoke(args: argparse.Namespace) -> int:
+    settings = Settings(config_path=args.config)
+    settings.apply_overrides(api_key=args.api_key, base_url=args.base_url,
+                             task_tag=args.task_tag, model=args.model)
+
+    if not settings.has_valid_key():
+        print("❌ 未检测到有效的 API Key", file=sys.stderr)
+        print("   请在 configs/asset-smoke/asset-smoke.yaml 配置 api_key，"
+              "或设置环境变量 SEEDANCE_API_KEY，或传 --api-key。", file=sys.stderr)
+        print(f"   当前读取的配置: {settings.config_path}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    settings.prepare_output_dir()
+    logger = SmokeLogger(log_file=settings.log_path)
+    reporter = SmokeReporter(task_tag=settings.task_tag, output_dir=settings.output_dir)
+    recorder = ExchangeRecorder()
+    reporter.recorder = recorder
+    job_id = _job_id()
+    reporter.effective_params = {
+        "job_id": job_id,
+        "base_url": settings.base_url,
+        "task_tag": settings.task_tag,
+        "model": settings.video_model,
+        "duration_s": settings.video_duration,
+        "resolution": settings.video_resolution,
+        "ratio": settings.video_ratio,
+        "test_image_url": settings.test_image_url,
+        "skip_video": bool(args.skip_video),
+        "request_timeout_s": settings.request_timeout,
+        "asset_poll_timeout_s": settings.asset_poll_timeout,
+        "asset_poll_interval_s": settings.asset_poll_interval,
+        "video_poll_timeout_s": settings.video_poll_timeout,
+        "video_poll_interval_s": settings.video_poll_interval,
+    }
+    reporter.notes = [
+        "细节按 10 个素材库 Action + 视频生成 + 2 个隔离删除步骤记录。",
+        "details[].request_id 为网关返回 ID；upstream_request_id 为上游透传 ID（无则为同一值）。",
+        "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",
+    ]
+
+    print("\n" + "=" * 85)
+    print("🚀 Token 平台素材库（完整 10 个 Action）与视频生成冒烟测试")
+    print(f"📁 专属输出目录: {settings.output_dir}")
+    print(f"🏷️  任务标识: {settings.task_tag}")
+    print(f"🌐 服务端点: {settings.base_url}")
+    print("=" * 85 + "\n")
+
+    asset_client = AssetClient(base_url=settings.base_url, api_key=settings.api_key,
+                               timeout=settings.request_timeout, recorder=recorder)
+    video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
+                               timeout=settings.request_timeout, recorder=recorder)
+
+    retained_group_id = None
+    retained_asset_id = None
+    video_metrics: Dict[str, Any] = {}
+
+    try:
+        # ========== 素材组 4 个 Action（持久保留） ==========
+
+        s1 = _new_step(reporter, 1)
+        group_name = f"smoke_group_{settings.task_tag}_{int(time.time())}"[:60]
+        desc = f"冒烟测试持久保留组 - 标识: {settings.task_tag}"
+        logger.step(f"[Action 1/10] CreateAssetGroup | 组名: {group_name}")
+        try:
+            res1, req1 = asset_client.create_asset_group(name=group_name, description=desc, group_type="AIGC")
+            retained_group_id = res1.get("Id")
+            if not retained_group_id or not retained_group_id.startswith("group-"):
+                raise AssertionError(f"返回 GroupId 格式异常: {retained_group_id}")
+            s1.finish(True, details=f"GroupId: {retained_group_id}", request_id=req1)
+            s1.resources = {"group_id": retained_group_id, "group_name": group_name,
+                            "description": desc, "group_type": "AIGC"}
+            _close_step(reporter, s1)
+            reporter.retained["group_id"] = retained_group_id
+            reporter.retained["group_name"] = group_name
+            logger.success(f"CreateAssetGroup 成功 | Id: {retained_group_id} ({s1.duration}s)")
+        except Exception as e:
+            s1.finish(False, error_message=str(e))
+            _close_step(reporter, s1)
+            logger.error(f"CreateAssetGroup 失败: {e}")
+            raise
+
+        s2 = _new_step(reporter, 2)
+        logger.step(f"[Action 2/10] ListAssetGroups | 过滤 GroupId: {retained_group_id}")
+        try:
+            res2, req2 = asset_client.list_asset_groups(
+                filter_dict={"GroupType": "AIGC", "GroupIds": [retained_group_id]},
+                page_number=1, page_size=10)
+            if not any(item.get("Id") == retained_group_id for item in res2.get("Items", [])):
+                raise AssertionError(f"素材组列表中未找到创建的组 {retained_group_id}")
+            s2.finish(True, details=f"包含该素材组 | TotalCount={res2.get('TotalCount')}", request_id=req2)
+            s2.resources = {"group_id": retained_group_id, "total_count": res2.get("TotalCount")}
+            _close_step(reporter, s2)
+            logger.success(f"ListAssetGroups 成功 ({s2.duration}s)")
+        except Exception as e:
+            s2.finish(False, error_message=str(e))
+            _close_step(reporter, s2)
+            logger.error(f"ListAssetGroups 失败: {e}")
+            raise
+
+        s3 = _new_step(reporter, 3)
+        logger.step(f"[Action 3/10] GetAssetGroup | Id: {retained_group_id}")
+        try:
+            res3, req3 = asset_client.get_asset_group(retained_group_id)
+            if res3.get("Id") != retained_group_id:
+                raise AssertionError(f"素材组 ID 不匹配: {res3.get('Id')}")
+            s3.finish(True, details=f"详情一致 | Name: {res3.get('Name')}, GroupType: {res3.get('GroupType')}",
+                      request_id=req3)
+            s3.resources = {k: res3.get(k) for k in ("Id", "Name", "Description", "GroupType")}
+            _close_step(reporter, s3)
+            logger.success(f"GetAssetGroup 成功 ({s3.duration}s)")
+        except Exception as e:
+            s3.finish(False, error_message=str(e))
+            _close_step(reporter, s3)
+            logger.error(f"GetAssetGroup 失败: {e}")
+            raise
+
+        s4 = _new_step(reporter, 4)
+        new_desc = f"更新描述_{settings.task_tag}_{int(time.time())}"
+        logger.step(f"[Action 4/10] UpdateAssetGroup | 新描述: {new_desc}")
+        try:
+            res4, req4 = asset_client.update_asset_group(group_id=retained_group_id, description=new_desc)
+            if res4.get("Description") != new_desc:
+                raise AssertionError(f"修改后描述未生效: {res4.get('Description')}")
+            s4.finish(True, details="描述更新成功", request_id=req4)
+            s4.resources = {"group_id": retained_group_id, "description": new_desc}
+            _close_step(reporter, s4)
+            reporter.retained["group_description"] = new_desc
+            logger.success(f"UpdateAssetGroup 成功 ({s4.duration}s)")
+        except Exception as e:
+            s4.finish(False, error_message=str(e))
+            _close_step(reporter, s4)
+            logger.error(f"UpdateAssetGroup 失败: {e}")
+            raise
+
+        # ========== 素材 4 个 Action（持久保留） ==========
+
+        s5 = _new_step(reporter, 5)
+        asset_name = f"smoke_asset_{int(time.time())}"
+        logger.step(f"[Action 5/10] CreateAsset | URL: {settings.test_image_url} | 名称: {asset_name}")
+        try:
+            res5, req5 = asset_client.create_asset(group_id=retained_group_id,
+                                                   url=settings.test_image_url,
+                                                   asset_type="Image", name=asset_name)
+            retained_asset_id = res5.get("Id")
+            if not retained_asset_id or not retained_asset_id.startswith("asset-"):
+                raise AssertionError(f"返回 AssetId 格式异常: {retained_asset_id}")
+            s5.finish(True, details=f"AssetId: {retained_asset_id}", request_id=req5)
+            s5.resources = {"asset_id": retained_asset_id, "group_id": retained_group_id,
+                            "asset_type": "Image", "name": asset_name,
+                            "source_url": settings.test_image_url,
+                            "asset_uri": f"asset://{retained_asset_id}"}
+            _close_step(reporter, s5)
+            reporter.retained["asset_id"] = retained_asset_id
+            reporter.retained["asset_name"] = asset_name
+            reporter.retained["asset_uri"] = f"asset://{retained_asset_id}"
+            logger.success(f"CreateAsset 任务已下发 | Id: {retained_asset_id} ({s5.duration}s)")
+        except Exception as e:
+            s5.finish(False, error_message=str(e))
+            _close_step(reporter, s5)
+            logger.error(f"CreateAsset 失败: {e}")
+            raise
+
+        logger.step("等待素材异步处理就绪（轮询至 Status=Active）...")
+        try:
+            asset_client.wait_for_asset_active(
+                asset_id=retained_asset_id,
+                timeout=settings.asset_poll_timeout,
+                interval=settings.asset_poll_interval,
+                callback=lambda st, el: logger.wait(f"  --> 素材状态: {st} (已耗时 {el}s)"))
+        except Exception as e:
+            logger.error(f"素材未就绪: {e}")
+            raise
+
+        s6 = _new_step(reporter, 6)
+        logger.step(f"[Action 6/10] GetAsset | Id: {retained_asset_id}")
+        try:
+            res6, req6 = asset_client.get_asset(retained_asset_id)
+            if res6.get("Id") != retained_asset_id:
+                raise AssertionError(f"素材详情 Id 不匹配: {res6.get('Id')}")
+            if res6.get("Status") != "Active":
+                raise AssertionError(f"素材状态异常: {res6.get('Status')}")
+            if res6.get("AssetType") != "Image":
+                raise AssertionError(f"素材类型不匹配: {res6.get('AssetType')}")
+            if res6.get("GroupId") != retained_group_id:
+                raise AssertionError(f"素材归属不匹配: {res6.get('GroupId')}")
+            if not res6.get("URL"):
+                raise AssertionError("素材源 URL 为空")
+            s6.finish(True, details=f"Status=Active, Type=Image, GroupId={retained_group_id}", request_id=req6)
+            s6.resources = {k: res6.get(k) for k in
+                            ("Id", "Name", "GroupId", "AssetType", "Status", "URL")}
+            _close_step(reporter, s6)
+            reporter.retained["asset_status"] = res6.get("Status")
+            reporter.retained["asset_source_url"] = res6.get("URL")
+            logger.success(f"GetAsset 成功 | 详情核验通过 ({s6.duration}s)")
+        except Exception as e:
+            s6.finish(False, error_message=str(e))
+            _close_step(reporter, s6)
+            logger.error(f"GetAsset 失败: {e}")
+            raise
+
+        s7 = _new_step(reporter, 7)
+        logger.step(f"[Action 7/10] ListAssets | GroupId: {retained_group_id}")
+        try:
+            res7, req7 = asset_client.list_assets(group_ids=[retained_group_id], page_number=1, page_size=10)
+            if not any(item.get("Id") == retained_asset_id for item in res7.get("Items", [])):
+                raise AssertionError(f"素材列表中未包含刚创建的素材 {retained_asset_id}")
+            s7.finish(True, details=f"包含该素材 | TotalCount={res7.get('TotalCount')}", request_id=req7)
+            s7.resources = {"group_id": retained_group_id, "asset_id": retained_asset_id,
+                            "total_count": res7.get("TotalCount")}
+            _close_step(reporter, s7)
+            logger.success(f"ListAssets 成功 ({s7.duration}s)")
+        except Exception as e:
+            s7.finish(False, error_message=str(e))
+            _close_step(reporter, s7)
+            logger.error(f"ListAssets 失败: {e}")
+            raise
+
+        s8 = _new_step(reporter, 8)
+        new_asset_name = f"smoke_renamed_{int(time.time())}"[:60]
+        logger.step(f"[Action 8/10] UpdateAsset | 新名称: {new_asset_name}")
+        try:
+            res8, req8 = asset_client.update_asset(asset_id=retained_asset_id, name=new_asset_name)
+            if res8.get("Name") != new_asset_name:
+                raise AssertionError(f"素材名称未生效: {res8.get('Name')}")
+            s8.finish(True, details=f"名称已更新为: {new_asset_name}", request_id=req8)
+            s8.resources = {"asset_id": retained_asset_id, "name": new_asset_name}
+            _close_step(reporter, s8)
+            reporter.retained["asset_renamed_to"] = new_asset_name
+            logger.success(f"UpdateAsset 成功 ({s8.duration}s)")
+        except Exception as e:
+            s8.finish(False, error_message=str(e))
+            _close_step(reporter, s8)
+            logger.error(f"UpdateAsset 失败: {e}")
+            raise
+
+        # ========== 素材在视频生成中的可用性 ==========
+
+        if args.skip_video:
+            for no in (9, 10):
+                step = _new_step(reporter, no)
+                step.skip("按 --skip-video 跳过")
+            logger.warn("⏩ 指定 --skip-video，跳过视频生成与下载")
+        else:
+            sv = _new_step(reporter, 9)
+            submit_body = VideoClient.build_payload(
+                model=settings.video_model, prompt=settings.video_prompt,
+                asset_id=retained_asset_id, duration=settings.video_duration,
+                resolution=settings.video_resolution, ratio=settings.video_ratio)
+            logger.step(f"[视频 1/2] 提交任务 | Model={settings.video_model} | 引用 asset://{retained_asset_id}")
+            try:
+                sub_res, req_v = video_client.submit_video_generation(
+                    model=settings.video_model,
+                    prompt=settings.video_prompt,
+                    asset_id=retained_asset_id,
+                    duration=settings.video_duration,
+                    resolution=settings.video_resolution,
+                    ratio=settings.video_ratio)
+                video_task_id = sub_res.get("task_id") or sub_res.get("id")
+                if not video_task_id:
+                    raise AssertionError(f"提交视频未返回 task_id: {sub_res}")
+                sv.finish(True, details=f"TaskId: {video_task_id} (已进入队列)", request_id=req_v)
+                sv.resources = {"task_id": video_task_id, "asset_id": retained_asset_id,
+                                "asset_uri": f"asset://{retained_asset_id}",
+                                "request_payload": submit_body}
+                _close_step(reporter, sv)
+                reporter.retained["video_task_id"] = video_task_id
+                logger.success(f"视频任务已提交入队 | TaskId: {video_task_id} ({sv.duration}s)")
+            except Exception as e:
+                sv.finish(False, error_message=str(e))
+                _close_step(reporter, sv)
+                logger.error(f"视频任务提交失败: {e}")
+                raise
+
+            dv = _new_step(reporter, 10)
+            logger.step(f"[视频 2/2] 轮询渲染状态（最长等待 {settings.video_poll_timeout}s）...")
+            try:
+                task_data, video_url, req_dv = video_client.wait_for_video_completed(
+                    task_id=video_task_id,
+                    timeout=settings.video_poll_timeout,
+                    interval=settings.video_poll_interval,
+                    callback=lambda st, prog, el: logger.wait(
+                        f"  --> 视频生成中: Status={st}, 进度={prog or '-'} (已等待 {el}s)"))
+                logger.success(f"视频渲染完成 | URL: {video_url}")
+                reporter.retained["video_url"] = video_url
+
+                logger.step(f"下载视频到: {settings.video_output_path}")
+                download_started = time.time()
+                size = video_client.download_video(video_url, settings.video_output_path)
+                download_s = round(time.time() - download_started, 2)
+                if size <= 0:
+                    raise AssertionError("下载的视频文件大小为 0 字节")
+                size_mb = round(size / 1024 / 1024, 2)
+                sha256 = file_sha256(settings.video_output_path)
+                dv.finish(True, details=f"视频下载成功: {size_mb} MB", request_id=req_dv)
+                dv.resources = {"task_id": video_task_id, "asset_id": retained_asset_id,
+                                "task_status": str(task_data.get("status", ""))}
+                dv.videos = [{
+                    "sha256": sha256,
+                    "file": settings.video_output_path.name,
+                    "previewable": True,
+                    "format": settings.video_output_path.suffix.lstrip(".") or "mp4",
+                    "bytes": size,
+                }]
+                dv.saved_files = [settings.video_output_path.name]
+                dv.speed = {"download_ms": round(download_s * 1000)}
+                _close_step(reporter, dv)
+                reporter.retained["local_video_path"] = str(settings.video_output_path)
+                reporter.retained["video_size_mb"] = size_mb
+                video_metrics = {
+                    "task_id": video_task_id,
+                    "status": str(task_data.get("status", "")),
+                    "url": video_url,
+                    "file": settings.video_output_path.name,
+                    "sha256": sha256,
+                    "bytes": size,
+                    "download_ms": round(download_s * 1000),
+                    "render_s": round(dv.duration - download_s, 2),
+                }
+                logger.success(f"视频下载成功 | {size_mb} MB ({dv.duration}s)")
+            except Exception as e:
+                dv.finish(False, error_message=str(e))
+                _close_step(reporter, dv)
+                logger.error(f"视频轮询或下载失败: {e}")
+                raise
+
+        # ========== 删除类 Action 隔离验证（主资源不动） ==========
+
+        s11 = _new_step(reporter, 11)
+        logger.step("[Action 9/10] DeleteAsset | 在独立临时素材上验证")
+        temp_asset_id = ""
+        try:
+            temp_asset_res, _ = asset_client.create_asset(
+                group_id=retained_group_id, url=settings.test_image_url, asset_type="Image",
+                name=f"temp_del_asset_{int(time.time())}")
+            temp_asset_id = temp_asset_res.get("Id")
+            if not temp_asset_id:
+                raise AssertionError("临时素材创建失败")
+            del_res, req9 = asset_client.delete_asset(temp_asset_id)
+            if del_res != {}:
+                raise AssertionError(f"DeleteAsset 返回应为空对象: {del_res}")
+            s11.finish(True, details=f"成功删除临时素材 {temp_asset_id}", request_id=req9)
+            s11.resources = {"temp_asset_id": temp_asset_id, "retained_asset_id": retained_asset_id}
+            _close_step(reporter, s11)
+            logger.success(f"DeleteAsset 成功 | 临时素材已删除 ({s11.duration}s)")
+        except Exception as e:
+            s11.finish(False, error_message=str(e))
+            s11.resources = {"temp_asset_id": temp_asset_id, "retained_asset_id": retained_asset_id}
+            _close_step(reporter, s11)
+            logger.error(f"DeleteAsset 失败: {e}")
+            raise
+
+        s12 = _new_step(reporter, 12)
+        logger.step("[Action 10/10] DeleteAssetGroup | 在独立临时素材组上验证")
+        temp_group_id = ""
+        try:
+            temp_group_res, _ = asset_client.create_asset_group(
+                name=f"temp_del_group_{int(time.time())}"[:60],
+                description="专门测试删除的临时素材组", group_type="AIGC")
+            temp_group_id = temp_group_res.get("Id")
+            if not temp_group_id:
+                raise AssertionError("临时素材组创建失败")
+            del_group_res, req10 = asset_client.delete_asset_group(temp_group_id)
+            if del_group_res != {}:
+                raise AssertionError(f"DeleteAssetGroup 返回应为空对象: {del_group_res}")
+            s12.finish(True, details=f"成功删除临时素材组 {temp_group_id}", request_id=req10)
+            s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
+            _close_step(reporter, s12)
+            logger.success(f"DeleteAssetGroup 成功 | 临时素材组已删除 ({s12.duration}s)")
+        except Exception as e:
+            s12.finish(False, error_message=str(e))
+            s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
+            _close_step(reporter, s12)
+            logger.error(f"DeleteAssetGroup 失败: {e}")
+            raise
+
+    except AssetApiError as e:
+        reporter.error = str(e)
+        logger.error(str(e))
+        return EXIT_FAILED
+    except Exception as e:
+        reporter.error = f"冒烟测试中断: {e}"
+        logger.error(reporter.error)
+        return EXIT_FAILED
+    finally:
+        reporter.finish()
+        reporter.save_retained_assets_json(
+            settings.retained_assets_path,
+            job_id=job_id,
+            target={
+                "base_url": settings.base_url,
+                "api_key_masked": _mask_key(settings.api_key),
+                "model": settings.video_model,
+                "protocol": "asset-library-action",
+                "task_tag": settings.task_tag,
+            },
+            video=video_metrics or None,
+        )
+        reporter.generate_markdown_report(settings.report_path)
+
+        total = len(reporter.steps)
+        print("\n" + "=" * 85)
+        print(f"📊 冒烟测试执行完毕！ 步骤总数: {total} | 通过: {reporter.passed} | 失败: {reporter.failed}")
+        print("=" * 85)
+        print(f"📁 产物归档目录:\n   {settings.output_dir.resolve()}")
+        print(f"📄 测试报告: {settings.report_path.name}")
+        print(f"📦 证据链: {settings.retained_assets_path.name}")
+        if settings.video_output_path.exists():
+            print(f"🎬 视频产物: {settings.video_output_path.name} "
+                  f"({round(settings.video_output_path.stat().st_size / 1024 / 1024, 2)} MB)")
+        print("=" * 85 + "\n")
+
+    return EXIT_OK
+
+
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "***"
+    return f"{key[:5]}***{key[-4:]}"
+
+
+def main(argv=None) -> int:
+    ensure_utf8_stdio()
+    return run_smoke(_parse_args(argv))

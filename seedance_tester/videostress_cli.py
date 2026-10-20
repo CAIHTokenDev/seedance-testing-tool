@@ -2,8 +2,8 @@
 
 用法示例：
 1. 使用 YAML 配置文件执行（推荐，兼容 AIPerf 原生配置）：
-   python main.py --config configs/wan2.1_t2v_benchmark.yaml
-   python main.py --config configs/qwen2_vl_video_understanding.yaml
+   python main.py --config configs/quality-check/wan2.1_t2v_benchmark.yaml
+   python main.py --config configs/quality-check/qwen2_vl_video_understanding.yaml
 
 2. 命令行快捷传参执行：
    # 文生视频压测
@@ -13,7 +13,7 @@
    python main.py --type chat --url http://localhost:8000 --model Qwen2-VL -c 4 --prefill-concurrency 1 -n 10
 
 3. 一键开启多并发梯度自动扫描 (Sweep)：
-   python main.py --config configs/wan2.1_t2v_benchmark.yaml --sweep
+   python main.py --config configs/quality-check/wan2.1_t2v_benchmark.yaml --sweep
 
 4. 启动本地内置 Mock 服务：
    python main.py mock-server --port 8000

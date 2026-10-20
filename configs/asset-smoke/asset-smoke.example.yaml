@@ -1,0 +1,39 @@
+# ============================================================
+# 素材库冒烟配置（asset_smoke.py 专用）
+# 复制为 configs/asset-smoke/asset-smoke.yaml 后按需修改。
+# 与 configs/quality-check/ 下的质检配置互不通用：字段结构不同。
+# ============================================================
+
+# Token 平台服务根地址（不带 /v1；填了 /v1 会自动剥掉）
+base_url: "https://token.caih.com"
+
+# 访问令牌（需选择支持素材库功能的分组）
+# 建议用环境变量占位：$env:SEEDANCE_API_KEY = "sk-..."
+api_key: "${SEEDANCE_API_KEY}"
+
+# 测试任务标识（支持中文，产物目录名 = <task_tag>_<时间戳>）
+task_tag: "素材库视频生成冒烟测试"
+
+# 产物根目录（每次运行在其下建专属子目录）
+output_root: "output/asset_smoke"
+
+# 视频生成配置
+video:
+  model: "doubao-seedance-2-0-260128"   # 需支持 asset:// 素材引用
+  prompt: "一段5秒的电影级写实风格视频，镜头缓慢向前推进，展现画面细节，真实光影质感。"
+  duration: 5
+  resolution: "720p"
+  ratio: "16:9"
+
+# 素材配置
+asset:
+  # 创建素材用的图片 URL（必须公网可访问）
+  test_image_url: "https://ark-project.tos-cn-beijing.ivolces.com/images/view.png"
+
+# 超时与轮询控制（秒）
+timeouts:
+  request: 30                  # 单次 HTTP 请求超时
+  asset_poll_timeout: 60       # 等待素材变为 Active 的最长时间
+  asset_poll_interval: 3       # 素材状态轮询间隔
+  video_poll_timeout: 600      # 等待视频渲染完成的最长时间
+  video_poll_interval: 10      # 视频任务状态轮询间隔

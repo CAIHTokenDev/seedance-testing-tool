@@ -1,0 +1,145 @@
+"""配置加载：YAML + ${ENV} 占位 → 素材库冒烟所需的全部参数。
+
+与 ``seedance_tester/config.py`` 的分工：那边是质检用的 models 列表，这里是素材库
+冒烟的单一目标（一个 base_url + 一个 key），所以单独一个 Settings，不强行塞进
+Target —— 两者的字段没有交集（素材库要 task_tag/测试图片/两套轮询超时）。
+"""
+from __future__ import annotations
+
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict
+
+import yaml
+
+from ..config import expand_env
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+
+DEFAULT_BASE_URL = "https://token.caih.com"
+DEFAULT_TASK_TAG = "素材库视频生成冒烟测试"
+DEFAULT_TEST_IMAGE = "https://ark-project.tos-cn-beijing.ivolces.com/images/view.png"
+PLACEHOLDER_KEY = "sk-your-token-here"
+
+
+def normalize_base_url(url: str) -> str:
+    """规整成不带版本段的服务根地址。
+
+    素材接口是 ``{root}/openapi/v1/asset-api``，视频是 ``{root}/v1/video/generations``。
+    用户按质检习惯填 ``https://token.caih.com/v1`` 时，直接拼接会变成 ``/v1/v1/...``
+    或 ``/v1/openapi/...``，这里统一剥掉末尾的 ``/v1``。
+    """
+    b = (url or DEFAULT_BASE_URL).strip().rstrip("/")
+    if b.endswith("/v1"):
+        b = b[: -len("/v1")]
+    return b
+
+
+def _sanitize_tag(tag: str) -> str:
+    """只去掉文件系统非法字符，保留中文与常用符号。"""
+    cleaned = re.sub(r'[\\/:*?"<>|]', "_", (tag or "").strip())
+    return cleaned or "AssetSmoke"
+
+
+class Settings:
+    def __init__(self, config_path: str | None = None):
+        self.root_dir = ROOT_DIR
+        self.config_path = Path(config_path) if config_path else self.root_dir / "configs" / "asset-smoke" / "asset-smoke.yaml"
+        self.raw_data: Dict[str, Any] = self._load_yaml()
+
+        self.base_url = normalize_base_url(
+            os.getenv("BASE_URL") or self.raw_data.get("base_url") or DEFAULT_BASE_URL
+        )
+        self.api_key = (
+            os.getenv("SEEDANCE_API_KEY") or os.getenv("API_KEY")
+            or self.raw_data.get("api_key") or ""
+        ).strip()
+
+        self.task_tag = _sanitize_tag(
+            os.getenv("TASK_TAG") or self.raw_data.get("task_tag") or DEFAULT_TASK_TAG
+        )
+
+        video_cfg = self.raw_data.get("video") or {}
+        self.video_model = os.getenv("VIDEO_MODEL") or video_cfg.get("model", "doubao-seedance-2-0-260128")
+        self.video_prompt = video_cfg.get(
+            "prompt", "一段5秒的电影级写实风格视频，镜头缓慢向前推进，展现画面细节，真实光影质感。"
+        )
+        self.video_duration = int(video_cfg.get("duration", 5))
+        self.video_resolution = video_cfg.get("resolution", "720p")
+        self.video_ratio = video_cfg.get("ratio", "16:9")
+
+        asset_cfg = self.raw_data.get("asset") or {}
+        self.test_image_url = (
+            os.getenv("TEST_IMAGE_URL") or asset_cfg.get("test_image_url") or DEFAULT_TEST_IMAGE
+        )
+
+        timeouts = self.raw_data.get("timeouts") or {}
+        self.request_timeout = int(timeouts.get("request", 30))
+        self.asset_poll_timeout = int(timeouts.get("asset_poll_timeout", 60))
+        self.asset_poll_interval = int(timeouts.get("asset_poll_interval", 3))
+        self.video_poll_timeout = int(timeouts.get("video_poll_timeout", 600))
+        self.video_poll_interval = int(timeouts.get("video_poll_interval", 10))
+
+        self.output_root = Path(self.raw_data.get("output_root") or "output/asset_smoke")
+        if not self.output_root.is_absolute():
+            self.output_root = self.root_dir / self.output_root
+        self.task_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.output_dir = self.output_root / f"{self.task_tag}_{self.task_timestamp}"
+
+    # ---- 目录 ----
+
+    def prepare_output_dir(self) -> Path:
+        """建目录放在显式调用里。
+
+        原项目在 Settings 构造时就 mkdir，pytest 收集阶段会凭空建出一堆空目录；
+        这里由 runner 在真正开跑前调用。
+        """
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        return self.output_dir
+
+    def apply_overrides(self, *, api_key: str | None = None, base_url: str | None = None,
+                        task_tag: str | None = None, model: str | None = None) -> None:
+        if api_key:
+            self.api_key = api_key.strip()
+        if base_url:
+            self.base_url = normalize_base_url(base_url)
+        if task_tag:
+            self.task_tag = _sanitize_tag(task_tag)
+            self.output_dir = self.output_root / f"{self.task_tag}_{self.task_timestamp}"
+        if model:
+            self.video_model = model
+
+    def has_valid_key(self) -> bool:
+        return bool(self.api_key) and self.api_key != PLACEHOLDER_KEY
+
+    # ---- 产物路径 ----
+
+    @property
+    def video_output_path(self) -> Path:
+        return self.output_dir / "generated_video.mp4"
+
+    @property
+    def retained_assets_path(self) -> Path:
+        return self.output_dir / "retained_assets.json"
+
+    @property
+    def report_path(self) -> Path:
+        return self.output_dir / "smoke_report.md"
+
+    @property
+    def log_path(self) -> Path:
+        return self.output_dir / "execution.log"
+
+    # ---- 加载 ----
+
+    def _load_yaml(self) -> Dict[str, Any]:
+        if self.config_path.exists():
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                return expand_env(yaml.safe_load(f) or {})
+        example = self.config_path.parent / "asset-smoke.example.yaml"
+        if example.exists():
+            with open(example, "r", encoding="utf-8") as f:
+                return expand_env(yaml.safe_load(f) or {})
+        return {}

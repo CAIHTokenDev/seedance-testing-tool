@@ -6,7 +6,7 @@
 - 视频压测（videostress/ + videostress_single.py）：文生视频 T2V 性能与容量压测
   （并发梯度、端到端延迟、服务端推理耗时、吞吐、SLA 红线、Token 计费审计），
   移植自 general-video-model-testing-tool；VLM 视频理解压测为二期能力。
-独立 CLI：python -m seedance_tester.videostress_cli -f configs/stress_*.yaml
+独立 CLI：python -m seedance_tester.videostress_cli -f configs/quality-check/stress_*.yaml
 """
 import sys
 

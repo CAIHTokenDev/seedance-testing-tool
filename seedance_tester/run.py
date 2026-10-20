@@ -1,9 +1,9 @@
 """主程序：按 config 的 models 列表串行测试每个目标，逐个产出独立结果文件夹。
 
 用法：
-    python -m seedance_tester.run --config configs/caih.yaml --suite full
-    python -m seedance_tester.run --config configs/demo.yaml --demo     # 本地合成，不花额度
-    python -m seedance_tester.run --config configs/caih.yaml --save-baseline
+    python -m seedance_tester.run --config configs/quality-check/caih.yaml --suite full
+    python -m seedance_tester.run --config configs/quality-check/demo.yaml --demo     # 本地合成，不花额度
+    python -m seedance_tester.run --config configs/quality-check/caih.yaml --save-baseline
 
 流程（每个目标）：
     加载指纹用例 → 串行提交任务并等待出片 → 下载 → ffprobe+抽帧分析 → 五维评分

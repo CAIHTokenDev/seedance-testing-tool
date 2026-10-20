@@ -1,0 +1,182 @@
+"""素材库 Action 风格统一入口的 10 个接口封装。
+
+协议：``POST {base}/openapi/v1/asset-api?Action=<Action>&Version=2024-01-01``，
+成功时业务数据在 ``Result``，失败时错误在 ``ResponseMetadata.Error``。
+字段一律 PascalCase（Id/Name/GroupId/Status/Items/TotalCount）。
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from .base_client import AssetApiError, BaseClient
+
+
+class AssetClient(BaseClient):
+    ACTION_ENDPOINT = "/openapi/v1/asset-api"
+    DEFAULT_VERSION = "2024-01-01"
+
+    def invoke_action(
+        self,
+        action: str,
+        body: Optional[Dict[str, Any]] = None,
+        version: str = DEFAULT_VERSION,
+        expected_status: int = 200,
+    ) -> Tuple[Dict[str, Any], str]:
+        """调用 Action 统一入口，返回 (Result 字典, RequestId)。"""
+        params = {"Action": action, "Version": version}
+        resp = self.request("POST", self.ACTION_ENDPOINT, params=params, data=body if body is not None else {})
+
+        header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
+        try:
+            data = resp.json()
+        except Exception:
+            raise AssetApiError(
+                message=f"接口返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                status_code=resp.status_code,
+                request_id=header_req_id,
+                action=action,
+            )
+
+        req_id = self.extract_request_id(resp, data) or header_req_id
+
+        if resp.status_code != expected_status:
+            err_code = "UnknownError"
+            err_msg = f"HTTP {resp.status_code}"
+            if isinstance(data, dict):
+                metadata = data.get("ResponseMetadata")
+                if isinstance(metadata, dict) and isinstance(metadata.get("Error"), dict):
+                    err = metadata["Error"]
+                    err_code = err.get("Code", err_code)
+                    err_msg = err.get("Message", err_msg)
+                elif "error" in data:
+                    err_code = str(data["error"])
+                    err_msg = str(data.get("message") or data.get("error"))
+                elif "message" in data:
+                    err_msg = str(data["message"])
+
+            raise AssetApiError(
+                message=f"调用 {action} 失败: {err_msg}",
+                status_code=resp.status_code,
+                request_id=req_id,
+                action=action,
+                error_code=err_code,
+                response_body=data,
+            )
+
+        result = data.get("Result", {}) if isinstance(data, dict) else {}
+        return result, req_id
+
+    # ---------------- 素材组 5 个 Action ----------------
+
+    def create_asset_group(self, name: str, description: str = "",
+                           group_type: str = "AIGC") -> Tuple[Dict[str, Any], str]:
+        """1. CreateAssetGroup"""
+        return self.invoke_action("CreateAssetGroup", body={
+            "Name": name, "Description": description, "GroupType": group_type,
+        })
+
+    def list_asset_groups(
+        self,
+        filter_dict: Optional[Dict[str, Any]] = None,
+        page_number: int = 1,
+        page_size: int = 10,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], str]:
+        """2. ListAssetGroups"""
+        body: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size}
+        if filter_dict:
+            body["Filter"] = filter_dict
+        if sort_by:
+            body["SortBy"] = sort_by
+        if sort_order:
+            body["SortOrder"] = sort_order
+        return self.invoke_action("ListAssetGroups", body=body)
+
+    def get_asset_group(self, group_id: str) -> Tuple[Dict[str, Any], str]:
+        """3. GetAssetGroup"""
+        return self.invoke_action("GetAssetGroup", body={"Id": group_id})
+
+    def update_asset_group(self, group_id: str, name: Optional[str] = None,
+                           description: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
+        """4. UpdateAssetGroup"""
+        body: Dict[str, Any] = {"Id": group_id}
+        if name is not None:
+            body["Name"] = name
+        if description is not None:
+            body["Description"] = description
+        return self.invoke_action("UpdateAssetGroup", body=body)
+
+    def delete_asset_group(self, group_id: str) -> Tuple[Dict[str, Any], str]:
+        """5. DeleteAssetGroup"""
+        return self.invoke_action("DeleteAssetGroup", body={"Id": group_id})
+
+    # ---------------- 素材 5 个 Action ----------------
+
+    def create_asset(self, group_id: str, url: str, asset_type: str = "Image",
+                     name: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
+        """6. CreateAsset（异步，需轮询至 Active）"""
+        body: Dict[str, Any] = {"GroupId": group_id, "URL": url, "AssetType": asset_type}
+        if name:
+            body["Name"] = name
+        return self.invoke_action("CreateAsset", body=body)
+
+    def list_assets(
+        self,
+        group_ids: Optional[List[str]] = None,
+        statuses: Optional[List[str]] = None,
+        page_number: int = 1,
+        page_size: int = 10,
+    ) -> Tuple[Dict[str, Any], str]:
+        """7. ListAssets"""
+        body: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size}
+        filter_dict: Dict[str, Any] = {}
+        if group_ids:
+            filter_dict["GroupIds"] = group_ids
+        if statuses:
+            filter_dict["Statuses"] = statuses
+        if filter_dict:
+            body["Filter"] = filter_dict
+        return self.invoke_action("ListAssets", body=body)
+
+    def get_asset(self, asset_id: str) -> Tuple[Dict[str, Any], str]:
+        """8. GetAsset"""
+        return self.invoke_action("GetAsset", body={"Id": asset_id})
+
+    def update_asset(self, asset_id: str, name: str) -> Tuple[Dict[str, Any], str]:
+        """9. UpdateAsset"""
+        return self.invoke_action("UpdateAsset", body={"Id": asset_id, "Name": name})
+
+    def delete_asset(self, asset_id: str) -> Tuple[Dict[str, Any], str]:
+        """10. DeleteAsset"""
+        return self.invoke_action("DeleteAsset", body={"Id": asset_id})
+
+    # ---------------- 轮询 ----------------
+
+    def wait_for_asset_active(self, asset_id: str, timeout: int = 60, interval: int = 3,
+                              callback=None) -> Tuple[Dict[str, Any], str]:
+        """轮询 GetAsset 直到 Status == Active；Failed 立即报错，超时也报错。"""
+        start = time.time()
+        last_req_id = ""
+        while time.time() - start < timeout:
+            result, req_id = self.get_asset(asset_id)
+            last_req_id = req_id
+            status = result.get("Status", "")
+            if callback:
+                callback(status, round(time.time() - start, 1))
+            if status == "Active":
+                return result, req_id
+            if status == "Failed":
+                raise AssetApiError(
+                    message=f"素材处理失败 (Status=Failed): {result}",
+                    request_id=req_id,
+                    action="GetAsset",
+                )
+            time.sleep(interval)
+
+        raise AssetApiError(
+            message=f"轮询素材状态超时 ({timeout}s)，当前状态仍未达到 Active",
+            request_id=last_req_id,
+            action="GetAsset",
+        )

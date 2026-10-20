@@ -11,6 +11,10 @@
   - 环境变量 MOCK_MODE=suffix：/v1/video/generations 可用但只认 prompt 文本后缀
     （--resolution/--duration/--fps），JSON 参数字段丢弃（模拟 token.caih 这类
     "OpenAI 皮、Ark 里子"中转）。不带后缀 → 按上游默认 5s 出片。
+  - 环境变量 MOCK_MODE=asset：素材库冒烟用。提供 Action 风格
+    /openapi/v1/asset-api（10 个 Action）+ 接受 asset:// 引用的
+    /v1/video/generations；出片 URL 指向 localhost（与 127.0.0.1 跨域），
+    用于验证下载时不会把渠道 Bearer 发给媒体域名。
 """
 import json
 import math
@@ -18,6 +22,7 @@ import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
@@ -26,6 +31,120 @@ MODE = __import__("os").environ.get("MOCK_MODE", "ark")
 MP4 = None  # 懒合成：首次请求 /video.mp4 时才生成，保证网关端口秒开
 MP4_BY_DUR = {}  # suffix 模式：按请求时长合成（验证客户端双形式携参用）
 TASKS = {}
+
+# asset 模式：内存素材库 + 媒体下载审计
+ASSET_GROUPS = {}       # group-id -> {...}
+ASSETS = {}             # asset-id -> {...}
+ASSET_DELETED = set()
+ASSET_SEQ = {"group": 0, "asset": 0, "task": 0, "req": 0}
+MEDIA_AUTH_HEADERS = []  # 媒体请求里出现过的 Authorization，供跨域断言
+
+
+
+def _asset_response(result, req_id=None):
+    return {
+        "ResponseMetadata": {"RequestId": req_id or f"req-asset-{ASSET_SEQ['req']:04d}"},
+        "Result": result,
+    }
+
+
+def _asset_error(code, message, status=400):
+    return status, {
+        "ResponseMetadata": {
+            "RequestId": f"req-asset-{ASSET_SEQ['req']:04d}",
+            "Error": {"Code": code, "Message": message},
+        }
+    }
+
+
+def _handle_asset_action(action, body):
+    """素材库 10 个 Action 的内存实现；返回 (http_status, response_dict)。"""
+    ASSET_SEQ["req"] += 1
+    if action == "CreateAssetGroup":
+        ASSET_SEQ["group"] += 1
+        gid = f"group-{ASSET_SEQ['group']:04d}"
+        ASSET_GROUPS[gid] = {
+            "Id": gid,
+            "Name": body.get("Name", ""),
+            "Description": body.get("Description", ""),
+            "GroupType": body.get("GroupType", "AIGC"),
+        }
+        return 200, _asset_response(dict(ASSET_GROUPS[gid]))
+    if action == "ListAssetGroups":
+        flt = body.get("Filter") or {}
+        ids = flt.get("GroupIds")
+        items = [g for gid, g in ASSET_GROUPS.items()
+                 if gid not in ASSET_DELETED and (not ids or gid in ids)]
+        return 200, _asset_response({"Items": items, "TotalCount": len(items)})
+    if action == "GetAssetGroup":
+        gid = body.get("Id")
+        if gid in ASSET_DELETED or gid not in ASSET_GROUPS:
+            return _asset_error("ResourceNotFound", f"asset group {gid} not found", 404)
+        return 200, _asset_response(dict(ASSET_GROUPS[gid]))
+    if action == "UpdateAssetGroup":
+        gid = body.get("Id")
+        if gid in ASSET_DELETED or gid not in ASSET_GROUPS:
+            return _asset_error("ResourceNotFound", f"asset group {gid} not found", 404)
+        g = ASSET_GROUPS[gid]
+        for k in ("Name", "Description"):
+            if k in body:
+                g[k] = body[k]
+        return 200, _asset_response(dict(g))
+    if action == "DeleteAssetGroup":
+        gid = body.get("Id")
+        if gid not in ASSET_GROUPS:
+            return _asset_error("ResourceNotFound", f"asset group {gid} not found", 404)
+        ASSET_DELETED.add(gid)
+        return 200, _asset_response({})
+    if action == "CreateAsset":
+        ASSET_SEQ["asset"] += 1
+        aid = f"asset-{ASSET_SEQ['asset']:04d}"
+        ASSETS[aid] = {
+            "Id": aid,
+            "GroupId": body.get("GroupId", ""),
+            "URL": body.get("URL", ""),
+            "AssetType": body.get("AssetType", "Image"),
+            "Name": body.get("Name", ""),
+            "Status": "Processing",
+            "_polls": 0,
+        }
+        return 200, _asset_response({"Id": aid})
+    if action == "ListAssets":
+        flt = body.get("Filter") or {}
+        ids = flt.get("GroupIds")
+        items = []
+        for aid, a in ASSETS.items():
+            if aid in ASSET_DELETED:
+                continue
+            if ids and a["GroupId"] not in ids:
+                continue
+            items.append({k: v for k, v in a.items() if not k.startswith("_")})
+        return 200, _asset_response({"Items": items, "TotalCount": len(items)})
+    if action == "GetAsset":
+        aid = body.get("Id")
+        if aid in ASSET_DELETED or aid not in ASSETS:
+            return _asset_error("ResourceNotFound", f"asset {aid} not found", 404)
+        a = ASSETS[aid]
+        # 第一次查询返回 Processing，之后转 Active：覆盖轮询分支
+        a["_polls"] += 1
+        if a["_polls"] >= 2:
+            a["Status"] = "Active"
+        return 200, _asset_response({k: v for k, v in a.items() if not k.startswith("_")})
+    if action == "UpdateAsset":
+        aid = body.get("Id")
+        if aid in ASSET_DELETED or aid not in ASSETS:
+            return _asset_error("ResourceNotFound", f"asset {aid} not found", 404)
+        a = ASSETS[aid]
+        if "Name" in body:
+            a["Name"] = body["Name"]
+        return 200, _asset_response({k: v for k, v in a.items() if not k.startswith("_")})
+    if action == "DeleteAsset":
+        aid = body.get("Id")
+        if aid not in ASSETS:
+            return _asset_error("ResourceNotFound", f"asset {aid} not found", 404)
+        ASSET_DELETED.add(aid)
+        return 200, _asset_response({})
+    return _asset_error("InvalidAction", f"unknown action {action}", 400)
 
 
 def _mp4():
@@ -74,6 +193,11 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if MODE == "asset":
+            # 真实网关对每个请求都回 RequestId；视频/媒体端点也带上，供证据链断言
+            ASSET_SEQ["req"] += 1
+            self.send_header("X-Oneapi-Request-Id", f"req-asset-{ASSET_SEQ['req']:04d}")
+            self.send_header("X-Upstream-Request-Id", f"up-{ASSET_SEQ['req']:04d}")
         self.end_headers()
         self.wfile.write(body)
 
@@ -100,11 +224,23 @@ class H(BaseHTTPRequestHandler):
                 t["done"] = True
                 status = "processing" if MODE == "lytokens" else "running"
                 self._send(200, json.dumps({"id": tid, "status": status}).encode())
-        elif p.startswith("/v1/video/generations/") and MODE in ("openai", "suffix"):
+        elif p.startswith("/v1/video/generations/") and MODE in ("openai", "suffix", "asset"):
             tid = p.rsplit("/", 1)[-1]
             t = TASKS.get(tid, {})
             if t.get("done"):
-                if MODE == "suffix":
+                if MODE == "asset":
+                    # 素材库冒烟形状：{code:"success", data:{status, result_url}}；
+                    # URL 故意用 localhost（与 127.0.0.1 不同源），验证下载不带 Bearer
+                    self._send(200, json.dumps({
+                        "code": "success",
+                        "data": {
+                            "task_id": tid,
+                            "status": "SUCCESS",
+                            "progress": "100%",
+                            "result_url": f"http://localhost:{self.server.server_port}/media.mp4",
+                        },
+                    }).encode())
+                elif MODE == "suffix":
                     # token.caih 形状：顶层 id/status + usage；URL 按后缀时长出片
                     dur = t.get("duration_s", 5.0)
                     tokens = round(math.ceil(1920 * 1080 / 1024) * 24 * dur)
@@ -166,6 +302,18 @@ class H(BaseHTTPRequestHandler):
                 }).encode())
         elif p == "/video.mp4":
             self._send(200, _mp4(), ctype="video/mp4")
+        elif p == "/media.mp4" and MODE == "asset":
+            # 跨域媒体：记录是否被塞了 Authorization，供离线断言
+            MEDIA_AUTH_HEADERS.append(self.headers.get("Authorization", ""))
+            self._send(200, _mp4(), ctype="video/mp4")
+        elif p == "/__audit" and MODE == "asset":
+            self._send(200, json.dumps({
+                "media_auth": MEDIA_AUTH_HEADERS,
+                "groups": ASSET_GROUPS,
+                "assets": {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
+                           for k, v in ASSETS.items()},
+                "deleted": sorted(ASSET_DELETED),
+            }, ensure_ascii=False).encode())
         elif p.startswith("/dur") and MODE == "suffix":
             # /dur{秒}.mp4：按任务记录的后缀时长出片（无后缀任务为 /dur5.mp4）
             dur = float(p[len("/dur"): -len(".mp4")] or 5)
@@ -179,7 +327,9 @@ class H(BaseHTTPRequestHandler):
         ln = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(ln)
         auth = self.headers.get("Authorization", "")
-        if not auth.startswith("Bearer sk-test"):
+        # asset 模式接受任意 sk- 前缀 key（冒烟用离线假 key），其余模式仍要求 sk-test
+        allowed = auth.startswith("Bearer sk-") if MODE == "asset" else auth.startswith("Bearer sk-test")
+        if not allowed:
             self._send(401, json.dumps({"error": {"message": "Invalid token"}}).encode())
             return
         if p == "/api/v3/contents/generations/tasks" and MODE == "ark":
@@ -213,6 +363,28 @@ class H(BaseHTTPRequestHandler):
             tid = f"cgt-{len(TASKS)+1:04d}"
             TASKS[tid] = {}
             self._send(200, json.dumps({"id": tid}).encode())
+        elif p.startswith("/v1/video/generations") and MODE == "asset" and "?" not in p:
+            body = json.loads(raw or b"{}")
+            content = ((body.get("metadata") or {}).get("content") or [])
+            ref = ""
+            for item in content:
+                url = ((item or {}).get("image_url") or {}).get("url", "")
+                if isinstance(url, str) and url.startswith("asset://"):
+                    ref = url[len("asset://"):]
+            if not ref or ref in ASSET_DELETED or ref not in ASSETS:
+                self._send(400, json.dumps({"error": {
+                    "message": f"invalid asset reference: {ref or '(none)'}"}}).encode())
+                return
+            ASSET_SEQ["task"] += 1
+            tid = f"task-asset-{ASSET_SEQ['task']:04d}"
+            TASKS[tid] = {"asset_ref": ref}
+            self._send(200, json.dumps({"task_id": tid}).encode())
+        elif p.startswith("/openapi/v1/asset-api") and MODE == "asset":
+            query = parse_qs(urlsplit(p).query)
+            action = (query.get("Action") or [""])[0]
+            body = json.loads(raw or b"{}")
+            status, data = _handle_asset_action(action, body)
+            self._send(status, json.dumps(data).encode())
         elif p == "/v1/video/generations" and MODE in ("openai", "suffix"):
             tid = f"vg-{len(TASKS)+1:04d}"
             # suffix 模式：只认 prompt 里的文本后缀，JSON 参数字段（resolution/duration/

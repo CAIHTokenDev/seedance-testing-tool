@@ -36,15 +36,23 @@ def _parse_resolution(v: Any, where: str) -> Optional[str]:
     return r
 
 
-def _expand_env(value: Any) -> Any:
-    """递归地把字符串里的 ${VAR} 替换为环境变量值（缺失则替换为空串）。"""
+def expand_env(value: Any) -> Any:
+    """递归地把字符串里的 ${VAR} 替换为环境变量值（缺失则替换为空串）。
+
+    公开给 ``asset_smoke.settings`` 复用，避免两处各写一份正则后行为分叉。
+    """
     if isinstance(value, str):
         return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), value)
     if isinstance(value, dict):
-        return {k: _expand_env(v) for k, v in value.items()}
+        return {k: expand_env(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_expand_env(v) for v in value]
+        return [expand_env(v) for v in value]
     return value
+
+
+def _expand_env(value: Any) -> Any:
+    """兼容旧调用点。"""
+    return expand_env(value)
 
 
 # api.type 的全部合法值。这是唯一权威清单：config._parse_api 与 single --target-json

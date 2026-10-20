@@ -8,8 +8,8 @@
 压测独立使用（不经平台）：
 
 ```powershell
-# 独立 CLI：YAML 模板在 configs/stress_*.yaml（standard_t2v/ark/ark-lytokens/openai_video/minimax/wan2.1/qwen2_vl）
-python -m seedance_tester.videostress_cli -f configs\stress_openai_video_benchmark.yaml
+# 独立 CLI：YAML 模板在 configs/quality-check/stress_*.yaml（standard_t2v/ark/ark-lytokens/openai_video/minimax/wan2.1/qwen2_vl）
+python -m seedance_tester.videostress_cli -f configs\quality-check\stress_openai_video_benchmark.yaml
 
 # 平台逐档入口（平台内部调用；也可手动验证）：
 python -m seedance_tester.videostress_single --config-json "<完整配置JSON>" --phase-index 0 --out-dir <目录>
@@ -38,8 +38,8 @@ ffprobe -version
 复制模板并编辑 `models:` 列表（一份 config 可配多个渠道/模型，串行逐个测）：
 
 ```powershell
-copy configs\config.example.yaml configs\mychannel.yaml
-notepad configs\mychannel.yaml
+copy configs\quality-check\quality-check.example.yaml configs\quality-check\mychannel.yaml
+notepad configs\quality-check\mychannel.yaml
 ```
 
 关键字段：
@@ -81,17 +81,17 @@ lytokens 使用 `api.type: ark-lytokens`，base_url 可以保留 `https://llm.ly
 - 其他渠道仍用原来的 `ark` / `openai_video`，其双形式携参不变。
 
 ```powershell
-python newapi_smoke.py --config configs/lytokens/config-lytokens-sd2.0-480.yaml --api-type ark-lytokens
+python newapi_smoke.py --config configs/quality-check/lytokens/config-lytokens-sd2.0-480.yaml --api-type ark-lytokens
 ```
 
 ## 三、执行
 
 ```powershell
 # 0) 本地演练（不花额度、不需要 key，验证工具链路 + 看报告长什么样）
-python -m seedance_tester.run --config configs/demo.yaml
+python -m seedance_tester.run --config configs/quality-check/demo.yaml
 
 # 1) 冒烟：验 key → 列模型 → 自动适配协议 → 单发 1080p/5s → ffprobe 实测 → token 计费核对
-python newapi_smoke.py --config configs/mychannel.yaml
+python newapi_smoke.py --config configs/quality-check/mychannel.yaml
 #    --base-url 直连默认 auto 自动适配；--config 时按 config 的 api.type 提交，
 #    404 自动回退其余候选并打印应固化的 api.type/submit_path（ark-lytokens 除外）
 #    若单发即不足额（如直接回 720p），直接固定证据，无需全量
@@ -101,18 +101,74 @@ python newapi_smoke.py --config configs/mychannel.yaml
 #    之后冒烟与全量都按该分辨率发请求（全量的兑现下限宽/高同步改写）
 
 # 2) 全量质检（文生 10 用例 14 次运行；自动加 Base64 参数校验，最多 15 次提交）
-python -m seedance_tester.run --config configs/mychannel.yaml --suite full
+python -m seedance_tester.run --config configs/quality-check/mychannel.yaml --suite full
 
 # 3) 固化满血基线（一次 full 套件即固化，无分数门槛；固化轮 10 次生成——自动跳过混池重复；固化值写入统一文件）
-python -m seedance_tester.run --config configs/mychannel.yaml --save-baseline
+python -m seedance_tester.run --config configs/quality-check/mychannel.yaml --save-baseline
 #    固化值自动写入 baselines/baselines.yaml（键 渠道/模型/分辨率）→ 自己抄进 config 的 baseline: 字段后生效
 #    机制详见下文「五、满血基线固化」
 
 # 4) 日常巡检（真实渠道对当前用例库各跑 1 次，次数以确认清单为准）
-python -m seedance_tester.run --config configs/mychannel.yaml --suite quick
+python -m seedance_tester.run --config configs/quality-check/mychannel.yaml --suite quick
 ```
 
 一份 config 配多个目标时，全量会**串行逐个测试**，每个目标各产出独立结果文件夹。
+
+### 素材库冒烟（asset_smoke.py）
+
+与 `newapi_smoke.py` 并列的独立入口，验证 Token 平台素材库 **10 个 Action** 以及 `asset://<id>` 引用生成视频的可用性，共 12 步：
+
+```powershell
+copy configs\asset-smoke\asset-smoke.example.yaml configs\asset-smoke\asset-smoke.yaml
+notepad configs\asset-smoke\asset-smoke.yaml      # 填 api_key（或用 $env:SEEDANCE_API_KEY）
+
+# 1) 只验素材库 10 个 Action（快，不花视频额度）
+python asset_smoke.py --config configs\asset-smoke\asset-smoke.yaml --skip-video
+
+# 2) 完整 12 步：素材组/素材增删改查 → 轮询 Active → asset:// 生成视频 → 下载 → 隔离删除
+python asset_smoke.py --config configs\asset-smoke\asset-smoke.yaml
+
+# 自检（本地 mock 网关，不花额度）
+python -X utf8 _test/test_asset_smoke.py
+```
+
+步骤与断言：
+
+| # | Action | 校验点 |
+|---|---|---|
+| 1–4 | `CreateAssetGroup` / `ListAssetGroups` / `GetAssetGroup` / `UpdateAssetGroup` | `group-` 前缀、列表可见、详情一致、描述回显 |
+| 5 | `CreateAsset` | `asset-` 前缀，异步任务已下发 |
+| 6 | 轮询 `GetAsset` | 至 `Status=Active`，再核验 Id/Type/GroupId/URL |
+| 7–8 | `ListAssets` / `UpdateAsset` | 组内可见、名称回显 |
+| 9–10 | `POST /v1/video/generations` + 轮询下载 | 以 `asset://<asset_id>` 引用出片，`generated_video.mp4` 落盘 |
+| 11–12 | `DeleteAsset` / `DeleteAssetGroup` | **只在临时资源上**验证，`Result == {}`；主素材组/素材永久保留 |
+
+产物在 `output/asset_smoke/<task_tag>_<时间戳>/`：
+
+```
+retained_assets.json   # 完整证据链（英文键）
+steps/step-NN-<case_id>.json  # 每步独立证据文件
+generated_video.mp4    # 下载的生成视频
+smoke_report.md        # 中文摘要（逐步耗时 + RequestId）
+execution.log          # 全量执行日志
+```
+
+`retained_assets.json` 结构与专项报告对齐，顶层键 `details / effective_params / error / failures / job_meta / metrics / notes / status / verdict`。每条 `details[]` 保留该步骤的全部信息：
+
+| 字段 | 含义 |
+|---|---|
+| `request_id` | 网关返回的 RequestId（响应体 `ResponseMetadata.RequestId` 或响应头） |
+| `upstream_request_id` | 上游透传 RequestId（`X-Upstream-Request-Id`）；与网关 ID 不同则说明链路中间有中转 |
+| `http_status` / `latency_ms` | 最后一次往返的状态码与步骤耗时 |
+| `request_url` / `request_body` / `response_body` | 请求与响应原文 |
+| `response_snippet` | 响应前 500 字符（便于快速扫读，不替代 `response_body`） |
+| `exchange_count` / `exchanges` | 轮询类步骤的全部 HTTP 往返（每次的状态、请求体、响应体、RequestId 都单独保留） |
+| `resources` | 该步涉及的资源标识（group_id/asset_id/task_id 等） |
+| `videos` / `saved_files` / `speed` | 视频明细：sha256、文件名、格式、字节数；落盘文件名；下载耗时 |
+
+`metrics.retained` 汇总线上保留的 group/asset/task 与视频 URL，`metrics.video` 记录视频的 sha256、字节数与渲染/下载耗时。退出码 `0` 全通过 / `1` 有步骤失败 / `2` 配置错误。
+
+> 媒体下载走跨域签名 CDN（火山 TOS）时**不会**携带渠道 Bearer——只有同源请求才带认证，跨域一律匿名会话，避免把 key 发给第三方域名。
 
 ### Base64 请求参数校验
 
@@ -122,7 +178,7 @@ python -m seedance_tester.run --config configs/mychannel.yaml --suite quick
 python -m seedance_tester.run --config _test/capabilities_demo.yaml --demo --suite full
 
 # 实测：full 已包含 Base64 参数校验；先填写 capabilities 素材，再确认总提交次数
-python -m seedance_tester.run --config configs/mychannel.yaml --suite full
+python -m seedance_tester.run --config configs/quality-check/mychannel.yaml --suite full
 ```
 
 - **Base64 请求参数校验已并入 full 全量评估，自动执行，不需要附加开关。** 每目标最多追加 **1 次 Base64 请求参数提交**，发送 `data:image/...;base64,...`；不发送 URL 对照请求，不自动重提、跟随提交重定向或切换协议。`quick` 和 `--save-baseline` 一律跳过，包括基线的本地演练；旧 `--with-capabilities` 仅兼容解析，不能绕过跳过规则。
@@ -178,7 +234,7 @@ python -m playwright install chromium
 固化轮**必须用 full 套件**；quick 不用于基线固化。
 
 ```powershell
-python -m seedance_tester.run --config configs/caih.yaml --suite full --save-baseline
+python -m seedance_tester.run --config configs/quality-check/caih.yaml --suite full --save-baseline
 # 跑完这一轮（10 次生成），固化值自动写入 baselines/baselines.yaml
 ```
 
@@ -253,10 +309,12 @@ seedance_tester/          # 核心包
   scorer.py               # 五维加权评分、混池方差、判定
   report.py               # 自包含深色 HTML 报告
   run.py                  # 主程序（串行多目标 → 独立结果文件夹）
-configs/                  # 渠道配置（example / caih / demo / guhua-sd2.0）
+  asset_smoke/            # 素材库冒烟（10 个 Action + asset:// 视频生成）
+configs/                  # 配置分目录：quality-check/（质检模板+渠道实例）、asset-smoke/（素材库冒烟模板）
 baselines/                # 固化值统一输出文件夹：baselines.yaml（--save-baseline 自动生成，键 渠道/模型/分辨率 区分；数值人工抄进 config 生效）
 prompts.json              # 指纹用例库（10 条，S2.0 能力升级后需更新）
-newapi_smoke.py           # 冒烟脚本
+newapi_smoke.py           # 文生视频协议冒烟脚本
+asset_smoke.py            # 素材库 + asset:// 视频生成冒烟脚本
 _test/                    # 离线回归测试（本地 mock 网关，可随时删除）
 ```
 
@@ -266,4 +324,4 @@ _test/                    # 离线回归测试（本地 mock 网关，可随时�
 - **协议差异**：new-api 各部署视频路径不统一。**冒烟自动适配**：`--base-url` 直连默认 `--api-type auto`，按候选顺序真实提交探测（`/v1/video/generations` → `/v1/videos` → ark `/api/v3/contents/generations/tasks`），404 换下一个不耗额度，命中后打印回填写法；用 `--config` 时若配置的 type 提交 404 也会自动回退（`ark-lytokens` 除外）。**全量质检要求 config 显式固化** `api.type`（`ark`｜`ark-lytokens`（专用协议，不参与 auto）｜`openai_video`（网关用 `/v1/videos` 时加 `submit_path: /videos`）｜`mock`），不支持 auto。实测案例（vshiai）：其 `/api/v3` ark 路由是残缺兼容层（文本后缀参数传不进去、又拒绝 JSON 字段），真实接口是 `/v1/video/generations`（`openai_video`）——ark 提交屡屡 400 时先用 auto/openai_video 试。
 - **基线公信力**：`--save-baseline` 一次 full 固化轮（10 次生成）即固化，无分数门槛——固化的是渠道该轮实测均值，自己核对 `result.json` 和视频/抽帧确认这轮可信，再采用固化值；固化值写入统一文件 `baselines/baselines.yaml`（键 渠道/模型/分辨率），由人工抄进 config 的 `baseline:` 后生效，机制详见第五节；该文件不含 key，可单独留存或共享给同事。
 - **时延边界**：时延受网络与排队影响，单日时延异常不单独定参水，需结合参数与指纹维度。
-- **安全**：API key 只经环境变量或本地 config（建议 gitignore `configs/`）使用，绝不写入源码、报告或 result.json。
+- **安全**：API key 只经环境变量或本地 config（`configs/` 已整体 gitignore，仅两份 `*.example.yaml` 模板入库）使用，绝不写入源码、报告或 result.json。素材库冒烟的配置文件请放到 `configs/asset-smoke/`，不要与质检配置混放。

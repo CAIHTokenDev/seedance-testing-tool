@@ -81,7 +81,7 @@ def config_from_json(raw: str | dict[str, Any]) -> BenchmarkConfig:
         if dd.get("video") is not None:
             cfg.dataset.video = _build_dataclass(VideoConfig, dd["video"], {
                 "batch_size", "width", "height", "fps", "duration", "format", "synth_type"})
-        # 相对路径（如 configs/video_prompts.jsonl）以工具仓库根为基准，
+        # 相对路径（如 configs/quality-check/video_prompts.jsonl）以工具仓库根为基准，
         # 平台不需要知道工具装在哪也能下发配置
         if cfg.dataset.path and not Path(cfg.dataset.path).is_absolute():
             cfg.dataset.path = str((ROOT_DIR / cfg.dataset.path).resolve())

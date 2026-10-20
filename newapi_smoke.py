@@ -1,8 +1,8 @@
 """New API 网关冒烟脚本：验 key → 列模型 → 自动适配协议 → 单发 → ffprobe 实测。
 
 拿到渠道 key 后第一步，约 5-10 分钟：
-    python newapi_smoke.py --config configs/caih.yaml
-    python newapi_smoke.py --config configs/caih.yaml --model doubao-seedance-2-5-260628
+    python newapi_smoke.py --config configs/quality-check/caih.yaml
+    python newapi_smoke.py --config configs/quality-check/caih.yaml --model doubao-seedance-2-5-260628
     python newapi_smoke.py --base-url https://token.caih.com/v1 --key sk-xxx --model xxx
 
 协议自动适配：

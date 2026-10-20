@@ -51,17 +51,17 @@ def test_config():
     print("[config]")
     from seedance_tester.config import load_config
     os.environ["SEEDANCE_API_KEY"] = "sk-envtest"
-    cfg = load_config("configs/caih.yaml")
+    cfg = load_config("configs/quality-check/caih.yaml")
     check("caih.yaml loads with 1 target", len(cfg.targets) == 1)
     t = cfg.targets[0]
     check("env var expansion for api_key", t.api_key == "sk-envtest")
     check("base_url keeps /v1", t.base_url.endswith("/v1"))
     check("model name", t.model == "doubao-seedance-2-5-260628")
     check("explicit api.type ark", t.api.type == "ark")
-    cfg2 = load_config("configs/demo.yaml")
+    cfg2 = load_config("configs/quality-check/demo.yaml")
     check("demo.yaml loads 2 mock targets",
           len(cfg2.targets) == 2 and all(t.api.type == "mock" for t in cfg2.targets))
-    cfg3 = load_config("configs/config.example.yaml")
+    cfg3 = load_config("configs/quality-check/quality-check.example.yaml")
     check("example.yaml loads", len(cfg3.targets) >= 1)
     check("example target has caih sample", cfg3.targets[0].channel == "caih")
     del os.environ["SEEDANCE_API_KEY"]
@@ -688,7 +688,8 @@ def test_minimax_unit():
     c_h3 = make_client(target_h3)
     check("make_client 分发 MiniMaxClient", isinstance(c_h3, MiniMaxClient))
     check("默认提交 URL", c_h3.submit_url() == "https://api.minimax.cn/v2/video_generation")
-    check("明确声明不支持图生视频（仅支持文生视频）", c_h3.image_input_support("base64") is False)
+    check("支持图生视频（url 与 base64）", c_h3.image_input_support("url") is True
+          and c_h3.image_input_support("base64") is True)
 
     # 报文构造与参数映射 - MiniMax-H3
     body_h3 = c_h3._build_body("test prompt", {"resolution": "1080p", "duration_s": 10, "aspect_ratio": "16:9"})
