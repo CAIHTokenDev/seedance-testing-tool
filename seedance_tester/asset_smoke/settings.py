@@ -20,9 +20,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
 DEFAULT_BASE_URL = "https://token.caih.com"
 DEFAULT_TASK_TAG = "素材库视频生成冒烟测试"
-# 旧默认（火山 TOS 的 view.png）对象已被上游删除，CreateAsset 拉图报
-# "fetch object not found (EC=0005-00000036)"；改用长期稳定的公网图。
-DEFAULT_TEST_IMAGE = "https://www.baidu.com/img/PCtm_d9c8750bed0b3c7d089fa7d55720d6cf.png"
+# 默认测试图随仓库走（assets/test_image.png，1024x1024，满足素材库 300~6000px
+# 尺寸校验），经 gitee raw 引用——第三方图床会被悄悄删（旧默认的火山 TOS view.png
+# 就这样失效过），自持文件不受制于人。替换图片时保持边长 300~6000px。
+DEFAULT_TEST_IMAGE = "https://gitee.com/he-bin-gitee/seedance-testing-tool/raw/master/assets/test_image.png"
 PLACEHOLDER_KEY = "sk-your-token-here"
 
 

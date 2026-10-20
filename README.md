@@ -145,7 +145,7 @@ python -X utf8 _test/test_asset_smoke.py
 
 失败语义（2026-10-20 起）：**失败不中止**。某步失败只记该步 FAIL，依赖它的后续步骤记 SKIP（`detail` 注明前置原因，不计失败），自包含步骤（11/12 隔离删除）照常执行——一次运行暴露所有独立问题。退出码 `1` 表示有步骤失败。
 
-默认测试图 `asset.test_image_url` 为长期稳定的公网图（旧默认的火山 TOS 对象已被上游删除，会导致 CreateAsset 报 `fetch object not found`），可按需在配置中覆盖。
+默认测试图随仓库自带（`assets/test_image.png`，经 gitee raw 引用，1024x1024——素材库要求边长 300~6000px），可按需在配置中覆盖。旧默认（火山 TOS 对象）曾被上游删除，故改为自持文件。
 
 产物在 `output/asset_smoke/<task_tag>_<时间戳>/`：
 
