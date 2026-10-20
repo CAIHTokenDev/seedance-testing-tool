@@ -28,6 +28,7 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
+_FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 MP4 = None  # 懒合成：首次请求 /video.mp4 时才生成，保证网关端口秒开
 MP4_BY_DUR = {}  # suffix 模式：按请求时长合成（验证客户端双形式携参用）
 TASKS = {}
@@ -97,6 +98,11 @@ def _handle_asset_action(action, body):
         ASSET_DELETED.add(gid)
         return 200, _asset_response({})
     if action == "CreateAsset":
+        # 失败注入（离线回归用）：ASSET_MOCK_FAIL_CREATE_ASSET=N 时前 N 次返回 502
+        global _FAIL_CREATE_LEFT
+        if _FAIL_CREATE_LEFT > 0:
+            _FAIL_CREATE_LEFT -= 1
+            return 502, _asset_error("UpstreamError", "taiha素材库错误: [Failed to download media from the provided URL.]", 502)
         ASSET_SEQ["asset"] += 1
         aid = f"asset-{ASSET_SEQ['asset']:04d}"
         ASSETS[aid] = {

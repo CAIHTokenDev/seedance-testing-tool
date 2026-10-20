@@ -9,6 +9,7 @@
   4) 跨域媒体下载不带 Authorization
   5) 隔离删除：主 group/asset 仍在，临时资源已删
   6) 报告/日志不含完整 key
+  7) 失败不中止：CreateAsset 失败 → 依赖步 SKIP（注明前置），隔离删除照跑，exit 1
 """
 import json
 import os
@@ -197,6 +198,48 @@ def main():
             capture_output=True, text=True, encoding="utf-8", timeout=60, env=env_no_key)
         check("缺 key exit 2", r3.returncode == 2, f"rc={r3.returncode} {r3.stdout[-500:]}{r3.stderr[-500:]}")
         check("缺 key 有提示", "API Key" in (r3.stdout + r3.stderr))
+
+        # ---- 7) 失败不中止：CreateAsset 首次失败 → 依赖步 SKIP、隔离删除照跑 ----
+        print("[失败不中止]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        env_fail = dict(env, ASSET_MOCK_FAIL_CREATE_ASSET="1")
+        fail_port = port + 1
+        proc_fail = subprocess.Popen([sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(fail_port)],
+                                     env=env_fail, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(fail_port), "fail-inject mock gateway not up"
+            rf = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{fail_port}",
+                 "--api-key", KEY,
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("有失败时 exit 1", rf.returncode == 1, rf.stdout[-1200:] + rf.stderr[-1200:])
+            run_dirf = latest_run_dir(tmp)
+            if run_dirf:
+                retained_f = json.loads((run_dirf / "retained_assets.json").read_text(encoding="utf-8"))
+                by_id = {d["case_id"]: d["verdict"] for d in retained_f["details"]}
+                check("失败步不中止，details 仍 12 条", len(retained_f["details"]) == 12, str(sorted(by_id)))
+                check("素材组 4 步 PASS", all(by_id.get(x) == "PASS" for x in
+                      ("create-asset-group", "list-asset-groups", "get-asset-group", "update-asset-group")), str(by_id))
+                check("CreateAsset FAIL", by_id.get("create-asset") == "FAIL")
+                check("依赖步 6~10 SKIP", all(by_id.get(x) == "SKIP" for x in
+                      ("get-asset", "list-assets", "update-asset", "submit-video", "download-video")), str(by_id))
+                check("隔离删除照跑 PASS", by_id.get("delete-asset-isolated") == "PASS"
+                      and by_id.get("delete-asset-group-isolated") == "PASS", str(by_id))
+                check("SKIP 注明前置原因", "前置 CreateAsset 失败" in next(
+                    d["detail"] for d in retained_f["details"] if d["case_id"] == "get-asset"))
+                check("顶层 verdict=fail", retained_f.get("verdict") == "fail")
+                counts = retained_f["metrics"]["verdict_counts"]
+                check("计数 PASS=6 FAIL=1 SKIP=5",
+                      counts.get("PASS") == 6 and counts.get("FAIL") == 1 and counts.get("SKIP") == 5, str(counts))
+        finally:
+            proc_fail.terminate()
+            try:
+                proc_fail.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_fail.kill()
 
     finally:
         proc.terminate()

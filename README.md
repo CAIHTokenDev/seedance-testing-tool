@@ -143,6 +143,10 @@ python -X utf8 _test/test_asset_smoke.py
 | 9–10 | `POST /v1/video/generations` + 轮询下载 | 以 `asset://<asset_id>` 引用出片，`generated_video.mp4` 落盘 |
 | 11–12 | `DeleteAsset` / `DeleteAssetGroup` | **只在临时资源上**验证，`Result == {}`；主素材组/素材永久保留 |
 
+失败语义（2026-10-20 起）：**失败不中止**。某步失败只记该步 FAIL，依赖它的后续步骤记 SKIP（`detail` 注明前置原因，不计失败），自包含步骤（11/12 隔离删除）照常执行——一次运行暴露所有独立问题。退出码 `1` 表示有步骤失败。
+
+默认测试图 `asset.test_image_url` 为长期稳定的公网图（旧默认的火山 TOS 对象已被上游删除，会导致 CreateAsset 报 `fetch object not found`），可按需在配置中覆盖。
+
 产物在 `output/asset_smoke/<task_tag>_<时间戳>/`：
 
 ```

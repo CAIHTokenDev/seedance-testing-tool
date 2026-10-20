@@ -20,7 +20,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
 DEFAULT_BASE_URL = "https://token.caih.com"
 DEFAULT_TASK_TAG = "素材库视频生成冒烟测试"
-DEFAULT_TEST_IMAGE = "https://ark-project.tos-cn-beijing.ivolces.com/images/view.png"
+# 旧默认（火山 TOS 的 view.png）对象已被上游删除，CreateAsset 拉图报
+# "fetch object not found (EC=0005-00000036)"；改用长期稳定的公网图。
+DEFAULT_TEST_IMAGE = "https://www.baidu.com/img/PCtm_d9c8750bed0b3c7d089fa7d55720d6cf.png"
 PLACEHOLDER_KEY = "sk-your-token-here"
 
 
