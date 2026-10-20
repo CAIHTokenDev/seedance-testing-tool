@@ -90,6 +90,7 @@ class StepResult:
         last = self.exchanges[-1] if self.exchanges else {}
         statuses = [ex.get("http_status") for ex in self.exchanges if ex.get("http_status") is not None]
         item: Dict[str, Any] = {
+            "step": self.step_no,
             "artifact": self.artifact_name,
             "request_id": self.request_id,
             "upstream_request_id": self.upstream_request_id,
@@ -178,9 +179,16 @@ class SmokeReporter:
         steps_dir = self.output_dir / "steps"
         steps_dir.mkdir(parents=True, exist_ok=True)
         for step in self.steps:
-            path = self.output_dir / step.artifact_name
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(step.to_dict(), f, ensure_ascii=False, indent=2)
+            self.write_step_artifact(step)
+
+    def write_step_artifact(self, step: "StepResult") -> None:
+        """单步证据实时落盘：步骤一结束就写文件，供平台在子进程运行期间
+        轮询采集（完成一项即可见），结束时 _write_step_artifacts 全量重写兜底。"""
+        steps_dir = self.output_dir / "steps"
+        steps_dir.mkdir(parents=True, exist_ok=True)
+        path = self.output_dir / step.artifact_name
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(step.to_dict(), f, ensure_ascii=False, indent=2)
 
     def save_retained_assets_json(self, path: Path, *, job_id: str,
                                   target: Dict[str, Any],

@@ -74,6 +74,7 @@ def _new_step(reporter: SmokeReporter, no: int):
 
 def _close_step(reporter: SmokeReporter, step) -> None:
     step.attach_exchanges(reporter.recorder.take())
+    reporter.write_step_artifact(step)
 
 
 def run_smoke(args: argparse.Namespace) -> int:
