@@ -235,6 +235,14 @@ def test_ark_lytokens_body_fields():
     except ApiError as e:
         check("lytokens failed 立即终止", "failed" in str(e))
 
+    # expired（方舟系任务超时终态）同样必须立即终止，不能空轮询到上限
+    client.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {"status": "expired"}))
+    try:
+        client.wait_for_video(sub.task_id)
+        check("expired 终态立即终止", False)
+    except ApiError as e:
+        check("expired 终态立即终止", "expired" in str(e))
+
     req = dict(params, width=864, height=480)
     meta = {"width": 864, "height": 480, "duration_s": 5, "fps": 24}
     full = scorer.score_params(meta, req)

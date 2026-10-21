@@ -483,7 +483,8 @@ class ArkProtocol(BaseT2VProtocol):
                 peak_memory_mb=float(peak_mem) if peak_mem is not None else None,
                 raw_data=response_json,
             )
-        elif status in ("failed", "error", "cancelled", "canceled"):
+        elif status in ("failed", "error", "cancelled", "canceled", "expired"):
+            # expired（任务超时）是方舟系终态：不判失败会一直轮到上层超时，丢掉真实原因
             err = response_json.get("error") or response_json.get("message") or "Ark task failed"
             return PollResult(
                 state="FAILED",

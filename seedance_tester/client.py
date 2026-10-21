@@ -336,7 +336,7 @@ class BaseClient:
                     raise ApiError("任务成功但未返回视频 URL", stage="poll",
                                    category="artifact_error", task_status="succeeded")
                 return url, time.time() - start, last
-            if status in ("failed", "error", "cancelled", "canceled"):
+            if status in ("failed", "error", "cancelled", "canceled", "expired"):
                 error = _safe_api_error(None, last, "poll")
                 # 失败原因必须透出（千帆 err_code/err_msg、通用 error.message）：
                 # 否则平台任务里每个失败用例只剩干巴巴的 "任务失败: failed"，
