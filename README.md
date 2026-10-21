@@ -150,7 +150,7 @@ python -X utf8 _test/test_asset_smoke.py
 | 协议 | 素材库 | 视频生成 | 默认 base_url | 默认模型 |
 |---|---|---|---|---|
 | `gateway`（默认） | `POST /openapi/v1/asset-api?Action=` | `POST /v1/video/generations`（参数包在 `metadata` 里，响应壳 `{code, data}`） | `https://token.caih.com` | `doubao-seedance-2-0-260128` |
-| `ztuo` | `POST /api/v3/?Action=` | `POST /api/v3/contents/generations/tasks`（参数在顶层 `content[]`，裸任务对象响应，终态含 `cancelled`/`expired`） | `https://www.ztuo.com` | `doubao-seedance-2.0` |
+| `ztuo`（正拓智能） | `POST /api/v3/?Action=` | `POST /api/v3/contents/generations/tasks`（参数在顶层 `content[]`，裸任务对象响应，终态含 `cancelled`/`expired`） | `https://www.ztuo.com` | `doubao-seedance-2.0` |
 
 两族协议的素材库 Action 信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径不同；`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3` 版本段会自动剥掉）。
 

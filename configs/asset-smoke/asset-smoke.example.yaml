@@ -7,7 +7,7 @@
 # 接口协议，决定端点形态，且是 base_url / 模型的默认值来源：
 #   gateway — Token 网关门面（token.caih.com）：POST /openapi/v1/asset-api?Action=、
 #             POST /v1/video/generations（参数包在 metadata 里），默认模型 doubao-seedance-2-0-260128
-#   ztuo    — ztuo 原生协议（www.ztuo.com）：POST /api/v3/?Action=、
+#   ztuo    — 正拓智能原生协议（www.ztuo.com）：POST /api/v3/?Action=、
 #             POST /api/v3/contents/generations/tasks（参数在顶层），默认模型 doubao-seedance-2.0
 # 下方 base_url / video.model 留注释（不配置）即跟随协议默认；显式配置则覆盖对应默认值。
 protocol: "gateway"

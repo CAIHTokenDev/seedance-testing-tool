@@ -6,7 +6,7 @@
 
 两套协议只有路径不同、信封完全同族（见 settings.PROTOCOLS 注释）：
   gateway — /openapi/v1/asset-api（token.caih 网关门面）
-  ztuo    — /api/v3/（ztuo 原生）
+  ztuo    — /api/v3/（正拓智能原生）
 """
 from __future__ import annotations
 

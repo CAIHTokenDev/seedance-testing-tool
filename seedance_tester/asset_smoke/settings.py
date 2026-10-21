@@ -22,7 +22,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 # 只有路径不同），视频生成部分报文结构不同：
 #   gateway — token.caih 网关门面：POST /openapi/v1/asset-api?Action=、
 #             POST /v1/video/generations（参数包在 metadata 里）、响应壳 {code, data}
-#   ztuo    — ztuo 原生协议：POST /api/v3/?Action=、
+#   ztuo    — 正拓智能原生协议（www.ztuo.com）：POST /api/v3/?Action=、
 #             POST /api/v3/contents/generations/tasks（参数在顶层）、裸任务对象响应
 PROTOCOLS = ("gateway", "ztuo")
 DEFAULT_BASE_URLS = {

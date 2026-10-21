@@ -7,7 +7,7 @@
 
   gateway — POST/GET ``/v1/video/generations``，参数包在 ``metadata`` 里，响应壳
             ``{code, data:{status(大写), result_url}}``；
-  ztuo    — POST/GET ``/api/v3/contents/generations/tasks``，参数在顶层
+  ztuo    — 正拓智能原生：POST/GET ``/api/v3/contents/generations/tasks``，参数在顶层
             ``content[{type, text|image_url, role}]``，响应是裸任务对象
             ``{id, status(小写), content:{video_url}}``，终态含 cancelled/expired。
 """
