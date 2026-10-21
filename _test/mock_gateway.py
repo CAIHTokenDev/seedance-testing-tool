@@ -15,6 +15,10 @@
     /openapi/v1/asset-api（10 个 Action）+ 接受 asset:// 引用的
     /v1/video/generations；出片 URL 指向 localhost（与 127.0.0.1 跨域），
     用于验证下载时不会把渠道 Bearer 发给媒体域名。
+  - 环境变量 MOCK_MODE=asset-ztuo：素材库冒烟 ztuo 原生协议。同样的 10 个 Action
+    挂在 /api/v3/?Action=（信封与 asset 模式同族，只有路径不同），视频为
+    /api/v3/contents/generations/tasks（顶层 content 参数、裸任务对象响应，
+    queued→running→succeeded）；出片同样跨域指向 localhost。
 """
 import json
 import math
@@ -28,6 +32,7 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
+ASSET_MODES = ("asset", "asset-ztuo")  # 素材库冒烟的两族协议 mock，共享内存素材库
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 MP4 = None  # 懒合成：首次请求 /video.mp4 时才生成，保证网关端口秒开
 MP4_BY_DUR = {}  # suffix 模式：按请求时长合成（验证客户端双形式携参用）
@@ -199,7 +204,7 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        if MODE == "asset":
+        if MODE in ASSET_MODES:
             # 真实网关对每个请求都回 RequestId；视频/媒体端点也带上，供证据链断言
             ASSET_SEQ["req"] += 1
             self.send_header("X-Oneapi-Request-Id", f"req-asset-{ASSET_SEQ['req']:04d}")
@@ -212,6 +217,20 @@ class H(BaseHTTPRequestHandler):
         if p == "/v1/models":
             data = {"data": [{"id": "doubao-seedance-2-5-260628"}, {"id": "gpt-4o"}]}
             self._send(200, json.dumps(data).encode())
+        elif p.startswith("/api/v3/contents/generations/tasks/") and MODE == "asset-ztuo":
+            # ztuo 原生形状：裸任务对象，queued→running→succeeded；出片跨域指向 localhost
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid, {})
+            t["polls"] = t.get("polls", 0) + 1
+            if t["polls"] >= 2:
+                self._send(200, json.dumps({
+                    "id": tid, "task_id": tid, "status": "succeeded",
+                    "content": {"video_url": f"http://localhost:{self.server.server_port}/media.mp4"},
+                    "usage": {"completion_tokens": 108000, "total_tokens": 108000},
+                }).encode())
+            else:
+                status = "running" if t["polls"] == 1 else "queued"
+                self._send(200, json.dumps({"id": tid, "task_id": tid, "status": status}).encode())
         elif p.startswith("/api/v3/contents/generations/tasks/"):
             tid = p.rsplit("/", 1)[-1]
             t = TASKS.get(tid, {})
@@ -308,11 +327,11 @@ class H(BaseHTTPRequestHandler):
                 }).encode())
         elif p == "/video.mp4":
             self._send(200, _mp4(), ctype="video/mp4")
-        elif p == "/media.mp4" and MODE == "asset":
+        elif p == "/media.mp4" and MODE in ASSET_MODES:
             # 跨域媒体：记录是否被塞了 Authorization，供离线断言
             MEDIA_AUTH_HEADERS.append(self.headers.get("Authorization", ""))
             self._send(200, _mp4(), ctype="video/mp4")
-        elif p == "/__audit" and MODE == "asset":
+        elif p == "/__audit" and MODE in ASSET_MODES:
             self._send(200, json.dumps({
                 "media_auth": MEDIA_AUTH_HEADERS,
                 "groups": ASSET_GROUPS,
@@ -333,8 +352,8 @@ class H(BaseHTTPRequestHandler):
         ln = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(ln)
         auth = self.headers.get("Authorization", "")
-        # asset 模式接受任意 sk- 前缀 key（冒烟用离线假 key），其余模式仍要求 sk-test
-        allowed = auth.startswith("Bearer sk-") if MODE == "asset" else auth.startswith("Bearer sk-test")
+        # asset 两族模式接受任意 sk- 前缀 key（冒烟用离线假 key），其余模式仍要求 sk-test
+        allowed = auth.startswith("Bearer sk-") if MODE in ASSET_MODES else auth.startswith("Bearer sk-test")
         if not allowed:
             self._send(401, json.dumps({"error": {"message": "Invalid token"}}).encode())
             return
@@ -369,6 +388,38 @@ class H(BaseHTTPRequestHandler):
             tid = f"cgt-{len(TASKS)+1:04d}"
             TASKS[tid] = {}
             self._send(200, json.dumps({"id": tid}).encode())
+        elif p == "/api/v3/contents/generations/tasks" and MODE == "asset-ztuo":
+            # ztuo 原生提交：参数在顶层 content[]（text 必填 + asset:// 引用），
+            # 响应为裸任务对象（id/task_id 同值）
+            body = json.loads(raw or b"{}")
+            content = body.get("content") or []
+            text_ok = any(isinstance(i, dict) and i.get("type") == "text" and i.get("text") for i in content)
+            ref = ""
+            for item in content:
+                url = ((item or {}).get("image_url") or {}).get("url", "")
+                if isinstance(url, str) and url.startswith("asset://"):
+                    ref = url[len("asset://"):]
+            if not text_ok or not ref or ref in ASSET_DELETED or ref not in ASSETS:
+                self._send(400, json.dumps({
+                    "code": "InvalidParameter",
+                    "message": f"invalid content or asset reference: {ref or '(none)'}",
+                    "data": None,
+                }).encode())
+                return
+            ASSET_SEQ["task"] += 1
+            tid = f"task_ztuo_{ASSET_SEQ['task']:04d}"
+            TASKS[tid] = {"asset_ref": ref}
+            self._send(200, json.dumps({
+                "id": tid, "task_id": tid, "object": "video", "model": body.get("model", ""),
+                "status": "queued", "progress": 0,
+            }).encode())
+        elif p.startswith("/api/v3/") and MODE == "asset-ztuo" and "Action=" in p:
+            # ztuo 原生素材库：与 gateway 同一 Action 信封，只有路径不同
+            query = parse_qs(urlsplit(p).query)
+            action = (query.get("Action") or [""])[0]
+            body = json.loads(raw or b"{}")
+            status_code, data = _handle_asset_action(action, body)
+            self._send(status_code, json.dumps(data).encode())
         elif p.startswith("/v1/video/generations") and MODE == "asset" and "?" not in p:
             body = json.loads(raw or b"{}")
             content = ((body.get("metadata") or {}).get("content") or [])

@@ -10,6 +10,9 @@
   5) 隔离删除：主 group/asset 仍在，临时资源已删
   6) 报告/日志不含完整 key
   7) 失败不中止：CreateAsset 失败 → 依赖步 SKIP（注明前置），隔离删除照跑，exit 1
+  8) ztuo 原生协议（MOCK_MODE=asset-ztuo + --protocol ztuo）：素材走 /api/v3/?Action=、
+     提交体顶层 content（无 metadata 包装）、裸任务对象轮询出片、协议写入证据链
+  9) 非法 --protocol：CLI choices 拦下，退出码 2
 """
 import json
 import os
@@ -240,6 +243,70 @@ def main():
                 proc_fail.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc_fail.kill()
+
+        # ---- 8) ztuo 原生协议：/api/v3/?Action + 顶层 content 提交 + 裸任务对象轮询 ----
+        print("[ztuo 协议]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        ztuo_port = port + 2
+        proc_ztuo = subprocess.Popen([sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(ztuo_port)],
+                                     env=dict(os.environ, MOCK_MODE="asset-ztuo"),
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(ztuo_port), "ztuo mock gateway not up"
+            rz = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{ztuo_port}",
+                 "--api-key", KEY,
+                 "--protocol", "ztuo",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("ztuo 完整 12 步 exit 0", rz.returncode == 0, rz.stdout[-1500:] + rz.stderr[-1500:])
+            run_dirz = latest_run_dir(tmp)
+            if run_dirz:
+                retained_z = json.loads((run_dirz / "retained_assets.json").read_text(encoding="utf-8"))
+                by_idz = {d["case_id"]: d for d in retained_z["details"]}
+                check("ztuo details 12 条全 PASS",
+                      len(retained_z["details"]) == 12
+                      and all(d["verdict"] == "PASS" for d in retained_z["details"]))
+                check("effective_params 记录协议", retained_z["effective_params"].get("protocol") == "ztuo")
+                check("job_meta.target 记录协议",
+                      retained_z["job_meta"].get("target", {}).get("api_protocol") == "ztuo")
+                d1 = by_idz.get("create-asset-group", {})
+                check("素材走 /api/v3/?Action=", "/api/v3/?Action=CreateAssetGroup" in d1.get("request_url", ""),
+                      d1.get("request_url", ""))
+                d9 = by_idz.get("submit-video", {})
+                body9 = d9.get("request_body", "")
+                check("视频提交走 ztuo 原生路径",
+                      d9.get("request_url", "").endswith("/api/v3/contents/generations/tasks"),
+                      d9.get("request_url", ""))
+                check("ztuo 提交体为顶层 content（无 metadata 包装）",
+                      '"content"' in body9 and "asset://" in body9 and '"metadata"' not in body9, body9[:300])
+                d10 = by_idz.get("download-video", {})
+                check("ztuo 出片已下载", d10.get("verdict") == "PASS"
+                      and (run_dirz / "generated_video.mp4").exists())
+                audit_z = json.loads(subprocess.run(
+                    [sys.executable, "-X", "utf8", "-c",
+                     f"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:{ztuo_port}/__audit').read().decode())"],
+                    capture_output=True, text=True, encoding="utf-8").stdout)
+                check("ztuo 跨域媒体未被塞 Authorization",
+                      audit_z["media_auth"] and all(h == "" for h in audit_z["media_auth"]),
+                      str(audit_z["media_auth"]))
+        finally:
+            proc_ztuo.terminate()
+            try:
+                proc_ztuo.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_ztuo.kill()
+
+        # ---- 9) 非法协议名：CLI choices 拦下（exit 2） ----
+        print("[非法协议]")
+        rb = subprocess.run(
+            [sys.executable, "-X", "utf8", "asset_smoke.py",
+             "--config", str(cfg), "--base-url", base_url, "--api-key", KEY,
+             "--protocol", "bogus", "--task-tag", "离线自检"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        check("非法 --protocol exit 2", rb.returncode == 2, f"rc={rb.returncode} {rb.stderr[-300:]}")
 
     finally:
         proc.terminate()

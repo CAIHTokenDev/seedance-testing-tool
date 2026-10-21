@@ -1,9 +1,15 @@
 """素材引用视频生成：提交 asset:// 任务、轮询状态、流式下载。
 
 为什么不用 ``seedance_tester.client`` 的协议客户端：那些客户端按 ``api.type``
-（ark/openai_video/minimax/qianfan）拼报文，而素材库这条链路的报文形状是网关
-自定义的 ``metadata.content[{role, type, image_url}]`` + ``asset://<id>``，塞进
-任何现有协议类都会变成一堆 if。这里单独一个精简客户端，只做这一件事。
+（ark/openai_video/minimax/qianfan）拼报文，而素材库这条链路的报文形状按接入
+协议分两族（见 settings.PROTOCOLS 注释），塞进任何现有协议类都会变成一堆 if。
+这里单独一个精简客户端，只做这一件事：
+
+  gateway — POST/GET ``/v1/video/generations``，参数包在 ``metadata`` 里，响应壳
+            ``{code, data:{status(大写), result_url}}``；
+  ztuo    — POST/GET ``/api/v3/contents/generations/tasks``，参数在顶层
+            ``content[{type, text|image_url, role}]``，响应是裸任务对象
+            ``{id, status(小写), content:{video_url}}``，终态含 cancelled/expired。
 """
 from __future__ import annotations
 
@@ -18,6 +24,10 @@ from .base_client import AssetApiError, BaseClient
 
 SUCCESS_STATUSES = ("SUCCESS", "COMPLETED", "SUCCEEDED")
 FAILED_STATUSES = ("FAILURE", "FAILED")
+# ztuo 原生协议的终态（小写）：succeeded 出片；failed/cancelled/expired 都应立即
+# 判失败，否则会被当成进行中空转到轮询超时。
+ZTUO_SUCCESS = "succeeded"
+ZTUO_FAILED = ("failed", "cancelled", "expired")
 
 
 def _origin(url: str) -> Tuple[str, str, int]:
@@ -26,24 +36,43 @@ def _origin(url: str) -> Tuple[str, str, int]:
 
 
 class VideoClient(BaseClient):
-    SUBMIT_ENDPOINT = "/v1/video/generations"
-    STATUS_ENDPOINT = "/v1/video/generations/{task_id}"
+    SUBMIT_ENDPOINTS = {
+        "gateway": "/v1/video/generations",
+        "ztuo": "/api/v3/contents/generations/tasks",
+    }
+    STATUS_ENDPOINTS = {
+        "gateway": "/v1/video/generations/{task_id}",
+        "ztuo": "/api/v3/contents/generations/tasks/{task_id}",
+    }
 
-    @staticmethod
-    def build_payload(model: str, prompt: str, asset_id: str, duration: int = 5,
+    def __init__(self, base_url: str, api_key: str, timeout: int = 30,
+                 recorder=None, protocol: str = "gateway"):
+        super().__init__(base_url, api_key, timeout=timeout, recorder=recorder)
+        self.protocol = protocol if protocol in self.SUBMIT_ENDPOINTS else "gateway"
+        self.submit_endpoint = self.SUBMIT_ENDPOINTS[self.protocol]
+        self.status_template = self.STATUS_ENDPOINTS[self.protocol]
+
+    def build_payload(self, model: str, prompt: str, asset_id: str, duration: int = 5,
                       resolution: str = "720p", ratio: str = "16:9") -> Dict[str, Any]:
         """构造提交体；runner 用它把请求报文原样写进证据链。"""
+        image_item = {
+            "role": "reference_image",
+            "type": "image_url",
+            "image_url": {"url": f"asset://{asset_id}"},
+        }
+        if self.protocol == "ztuo":
+            return {
+                "model": model,
+                "content": [{"type": "text", "text": prompt}, image_item],
+                "duration": duration,
+                "resolution": resolution,
+                "ratio": ratio,
+            }
         return {
             "model": model,
             "prompt": prompt,
             "metadata": {
-                "content": [
-                    {
-                        "role": "reference_image",
-                        "type": "image_url",
-                        "image_url": {"url": f"asset://{asset_id}"},
-                    }
-                ],
+                "content": [image_item],
                 "duration": duration,
                 "resolution": resolution,
                 "ratio": ratio,
@@ -62,7 +91,9 @@ class VideoClient(BaseClient):
         """提交引用素材的视频任务；素材统一写成 ``asset://<asset_id>``。"""
         payload = self.build_payload(model, prompt, asset_id, duration, resolution, ratio)
 
-        resp = self.request("POST", self.SUBMIT_ENDPOINT, data=payload)
+        resp = self.request("POST", self.submit_endpoint, data=payload)
+
+        resp = self.request("POST", self.submit_endpoint, data=payload)
         header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
         try:
             data = resp.json()
@@ -90,7 +121,7 @@ class VideoClient(BaseClient):
         return data, req_id
 
     def get_video_generation_status(self, task_id: str) -> Tuple[Dict[str, Any], str]:
-        resp = self.request("GET", self.STATUS_ENDPOINT.format(task_id=task_id))
+        resp = self.request("GET", self.status_template.format(task_id=task_id))
         header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
         try:
             data = resp.json()
@@ -103,6 +134,8 @@ class VideoClient(BaseClient):
             )
 
         req_id = self.extract_request_id(resp, data) or header_req_id
+        # 成功判定对两族响应通用：gateway 壳带 code=success/0/200；ztuo 裸任务对象
+        # 没有 code 键（None 视为成功），错误时 code 为业务错误码 + message。
         code = data.get("code") if isinstance(data, dict) else None
         if resp.status_code != 200 or code not in ("success", 0, 200, None):
             err_msg = (data.get("message") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
@@ -127,6 +160,33 @@ class VideoClient(BaseClient):
             progress = data.get("progress", "")
             if callback:
                 callback(status, progress, round(time.time() - start, 1))
+
+            if self.protocol == "ztuo":
+                verdict = status.lower()
+                if verdict == ZTUO_SUCCESS:
+                    content = data.get("content") if isinstance(data, dict) else None
+                    video_url = (content or {}).get("video_url") or (content or {}).get("original_video_url")
+                    if not video_url:
+                        raise AssetApiError(
+                            message=f"视频任务状态为 {status}，但未找到 content.video_url: {data}",
+                            request_id=req_id,
+                            action="GetVideoGenerationStatus",
+                        )
+                    return data, video_url, req_id
+                if verdict in ZTUO_FAILED:
+                    err = data.get("error") if isinstance(data, dict) else None
+                    if isinstance(err, dict):
+                        fail_reason = err.get("message") or err.get("code") or "未知错误"
+                    else:
+                        fail_reason = str(err or data.get("fail_reason") or "未知错误")
+                    raise AssetApiError(
+                        message=f"视频任务生成失败 (status={verdict}): {fail_reason}",
+                        request_id=req_id,
+                        action="GetVideoGenerationStatus",
+                        response_body=data,
+                    )
+                time.sleep(interval)
+                continue
 
             if status in SUCCESS_STATUSES:
                 video_url = data.get("result_url")

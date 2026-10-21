@@ -1,8 +1,12 @@
 """素材库 Action 风格统一入口的 10 个接口封装。
 
-协议：``POST {base}/openapi/v1/asset-api?Action=<Action>&Version=2024-01-01``，
+协议：``POST {base}<action_endpoint>?Action=<Action>&Version=2024-01-01``，
 成功时业务数据在 ``Result``，失败时错误在 ``ResponseMetadata.Error``。
 字段一律 PascalCase（Id/Name/GroupId/Status/Items/TotalCount）。
+
+两套协议只有路径不同、信封完全同族（见 settings.PROTOCOLS 注释）：
+  gateway — /openapi/v1/asset-api（token.caih 网关门面）
+  ztuo    — /api/v3/（ztuo 原生）
 """
 from __future__ import annotations
 
@@ -13,8 +17,16 @@ from .base_client import AssetApiError, BaseClient
 
 
 class AssetClient(BaseClient):
-    ACTION_ENDPOINT = "/openapi/v1/asset-api"
+    ACTION_ENDPOINTS = {
+        "gateway": "/openapi/v1/asset-api",
+        "ztuo": "/api/v3/",
+    }
     DEFAULT_VERSION = "2024-01-01"
+
+    def __init__(self, base_url: str, api_key: str, timeout: int = 30,
+                 recorder=None, protocol: str = "gateway"):
+        super().__init__(base_url, api_key, timeout=timeout, recorder=recorder)
+        self.action_endpoint = self.ACTION_ENDPOINTS.get(protocol, self.ACTION_ENDPOINTS["gateway"])
 
     def invoke_action(
         self,
@@ -25,7 +37,7 @@ class AssetClient(BaseClient):
     ) -> Tuple[Dict[str, Any], str]:
         """调用 Action 统一入口，返回 (Result 字典, RequestId)。"""
         params = {"Action": action, "Version": version}
-        resp = self.request("POST", self.ACTION_ENDPOINT, params=params, data=body if body is not None else {})
+        resp = self.request("POST", self.action_endpoint, params=params, data=body if body is not None else {})
 
         header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
         try:

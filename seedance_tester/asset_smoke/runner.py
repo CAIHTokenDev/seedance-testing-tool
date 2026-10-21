@@ -24,7 +24,7 @@ from .asset_client import AssetClient
 from .base_client import AssetApiError, ExchangeRecorder
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
-from .settings import Settings
+from .settings import PROTOCOLS, Settings
 from .video_client import VideoClient
 
 EXIT_OK = 0
@@ -57,6 +57,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--base-url", help="覆盖配置中的服务根地址")
     ap.add_argument("--task-tag", help="覆盖任务标识（支持中文，用于产物目录名）")
     ap.add_argument("--model", help="覆盖视频生成模型")
+    ap.add_argument("--protocol", choices=list(PROTOCOLS),
+                    help="接口协议：gateway=Token 网关门面（默认），ztuo=ztuo 原生 /api/v3；"
+                         "未显式给 base_url/model 时跟随协议取默认值")
     ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材库 10 个 Action")
     return ap.parse_args(argv)
 
@@ -80,7 +83,13 @@ def _close_step(reporter: SmokeReporter, step) -> None:
 def run_smoke(args: argparse.Namespace) -> int:
     settings = Settings(config_path=args.config)
     settings.apply_overrides(api_key=args.api_key, base_url=args.base_url,
-                             task_tag=args.task_tag, model=args.model)
+                             task_tag=args.task_tag, model=args.model,
+                             protocol=getattr(args, "protocol", None))
+
+    if settings.protocol not in PROTOCOLS:
+        print(f"❌ 未知接口协议: {settings.protocol}", file=sys.stderr)
+        print(f"   可选值：{' / '.join(PROTOCOLS)}（配置 protocol 或 --protocol）", file=sys.stderr)
+        return EXIT_CONFIG
 
     if not settings.has_valid_key():
         print("❌ 未检测到有效的 API Key", file=sys.stderr)
@@ -98,6 +107,7 @@ def run_smoke(args: argparse.Namespace) -> int:
     reporter.effective_params = {
         "job_id": job_id,
         "base_url": settings.base_url,
+        "protocol": settings.protocol,
         "task_tag": settings.task_tag,
         "model": settings.video_model,
         "duration_s": settings.video_duration,
@@ -122,13 +132,16 @@ def run_smoke(args: argparse.Namespace) -> int:
     print("🚀 Token 平台素材库（完整 10 个 Action）与视频生成冒烟测试")
     print(f"📁 专属输出目录: {settings.output_dir}")
     print(f"🏷️  任务标识: {settings.task_tag}")
+    print(f"🔌 接口协议: {settings.protocol}")
     print(f"🌐 服务端点: {settings.base_url}")
     print("=" * 85 + "\n")
 
     asset_client = AssetClient(base_url=settings.base_url, api_key=settings.api_key,
-                               timeout=settings.request_timeout, recorder=recorder)
+                               timeout=settings.request_timeout, recorder=recorder,
+                               protocol=settings.protocol)
     video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
-                               timeout=settings.request_timeout, recorder=recorder)
+                               timeout=settings.request_timeout, recorder=recorder,
+                               protocol=settings.protocol)
 
     retained_group_id = None
     retained_asset_id = None
@@ -331,7 +344,7 @@ def run_smoke(args: argparse.Namespace) -> int:
         else:
             sv = _new_step(reporter, 9)
             if _gate(sv, retained_asset_id, "前置 CreateAsset 失败，无法执行"):
-                submit_body = VideoClient.build_payload(
+                submit_body = video_client.build_payload(
                     model=settings.video_model, prompt=settings.video_prompt,
                     asset_id=retained_asset_id, duration=settings.video_duration,
                     resolution=settings.video_resolution, ratio=settings.video_ratio)
@@ -478,6 +491,7 @@ def run_smoke(args: argparse.Namespace) -> int:
                 "api_key_masked": _mask_key(settings.api_key),
                 "model": settings.video_model,
                 "protocol": "asset-library-action",
+                "api_protocol": settings.protocol,
                 "task_tag": settings.task_tag,
             },
             video=video_metrics or None,

@@ -4,8 +4,17 @@
 # 与 configs/quality-check/ 下的质检配置互不通用：字段结构不同。
 # ============================================================
 
-# Token 平台服务根地址（不带 /v1；填了 /v1 会自动剥掉）
-base_url: "https://token.caih.com"
+# 接口协议，决定端点形态，且是 base_url / 模型的默认值来源：
+#   gateway — Token 网关门面（token.caih.com）：POST /openapi/v1/asset-api?Action=、
+#             POST /v1/video/generations（参数包在 metadata 里），默认模型 doubao-seedance-2-0-260128
+#   ztuo    — ztuo 原生协议（www.ztuo.com）：POST /api/v3/?Action=、
+#             POST /api/v3/contents/generations/tasks（参数在顶层），默认模型 doubao-seedance-2.0
+# 下方 base_url / video.model 留注释（不配置）即跟随协议默认；显式配置则覆盖对应默认值。
+protocol: "gateway"
+
+# 服务根地址（不带 /api/v3 或 /v1 版本段，带了会自动剥掉）。
+# 注释掉本行 = 用协议默认：gateway → https://token.caih.com，ztuo → https://www.ztuo.com
+# base_url: "https://token.caih.com"
 
 # 访问令牌（需选择支持素材库功能的分组）
 # 建议用环境变量占位：$env:SEEDANCE_API_KEY = "sk-..."
@@ -19,7 +28,9 @@ output_root: "output/asset_smoke"
 
 # 视频生成配置
 video:
-  model: "doubao-seedance-2-0-260128"   # 需支持 asset:// 素材引用
+  # 注释掉本行 = 用协议默认模型（gateway → doubao-seedance-2-0-260128，ztuo → doubao-seedance-2.0）；
+  # 需支持 asset:// 素材引用
+  # model: "doubao-seedance-2-0-260128"
   prompt: "一段5秒的电影级写实风格视频，镜头缓慢向前推进，展现画面细节，真实光影质感。"
   duration: 5
   resolution: "720p"

@@ -18,7 +18,21 @@ from ..config import expand_env
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
-DEFAULT_BASE_URL = "https://token.caih.com"
+# 接口协议决定端点形态与默认目标。两套协议的素材库部分同族（Action/信封一致，
+# 只有路径不同），视频生成部分报文结构不同：
+#   gateway — token.caih 网关门面：POST /openapi/v1/asset-api?Action=、
+#             POST /v1/video/generations（参数包在 metadata 里）、响应壳 {code, data}
+#   ztuo    — ztuo 原生协议：POST /api/v3/?Action=、
+#             POST /api/v3/contents/generations/tasks（参数在顶层）、裸任务对象响应
+PROTOCOLS = ("gateway", "ztuo")
+DEFAULT_BASE_URLS = {
+    "gateway": "https://token.caih.com",
+    "ztuo": "https://www.ztuo.com",
+}
+DEFAULT_VIDEO_MODELS = {
+    "gateway": "doubao-seedance-2-0-260128",
+    "ztuo": "doubao-seedance-2.0",
+}
 DEFAULT_TASK_TAG = "素材库视频生成冒烟测试"
 # 默认测试图随仓库走（assets/test_image.png，1024x1024，满足素材库 300~6000px
 # 尺寸校验），经 gitee raw 引用——第三方图床会被悄悄删（旧默认的火山 TOS view.png
@@ -30,14 +44,23 @@ PLACEHOLDER_KEY = "sk-your-token-here"
 def normalize_base_url(url: str) -> str:
     """规整成不带版本段的服务根地址。
 
-    素材接口是 ``{root}/openapi/v1/asset-api``，视频是 ``{root}/v1/video/generations``。
-    用户按质检习惯填 ``https://token.caih.com/v1`` 时，直接拼接会变成 ``/v1/v1/...``
-    或 ``/v1/openapi/...``，这里统一剥掉末尾的 ``/v1``。
+    素材接口是 ``{root}/openapi/v1/asset-api``（gateway）或 ``{root}/api/v3/``（ztuo），
+    视频是 ``{root}/v1/video/generations`` / ``{root}/api/v3/contents/generations/tasks``。
+    用户按文档习惯填 ``https://www.ztuo.com/api/v3`` 时，直接拼接会重复版本段，
+    这里统一剥掉末尾的版本路径。
     """
-    b = (url or DEFAULT_BASE_URL).strip().rstrip("/")
-    if b.endswith("/v1"):
-        b = b[: -len("/v1")]
+    b = (url or DEFAULT_BASE_URLS["gateway"]).strip().rstrip("/")
+    for suffix in ("/api/v3", "/v1"):
+        if b.endswith(suffix):
+            b = b[: -len(suffix)]
+            break
     return b
+
+
+def normalize_protocol(value: str | None) -> str:
+    """协议名规整：大小写/空白容错，空值回落 gateway。非法值原样返回，由调用方报错。"""
+    v = (value or "").strip().lower()
+    return v or "gateway"
 
 
 def _sanitize_tag(tag: str) -> str:
@@ -52,8 +75,15 @@ class Settings:
         self.config_path = Path(config_path) if config_path else self.root_dir / "configs" / "asset-smoke" / "asset-smoke.yaml"
         self.raw_data: Dict[str, Any] = self._load_yaml()
 
+        # 协议优先级：环境变量 > yaml > gateway。协议决定 base_url 与模型的默认值；
+        # 显式配置（环境变量/yaml）仍可覆盖各自默认。
+        self.protocol = normalize_protocol(
+            os.getenv("PROTOCOL") or self.raw_data.get("protocol") or "gateway"
+        )
+
         self.base_url = normalize_base_url(
-            os.getenv("BASE_URL") or self.raw_data.get("base_url") or DEFAULT_BASE_URL
+            os.getenv("BASE_URL") or self.raw_data.get("base_url")
+            or DEFAULT_BASE_URLS.get(self.protocol, DEFAULT_BASE_URLS["gateway"])
         )
         self.api_key = (
             os.getenv("SEEDANCE_API_KEY") or os.getenv("API_KEY")
@@ -65,7 +95,10 @@ class Settings:
         )
 
         video_cfg = self.raw_data.get("video") or {}
-        self.video_model = os.getenv("VIDEO_MODEL") or video_cfg.get("model", "doubao-seedance-2-0-260128")
+        self.video_model = (
+            os.getenv("VIDEO_MODEL") or video_cfg.get("model")
+            or DEFAULT_VIDEO_MODELS.get(self.protocol, DEFAULT_VIDEO_MODELS["gateway"])
+        )
         self.video_prompt = video_cfg.get(
             "prompt", "一段5秒的电影级写实风格视频，镜头缓慢向前推进，展现画面细节，真实光影质感。"
         )
@@ -103,9 +136,19 @@ class Settings:
         return self.output_dir
 
     def apply_overrides(self, *, api_key: str | None = None, base_url: str | None = None,
-                        task_tag: str | None = None, model: str | None = None) -> None:
+                        task_tag: str | None = None, model: str | None = None,
+                        protocol: str | None = None) -> None:
         if api_key:
             self.api_key = api_key.strip()
+        if protocol:
+            new_protocol = normalize_protocol(protocol)
+            if new_protocol != self.protocol:
+                self.protocol = new_protocol
+                # base_url 是按旧协议自动推导的（当前值还是某协议的默认目标，用户没显式给）
+                # 时跟随新协议切换；显式配置过的地址不动。
+                if not base_url and self.base_url in set(DEFAULT_BASE_URLS.values()):
+                    self.base_url = normalize_base_url(
+                        DEFAULT_BASE_URLS.get(self.protocol, self.base_url))
         if base_url:
             self.base_url = normalize_base_url(base_url)
         if task_tag:
