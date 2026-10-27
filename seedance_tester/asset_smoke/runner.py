@@ -224,13 +224,24 @@ def run_smoke(args: argparse.Namespace) -> int:
             logger.step(f"[Action 4/10] UpdateAssetGroup | 新描述: {new_desc}")
             try:
                 res4, req4 = asset_client.update_asset_group(group_id=retained_group_id, description=new_desc)
-                if res4.get("Description") != new_desc:
-                    raise AssertionError(f"修改后描述未生效: {res4.get('Description')}")
-                s4.finish(True, details="描述更新成功", request_id=req4)
+                if res4.get("Description") == new_desc:
+                    s4.finish(True, details="描述更新成功", request_id=req4)
+                    logger.success(f"UpdateAssetGroup 成功 ({s4.duration}s)")
+                else:
+                    # 响应未回显（或回显不一致）≠ 未生效：有的渠道写操作响应精简
+                    # （LXRouter 的 UpdateAsset 只回 Id）。以 GetAssetGroup 复核为准，
+                    # 真没落库（如 ztuo 回显旧值）才会到 FAIL。
+                    chk, chk_req = asset_client.get_asset_group(retained_group_id)
+                    req4 = chk_req or req4
+                    if chk.get("Description") != new_desc:
+                        raise AssertionError(
+                            f"修改后描述未生效: 响应回显={res4.get('Description')!r} "
+                            f"GetAssetGroup复核={chk.get('Description')!r}")
+                    s4.finish(True, details="描述更新成功（响应未回显，经 GetAssetGroup 复核生效）", request_id=req4)
+                    logger.success(f"UpdateAssetGroup 成功（响应未回显，复核生效）({s4.duration}s)")
                 s4.resources = {"group_id": retained_group_id, "description": new_desc}
                 _close_step(reporter, s4)
                 reporter.retained["group_description"] = new_desc
-                logger.success(f"UpdateAssetGroup 成功 ({s4.duration}s)")
             except Exception as e:
                 s4.finish(False, error_message=str(e))
                 _close_step(reporter, s4)
@@ -322,13 +333,25 @@ def run_smoke(args: argparse.Namespace) -> int:
             logger.step(f"[Action 8/10] UpdateAsset | 新名称: {new_asset_name}")
             try:
                 res8, req8 = asset_client.update_asset(asset_id=retained_asset_id, name=new_asset_name)
-                if res8.get("Name") != new_asset_name:
-                    raise AssertionError(f"素材名称未生效: {res8.get('Name')}")
-                s8.finish(True, details=f"名称已更新为: {new_asset_name}", request_id=req8)
+                if res8.get("Name") == new_asset_name:
+                    s8.finish(True, details=f"名称已更新为: {new_asset_name}", request_id=req8)
+                    logger.success(f"UpdateAsset 成功 ({s8.duration}s)")
+                else:
+                    # 响应未回显 ≠ 未生效：LXRouter 的 UpdateAsset 只回 Id 不回 Name
+                    # （与它自家文档示例不符）。以 GetAsset 复核为准——真没落库
+                    # （如 ztuo 的更新空操作）才会到 FAIL。
+                    chk, chk_req = asset_client.get_asset(retained_asset_id)
+                    req8 = chk_req or req8
+                    if chk.get("Name") != new_asset_name:
+                        raise AssertionError(
+                            f"素材名称未生效: 响应回显={res8.get('Name')!r} "
+                            f"GetAsset复核={chk.get('Name')!r}")
+                    s8.finish(True, details=f"名称已更新为: {new_asset_name}（响应未回显，经 GetAsset 复核生效）",
+                              request_id=req8)
+                    logger.success(f"UpdateAsset 成功（响应未回显，复核生效）({s8.duration}s)")
                 s8.resources = {"asset_id": retained_asset_id, "name": new_asset_name}
                 _close_step(reporter, s8)
                 reporter.retained["asset_renamed_to"] = new_asset_name
-                logger.success(f"UpdateAsset 成功 ({s8.duration}s)")
             except Exception as e:
                 s8.finish(False, error_message=str(e))
                 _close_step(reporter, s8)
@@ -431,12 +454,21 @@ def run_smoke(args: argparse.Namespace) -> int:
             logger.step("[Action 9/10] DeleteAsset | 在独立临时素材上验证")
             temp_asset_id = ""
             try:
+                # URL 带时间戳参数：LXRouter 的 CreateAsset 对同组同 URL 幂等去重
+                # （实测直接返回已存在的主素材 Id），同图再建会撞主素材。
+                temp_url = f"{settings.test_image_url}?smoke_temp={int(time.time())}"
                 temp_asset_res, _ = asset_client.create_asset(
-                    group_id=retained_group_id, url=settings.test_image_url, asset_type="Image",
+                    group_id=retained_group_id, url=temp_url, asset_type="Image",
                     name=f"temp_del_asset_{int(time.time())}")
                 temp_asset_id = temp_asset_res.get("Id")
                 if not temp_asset_id:
                     raise AssertionError("临时素材创建失败")
+                if temp_asset_id == retained_asset_id:
+                    # 兜底保护：渠道仍可能按内容/其他维度去重。宁可放弃本步验证，
+                    # 也绝不能把应永久保留的主素材删掉。
+                    raise AssertionError(
+                        f"渠道 CreateAsset 幂等去重：临时素材创建返回了主素材 Id {retained_asset_id}，"
+                        "已跳过删除以保护主素材")
                 del_res, req9 = asset_client.delete_asset(temp_asset_id)
                 if del_res != {}:
                     raise AssertionError(f"DeleteAsset 返回应为空对象: {del_res}")

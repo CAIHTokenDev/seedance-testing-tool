@@ -16,6 +16,10 @@
  10) 新灵犀协议（MOCK_MODE=asset-xinlingxi + --protocol xinlingxi）：素材走
      /api/v3/assets?Action=、列表请求体无 Filter 包装（mock 严格校验，出现即 422）、
      视频与 ztuo 同路径同报文
+ 11) 渠道怪癖容错（ASSET_MOCK_UPDATE_NO_ECHO + ASSET_MOCK_DEDUP_CREATE_URL，
+     复现 LXRouter 实测行为）：Update 不回显改动字段 → 经 Get 复核判 PASS；
+     CreateAsset 同组同 URL 去重返回主素材 Id → 第 11 步 FAIL 且跳过删除、
+     主素材完好
 """
 import json
 import os
@@ -363,6 +367,60 @@ def main():
                 proc_xlx.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc_xlx.kill()
+
+        # ---- 11) 渠道怪癖容错：Update 不回显（复核 PASS）+ CreateAsset URL 去重（保护主素材） ----
+        print("[渠道怪癖容错]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        quirk_port = port + 4
+        proc_quirk = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(quirk_port)],
+            env=dict(os.environ, MOCK_MODE="asset",
+                     ASSET_MOCK_UPDATE_NO_ECHO="1", ASSET_MOCK_DEDUP_CREATE_URL="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(quirk_port), "quirk mock gateway not up"
+            rq = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{quirk_port}",
+                 "--api-key", KEY,
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("怪癖模式 exit 1（第 11 步判 FAIL）", rq.returncode == 1,
+                  rq.stdout[-1200:] + rq.stderr[-1200:])
+            run_dirq = latest_run_dir(tmp)
+            if run_dirq:
+                retained_q = json.loads((run_dirq / "retained_assets.json").read_text(encoding="utf-8"))
+                by_idq = {d["case_id"]: d for d in retained_q["details"]}
+                d4q = by_idq.get("update-asset-group", {})
+                check("UpdateAssetGroup 不回显 → 复核 PASS",
+                      d4q.get("verdict") == "PASS" and "复核" in str(d4q.get("detail", "")),
+                      f"{d4q.get('verdict')} | {d4q.get('detail')}")
+                d8q = by_idq.get("update-asset", {})
+                check("UpdateAsset 不回显 → 复核 PASS",
+                      d8q.get("verdict") == "PASS" and "复核" in str(d8q.get("detail", "")),
+                      f"{d8q.get('verdict')} | {d8q.get('detail')}")
+                d11q = by_idq.get("delete-asset-isolated", {})
+                check("CreateAsset 去重返回主素材 → 第 11 步 FAIL 且拒绝删除",
+                      d11q.get("verdict") == "FAIL" and "幂等去重" in str(d11q.get("error", "")),
+                      f"{d11q.get('verdict')} | {d11q.get('error')}")
+                main_asset_q = retained_q["metrics"]["retained"].get("asset_id", "")
+                audit_q = json.loads(subprocess.run(
+                    [sys.executable, "-X", "utf8", "-c",
+                     f"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:{quirk_port}/__audit').read().decode())"],
+                    capture_output=True, text=True, encoding="utf-8").stdout)
+                check("主素材未被误删",
+                      main_asset_q in audit_q["assets"] and main_asset_q not in audit_q["deleted"],
+                      f"asset={main_asset_q} deleted={audit_q['deleted']}")
+                check("其余 11 步无新增失败",
+                      sum(1 for d in retained_q["details"] if d["verdict"] == "FAIL") == 1,
+                      str({d["case_id"]: d["verdict"] for d in retained_q["details"]}))
+        finally:
+            proc_quirk.terminate()
+            try:
+                proc_quirk.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_quirk.kill()
 
         # ---- 9) 非法协议名：CLI choices 拦下（exit 2） ----
         print("[非法协议]")

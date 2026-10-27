@@ -30,7 +30,7 @@ import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
@@ -38,6 +38,13 @@ from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
 ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi")  # 素材库冒烟的三套协议 mock，共享内存素材库
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
+# 渠道怪癖注入（回归 runner 的容错分支）：
+#   ASSET_MOCK_DEDUP_CREATE_URL=1 — CreateAsset 对同组同 URL 幂等去重（LXRouter 实测行为），
+#                                   直接返回已存在素材的 Id/Status
+#   ASSET_MOCK_UPDATE_NO_ECHO=1   — UpdateAsset/UpdateAssetGroup 真实更新但不回显改动字段
+#                                   （LXRouter 的 UpdateAsset 只回 Id）
+_DEDUP_CREATE_URL = bool(int(__import__("os").environ.get("ASSET_MOCK_DEDUP_CREATE_URL", "0")))
+_UPDATE_NO_ECHO = bool(int(__import__("os").environ.get("ASSET_MOCK_UPDATE_NO_ECHO", "0")))
 MP4 = None  # 懒合成：首次请求 /video.mp4 时才生成，保证网关端口秒开
 MP4_BY_DUR = {}  # suffix 模式：按请求时长合成（验证客户端双形式携参用）
 TASKS = {}
@@ -99,6 +106,8 @@ def _handle_asset_action(action, body):
         for k in ("Name", "Description"):
             if k in body:
                 g[k] = body[k]
+        if _UPDATE_NO_ECHO:
+            return 200, _asset_response({"Id": gid})
         return 200, _asset_response(dict(g))
     if action == "DeleteAssetGroup":
         gid = body.get("Id")
@@ -112,6 +121,16 @@ def _handle_asset_action(action, body):
         if _FAIL_CREATE_LEFT > 0:
             _FAIL_CREATE_LEFT -= 1
             return 502, _asset_error("UpstreamError", "taiha素材库错误: [Failed to download media from the provided URL.]", 502)
+        # 幂等去重注入（LXRouter 实测行为，且按最坏情况建模：忽略 query 的规范化
+        # 匹配——模拟渠道按内容/去参后 URL 归一去重，runner 加 ?smoke_temp 也绕不开）
+        if _DEDUP_CREATE_URL:
+            def _canon(u):
+                p = urlsplit(u or "")
+                return urlunsplit((p.scheme, p.netloc, p.path, "", ""))
+            want = _canon(body.get("URL"))
+            for aid2, a2 in ASSETS.items():
+                if aid2 not in ASSET_DELETED and a2["GroupId"] == body.get("GroupId") and _canon(a2["URL"]) == want:
+                    return 200, _asset_response({"Id": aid2, "Status": a2["Status"]})
         ASSET_SEQ["asset"] += 1
         aid = f"asset-{ASSET_SEQ['asset']:04d}"
         ASSETS[aid] = {
@@ -152,6 +171,8 @@ def _handle_asset_action(action, body):
         a = ASSETS[aid]
         if "Name" in body:
             a["Name"] = body["Name"]
+        if _UPDATE_NO_ECHO:
+            return 200, _asset_response({"Id": aid})
         return 200, _asset_response({k: v for k, v in a.items() if not k.startswith("_")})
     if action == "DeleteAsset":
         aid = body.get("Id")
