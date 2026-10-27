@@ -10,6 +10,8 @@
   ztuo    — 正拓智能原生：POST/GET ``/api/v3/contents/generations/tasks``，参数在顶层
             ``content[{type, text|image_url, role}]``，响应是裸任务对象
             ``{id, status(小写), content:{video_url}}``，终态含 cancelled/expired。
+  xinlingxi — 新灵犀 LXRouter：视频部分与 ztuo 完全同路径同报文（Ark 兼容），
+            仅素材 Action 路径不同（见 asset_client）。
 """
 from __future__ import annotations
 
@@ -24,8 +26,10 @@ from .base_client import AssetApiError, BaseClient
 
 SUCCESS_STATUSES = ("SUCCESS", "COMPLETED", "SUCCEEDED")
 FAILED_STATUSES = ("FAILURE", "FAILED")
-# ztuo 原生协议的终态（小写）：succeeded 出片；failed/cancelled/expired 都应立即
-# 判失败，否则会被当成进行中空转到轮询超时。
+# Ark 原生族协议（正拓 / 新灵犀）：顶层 content[] 提交、裸任务对象轮询。
+# 终态（小写）：succeeded 出片；failed/cancelled/expired 都应立即判失败，
+# 否则会被当成进行中空转到轮询超时。
+ARK_NATIVE_PROTOCOLS = ("ztuo", "xinlingxi")
 ZTUO_SUCCESS = "succeeded"
 ZTUO_FAILED = ("failed", "cancelled", "expired")
 
@@ -39,10 +43,12 @@ class VideoClient(BaseClient):
     SUBMIT_ENDPOINTS = {
         "gateway": "/v1/video/generations",
         "ztuo": "/api/v3/contents/generations/tasks",
+        "xinlingxi": "/api/v3/contents/generations/tasks",
     }
     STATUS_ENDPOINTS = {
         "gateway": "/v1/video/generations/{task_id}",
         "ztuo": "/api/v3/contents/generations/tasks/{task_id}",
+        "xinlingxi": "/api/v3/contents/generations/tasks/{task_id}",
     }
 
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
@@ -60,7 +66,7 @@ class VideoClient(BaseClient):
             "type": "image_url",
             "image_url": {"url": f"asset://{asset_id}"},
         }
-        if self.protocol == "ztuo":
+        if self.protocol in ARK_NATIVE_PROTOCOLS:
             return {
                 "model": model,
                 "content": [{"type": "text", "text": prompt}, image_item],
@@ -90,8 +96,6 @@ class VideoClient(BaseClient):
     ) -> Tuple[Dict[str, Any], str]:
         """提交引用素材的视频任务；素材统一写成 ``asset://<asset_id>``。"""
         payload = self.build_payload(model, prompt, asset_id, duration, resolution, ratio)
-
-        resp = self.request("POST", self.submit_endpoint, data=payload)
 
         resp = self.request("POST", self.submit_endpoint, data=payload)
         header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
@@ -134,8 +138,8 @@ class VideoClient(BaseClient):
             )
 
         req_id = self.extract_request_id(resp, data) or header_req_id
-        # 成功判定对两族响应通用：gateway 壳带 code=success/0/200；ztuo 裸任务对象
-        # 没有 code 键（None 视为成功），错误时 code 为业务错误码 + message。
+        # Ark 原生族（ztuo/xinlingxi）：裸任务对象没有 code 键（None 视为成功），
+        # gateway 壳带 code=success/0/200；错误时 code 为业务错误码 + message。
         code = data.get("code") if isinstance(data, dict) else None
         if resp.status_code != 200 or code not in ("success", 0, 200, None):
             err_msg = (data.get("message") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
@@ -161,7 +165,7 @@ class VideoClient(BaseClient):
             if callback:
                 callback(status, progress, round(time.time() - start, 1))
 
-            if self.protocol == "ztuo":
+            if self.protocol in ARK_NATIVE_PROTOCOLS:
                 verdict = status.lower()
                 if verdict == ZTUO_SUCCESS:
                     content = data.get("content") if isinstance(data, dict) else None

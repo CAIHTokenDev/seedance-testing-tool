@@ -19,6 +19,10 @@
     挂在 /api/v3/?Action=（信封与 asset 模式同族，只有路径不同），视频为
     /api/v3/contents/generations/tasks（顶层 content 参数、裸任务对象响应，
     queued→running→succeeded）；出片同样跨域指向 localhost。
+  - 环境变量 MOCK_MODE=asset-xinlingxi：素材库冒烟新灵犀 LXRouter 协议。10 个
+    Action 挂在 /api/v3/assets?Action=（信封同族），视频与 asset-ztuo 完全同形；
+    列表类 Action 收到 Filter 包装层直接 422——mock 按规范严格校验，
+    用于证明客户端确实把 GroupIds 等过滤字段提升到了顶层。
 """
 import json
 import math
@@ -32,7 +36,7 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
-ASSET_MODES = ("asset", "asset-ztuo")  # 素材库冒烟的两族协议 mock，共享内存素材库
+ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi")  # 素材库冒烟的三套协议 mock，共享内存素材库
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 MP4 = None  # 懒合成：首次请求 /video.mp4 时才生成，保证网关端口秒开
 MP4_BY_DUR = {}  # suffix 模式：按请求时长合成（验证客户端双形式携参用）
@@ -217,8 +221,8 @@ class H(BaseHTTPRequestHandler):
         if p == "/v1/models":
             data = {"data": [{"id": "doubao-seedance-2-5-260628"}, {"id": "gpt-4o"}]}
             self._send(200, json.dumps(data).encode())
-        elif p.startswith("/api/v3/contents/generations/tasks/") and MODE == "asset-ztuo":
-            # ztuo 原生形状：裸任务对象，queued→running→succeeded；出片跨域指向 localhost
+        elif p.startswith("/api/v3/contents/generations/tasks/") and MODE in ("asset-ztuo", "asset-xinlingxi"):
+            # ztuo/xinlingxi 原生形状：裸任务对象，queued→running→succeeded；出片跨域指向 localhost
             tid = p.rsplit("/", 1)[-1]
             t = TASKS.get(tid, {})
             t["polls"] = t.get("polls", 0) + 1
@@ -388,8 +392,8 @@ class H(BaseHTTPRequestHandler):
             tid = f"cgt-{len(TASKS)+1:04d}"
             TASKS[tid] = {}
             self._send(200, json.dumps({"id": tid}).encode())
-        elif p == "/api/v3/contents/generations/tasks" and MODE == "asset-ztuo":
-            # ztuo 原生提交：参数在顶层 content[]（text 必填 + asset:// 引用），
+        elif p == "/api/v3/contents/generations/tasks" and MODE in ("asset-ztuo", "asset-xinlingxi"):
+            # ztuo/xinlingxi 原生提交：参数在顶层 content[]（text 必填 + asset:// 引用），
             # 响应为裸任务对象（id/task_id 同值）
             body = json.loads(raw or b"{}")
             content = body.get("content") or []
@@ -418,6 +422,21 @@ class H(BaseHTTPRequestHandler):
             query = parse_qs(urlsplit(p).query)
             action = (query.get("Action") or [""])[0]
             body = json.loads(raw or b"{}")
+            status_code, data = _handle_asset_action(action, body)
+            self._send(status_code, json.dumps(data).encode())
+        elif p.startswith("/api/v3/assets") and MODE == "asset-xinlingxi" and "Action=" in p:
+            # 新灵犀素材库：信封同族，路径 /api/v3/assets；按其规范严格校验——
+            # 列表 Action 出现 Filter 包装层直接 422（客户端必须把过滤字段放顶层）
+            query = parse_qs(urlsplit(p).query)
+            action = (query.get("Action") or [""])[0]
+            body = json.loads(raw or b"{}")
+            if "Filter" in body:
+                self._send(422, json.dumps({"detail": [{
+                    "loc": ["body", "Filter"],
+                    "msg": "extra fields not permitted",
+                    "type": "model_attributes_type",
+                }]}).encode())
+                return
             status_code, data = _handle_asset_action(action, body)
             self._send(status_code, json.dumps(data).encode())
         elif p.startswith("/v1/video/generations") and MODE == "asset" and "?" not in p:

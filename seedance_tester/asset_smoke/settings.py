@@ -18,20 +18,25 @@ from ..config import expand_env
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
-# 接口协议决定端点形态与默认目标。两套协议的素材库部分同族（Action/信封一致，
-# 只有路径不同），视频生成部分报文结构不同：
-#   gateway — token.caih 网关门面：POST /openapi/v1/asset-api?Action=、
-#             POST /v1/video/generations（参数包在 metadata 里）、响应壳 {code, data}
-#   ztuo    — 正拓智能原生协议（www.ztuo.com）：POST /api/v3/?Action=、
-#             POST /api/v3/contents/generations/tasks（参数在顶层）、裸任务对象响应
-PROTOCOLS = ("gateway", "ztuo")
+# 接口协议决定端点形态与默认目标。gateway 与 ztuo/xinlingxi 两族的素材库部分
+# 同族（Action/信封一致，只有路径不同），视频生成部分报文结构不同：
+#   gateway   — token.caih 网关门面：POST /openapi/v1/asset-api?Action=、
+#               POST /v1/video/generations（参数包在 metadata 里）、响应壳 {code, data}
+#   ztuo      — 正拓智能原生协议（www.ztuo.com）：POST /api/v3/?Action=、
+#               POST /api/v3/contents/generations/tasks（参数在顶层）、裸任务对象响应
+#   xinlingxi — 新灵犀 LXRouter（lxrouter.xinlx.com）：POST /api/v3/assets?Action=、
+#               视频与 ztuo 同路径同报文（Ark 兼容）；差异在列表类 Action 无 Filter
+#               包装层（GroupIds 等过滤字段在顶层）
+PROTOCOLS = ("gateway", "ztuo", "xinlingxi")
 DEFAULT_BASE_URLS = {
     "gateway": "https://token.caih.com",
     "ztuo": "https://www.ztuo.com",
+    "xinlingxi": "https://lxrouter.xinlx.com",
 }
 DEFAULT_VIDEO_MODELS = {
     "gateway": "doubao-seedance-2-0-260128",
     "ztuo": "doubao-seedance-2.0",
+    "xinlingxi": "seedance-2.0",
 }
 DEFAULT_TASK_TAG = "素材库视频生成冒烟测试"
 # 默认测试图随仓库走（assets/test_image.png，1024x1024，满足素材库 300~6000px
@@ -44,13 +49,14 @@ PLACEHOLDER_KEY = "sk-your-token-here"
 def normalize_base_url(url: str) -> str:
     """规整成不带版本段的服务根地址。
 
-    素材接口是 ``{root}/openapi/v1/asset-api``（gateway）或 ``{root}/api/v3/``（ztuo），
+    素材接口是 ``{root}/openapi/v1/asset-api``（gateway）、``{root}/api/v3/``（ztuo）
+    或 ``{root}/api/v3/assets``（xinlingxi），
     视频是 ``{root}/v1/video/generations`` / ``{root}/api/v3/contents/generations/tasks``。
     用户按文档习惯填 ``https://www.ztuo.com/api/v3`` 时，直接拼接会重复版本段，
     这里统一剥掉末尾的版本路径。
     """
     b = (url or DEFAULT_BASE_URLS["gateway"]).strip().rstrip("/")
-    for suffix in ("/api/v3", "/v1"):
+    for suffix in ("/api/v3/assets", "/api/v3", "/v1"):
         if b.endswith(suffix):
             b = b[: -len(suffix)]
             break

@@ -4,9 +4,11 @@
 成功时业务数据在 ``Result``，失败时错误在 ``ResponseMetadata.Error``。
 字段一律 PascalCase（Id/Name/GroupId/Status/Items/TotalCount）。
 
-两套协议只有路径不同、信封完全同族（见 settings.PROTOCOLS 注释）：
-  gateway — /openapi/v1/asset-api（token.caih 网关门面）
-  ztuo    — /api/v3/（正拓智能原生）
+三套协议信封完全同族，只有路径与列表过滤字段的形态不同（见 settings.PROTOCOLS 注释）：
+  gateway   — /openapi/v1/asset-api（token.caih 网关门面）
+  ztuo      — /api/v3/（正拓智能原生）
+  xinlingxi — /api/v3/assets（新灵犀 LXRouter；列表 Action 的 GroupIds 在顶层，
+              规范没有 Filter 包装层）
 """
 from __future__ import annotations
 
@@ -20,12 +22,14 @@ class AssetClient(BaseClient):
     ACTION_ENDPOINTS = {
         "gateway": "/openapi/v1/asset-api",
         "ztuo": "/api/v3/",
+        "xinlingxi": "/api/v3/assets",
     }
     DEFAULT_VERSION = "2024-01-01"
 
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
                  recorder=None, protocol: str = "gateway"):
         super().__init__(base_url, api_key, timeout=timeout, recorder=recorder)
+        self.protocol = protocol
         self.action_endpoint = self.ACTION_ENDPOINTS.get(protocol, self.ACTION_ENDPOINTS["gateway"])
 
     def invoke_action(
@@ -98,6 +102,10 @@ class AssetClient(BaseClient):
     ) -> Tuple[Dict[str, Any], str]:
         """2. ListAssetGroups"""
         body: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size}
+        if self.protocol == "xinlingxi":
+            # LXRouter 规范只定义 Page/PageNumber/PageSize，没有 Filter/SortBy；
+            # 多余字段有被 422 拒收的风险，宁可不传（全量列表的断言仍成立）。
+            return self.invoke_action("ListAssetGroups", body=body)
         if filter_dict:
             body["Filter"] = filter_dict
         if sort_by:
@@ -143,6 +151,12 @@ class AssetClient(BaseClient):
     ) -> Tuple[Dict[str, Any], str]:
         """7. ListAssets"""
         body: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size}
+        if self.protocol == "xinlingxi":
+            # LXRouter 的 GroupIds 等过滤字段在顶层、无 Filter 包装；Statuses 未在
+            # 规范中定义，不透传（冒烟流程只用 GroupIds 过滤）。
+            if group_ids:
+                body["GroupIds"] = group_ids
+            return self.invoke_action("ListAssets", body=body)
         filter_dict: Dict[str, Any] = {}
         if group_ids:
             filter_dict["GroupIds"] = group_ids

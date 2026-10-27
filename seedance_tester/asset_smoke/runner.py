@@ -58,7 +58,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--task-tag", help="覆盖任务标识（支持中文，用于产物目录名）")
     ap.add_argument("--model", help="覆盖视频生成模型")
     ap.add_argument("--protocol", choices=list(PROTOCOLS),
-                    help="接口协议：gateway=Token 网关门面（默认），ztuo=正拓智能原生 /api/v3；"
+                    help="接口协议：gateway=Token 网关门面（默认），ztuo=正拓智能原生 /api/v3，xinlingxi=新灵犀 LXRouter /api/v3/assets；"
                          "未显式给 base_url/model 时跟随协议取默认值")
     ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材库 10 个 Action")
     return ap.parse_args(argv)

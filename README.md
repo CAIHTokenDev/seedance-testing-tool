@@ -145,14 +145,15 @@ python -X utf8 _test/test_asset_smoke.py
 
 失败语义（2026-10-20 起）：**失败不中止**。某步失败只记该步 FAIL，依赖它的后续步骤记 SKIP（`detail` 注明前置原因，不计失败），自包含步骤（11/12 隔离删除）照常执行——一次运行暴露所有独立问题。退出码 `1` 表示有步骤失败。
 
-**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，两选一：
+**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，三选一：
 
 | 协议 | 素材库 | 视频生成 | 默认 base_url | 默认模型 |
 |---|---|---|---|---|
 | `gateway`（默认） | `POST /openapi/v1/asset-api?Action=` | `POST /v1/video/generations`（参数包在 `metadata` 里，响应壳 `{code, data}`） | `https://token.caih.com` | `doubao-seedance-2-0-260128` |
 | `ztuo`（正拓智能） | `POST /api/v3/?Action=` | `POST /api/v3/contents/generations/tasks`（参数在顶层 `content[]`，裸任务对象响应，终态含 `cancelled`/`expired`） | `https://www.ztuo.com` | `doubao-seedance-2.0` |
+| `xinlingxi`（新灵犀） | `POST /api/v3/assets?Action=`（列表 Action 无 `Filter` 包装层） | 同 `ztuo`（Ark 兼容，同路径同报文） | `https://lxrouter.xinlx.com` | `seedance-2.0` |
 
-两族协议的素材库 Action 信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径不同；`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3` 版本段会自动剥掉）。
+三套协议的素材库 Action 信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
 
 默认测试图随仓库自带（`assets/test_image.png`，经 gitee raw 引用，1024x1024——素材库要求边长 300~6000px），可按需在配置中覆盖。旧默认（火山 TOS 对象）曾被上游删除，故改为自持文件。
 

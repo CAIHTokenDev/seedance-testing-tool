@@ -13,6 +13,9 @@
   8) ztuo 原生协议（MOCK_MODE=asset-ztuo + --protocol ztuo）：素材走 /api/v3/?Action=、
      提交体顶层 content（无 metadata 包装）、裸任务对象轮询出片、协议写入证据链
   9) 非法 --protocol：CLI choices 拦下，退出码 2
+ 10) 新灵犀协议（MOCK_MODE=asset-xinlingxi + --protocol xinlingxi）：素材走
+     /api/v3/assets?Action=、列表请求体无 Filter 包装（mock 严格校验，出现即 422）、
+     视频与 ztuo 同路径同报文
 """
 import json
 import os
@@ -298,6 +301,68 @@ def main():
                 proc_ztuo.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc_ztuo.kill()
+
+        # ---- 10) 新灵犀协议：/api/v3/assets?Action + 顶层 GroupIds + 视频同 ztuo ----
+        print("[xinlingxi 协议]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        xlx_port = port + 3
+        proc_xlx = subprocess.Popen([sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(xlx_port)],
+                                    env=dict(os.environ, MOCK_MODE="asset-xinlingxi"),
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(xlx_port), "xinlingxi mock gateway not up"
+            rx = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{xlx_port}",
+                 "--api-key", KEY,
+                 "--protocol", "xinlingxi",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("xinlingxi 完整 12 步 exit 0", rx.returncode == 0, rx.stdout[-1500:] + rx.stderr[-1500:])
+            run_dirx = latest_run_dir(tmp)
+            if run_dirx:
+                retained_x = json.loads((run_dirx / "retained_assets.json").read_text(encoding="utf-8"))
+                by_idx = {d["case_id"]: d for d in retained_x["details"]}
+                check("xinlingxi details 12 条全 PASS",
+                      len(retained_x["details"]) == 12
+                      and all(d["verdict"] == "PASS" for d in retained_x["details"]))
+                check("effective_params 记录协议", retained_x["effective_params"].get("protocol") == "xinlingxi")
+                d1x = by_idx.get("create-asset-group", {})
+                check("素材走 /api/v3/assets?Action=", "/api/v3/assets?Action=CreateAssetGroup" in d1x.get("request_url", ""),
+                      d1x.get("request_url", ""))
+                d2x = by_idx.get("list-asset-groups", {})
+                check("列表素材组请求体无 Filter（mock 严格校验会 422）",
+                      d2x.get("verdict") == "PASS" and '"Filter"' not in d2x.get("request_body", ""),
+                      d2x.get("request_body", "")[:300])
+                d7x = by_idx.get("list-assets", {})
+                body7 = d7x.get("request_body", "")
+                check("ListAssets 的 GroupIds 在顶层",
+                      d7x.get("verdict") == "PASS" and '"GroupIds"' in body7 and '"Filter"' not in body7,
+                      body7[:300])
+                d9x = by_idx.get("submit-video", {})
+                body9x = d9x.get("request_body", "")
+                check("视频提交路径与 ztuo 同形",
+                      d9x.get("request_url", "").endswith("/api/v3/contents/generations/tasks"),
+                      d9x.get("request_url", ""))
+                check("xinlingxi 提交体为顶层 content（无 metadata 包装）",
+                      '"content"' in body9x and "asset://" in body9x and '"metadata"' not in body9x, body9x[:300])
+                d10x = by_idx.get("download-video", {})
+                check("xinlingxi 出片已下载", d10x.get("verdict") == "PASS"
+                      and (run_dirx / "generated_video.mp4").exists())
+                audit_x = json.loads(subprocess.run(
+                    [sys.executable, "-X", "utf8", "-c",
+                     f"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:{xlx_port}/__audit').read().decode())"],
+                    capture_output=True, text=True, encoding="utf-8").stdout)
+                check("xinlingxi 跨域媒体未被塞 Authorization",
+                      audit_x["media_auth"] and all(h == "" for h in audit_x["media_auth"]),
+                      str(audit_x["media_auth"]))
+        finally:
+            proc_xlx.terminate()
+            try:
+                proc_xlx.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_xlx.kill()
 
         # ---- 9) 非法协议名：CLI choices 拦下（exit 2） ----
         print("[非法协议]")
