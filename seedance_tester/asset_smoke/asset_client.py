@@ -4,11 +4,8 @@
 成功时业务数据在 ``Result``，失败时错误在 ``ResponseMetadata.Error``。
 字段一律 PascalCase（Id/Name/GroupId/Status/Items/TotalCount）。
 
-三套协议信封完全同族，只有路径与列表过滤字段的形态不同（见 settings.PROTOCOLS 注释）：
-  gateway   — /openapi/v1/asset-api（token.caih 网关门面）
-  ztuo      — /api/v3/（正拓智能原生）
-  xinlingxi — /api/v3/assets（新灵犀 LXRouter；列表 Action 的 GroupIds 在顶层，
-              规范没有 Filter 包装层）
+各协议的入口路径与列表过滤字段形态见 ``protocols.py`` 注册表（唯一权威）；
+客户端只按 ``asset_list_style`` 维度走两个分支，新增协议不改本文件。
 """
 from __future__ import annotations
 
@@ -16,21 +13,21 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .base_client import AssetApiError, BaseClient
+from .protocols import PROTOCOL_NAMES, get_protocol
 
 
 class AssetClient(BaseClient):
-    ACTION_ENDPOINTS = {
-        "gateway": "/openapi/v1/asset-api",
-        "ztuo": "/api/v3/",
-        "xinlingxi": "/api/v3/assets",
-    }
     DEFAULT_VERSION = "2024-01-01"
 
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
                  recorder=None, protocol: str = "gateway"):
         super().__init__(base_url, api_key, timeout=timeout, recorder=recorder)
+        spec = get_protocol(protocol)
+        if spec is None:
+            raise ValueError(f"未知接口协议: {protocol!r}（注册表支持：{', '.join(PROTOCOL_NAMES)}）")
         self.protocol = protocol
-        self.action_endpoint = self.ACTION_ENDPOINTS.get(protocol, self.ACTION_ENDPOINTS["gateway"])
+        self.action_endpoint = spec["asset_action_endpoint"]
+        self.asset_list_style = spec["asset_list_style"]
 
     def invoke_action(
         self,
@@ -102,9 +99,9 @@ class AssetClient(BaseClient):
     ) -> Tuple[Dict[str, Any], str]:
         """2. ListAssetGroups"""
         body: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size}
-        if self.protocol == "xinlingxi":
-            # LXRouter 规范只定义 Page/PageNumber/PageSize，没有 Filter/SortBy；
-            # 多余字段有被 422 拒收的风险，宁可不传（全量列表的断言仍成立）。
+        if self.asset_list_style == "top_level":
+            # 规范只定义分页字段、没有 Filter/SortBy；多余字段有被 422 拒收的
+            # 风险，宁可不传（全量列表的断言仍成立）。
             return self.invoke_action("ListAssetGroups", body=body)
         if filter_dict:
             body["Filter"] = filter_dict
@@ -151,9 +148,9 @@ class AssetClient(BaseClient):
     ) -> Tuple[Dict[str, Any], str]:
         """7. ListAssets"""
         body: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size}
-        if self.protocol == "xinlingxi":
-            # LXRouter 的 GroupIds 等过滤字段在顶层、无 Filter 包装；Statuses 未在
-            # 规范中定义，不透传（冒烟流程只用 GroupIds 过滤）。
+        if self.asset_list_style == "top_level":
+            # 过滤字段在顶层、无 Filter 包装；Statuses 未在规范中定义，不透传
+            # （冒烟流程只用 GroupIds 过滤）。
             if group_ids:
                 body["GroupIds"] = group_ids
             return self.invoke_action("ListAssets", body=body)

@@ -2,7 +2,7 @@
 
 为什么不用 ``seedance_tester.client`` 的协议客户端：那些客户端按 ``api.type``
 （ark/openai_video/minimax/qianfan）拼报文，而素材库这条链路的报文形状按接入
-协议分两族（见 settings.PROTOCOLS 注释），塞进任何现有协议类都会变成一堆 if。
+这里单独一个精简客户端，只做这一件事（报文族按 protocols.py 注册表的 video_style 维度分发）：
 这里单独一个精简客户端，只做这一件事：
 
   gateway — POST/GET ``/v1/video/generations``，参数包在 ``metadata`` 里，响应壳
@@ -12,6 +12,9 @@
             ``{id, status(小写), content:{video_url}}``，终态含 cancelled/expired。
   xinlingxi — 新灵犀 LXRouter：视频部分与 ztuo 完全同路径同报文（Ark 兼容），
             仅素材 Action 路径不同（见 asset_client）。
+
+端点路径与报文族按 ``protocols.py`` 注册表的 ``video_style`` 等维度分发，
+新增同族协议不改本文件。
 """
 from __future__ import annotations
 
@@ -23,15 +26,15 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 from .base_client import AssetApiError, BaseClient
+from .protocols import PROTOCOL_NAMES, get_protocol
 
 SUCCESS_STATUSES = ("SUCCESS", "COMPLETED", "SUCCEEDED")
 FAILED_STATUSES = ("FAILURE", "FAILED")
-# Ark 原生族协议（正拓 / 新灵犀）：顶层 content[] 提交、裸任务对象轮询。
-# 终态（小写）：succeeded 出片；failed/cancelled/expired 都应立即判失败，
-# 否则会被当成进行中空转到轮询超时。
-ARK_NATIVE_PROTOCOLS = ("ztuo", "xinlingxi")
-ZTUO_SUCCESS = "succeeded"
-ZTUO_FAILED = ("failed", "cancelled", "expired")
+# Ark 原生族（video_style=ark_native，正拓/新灵犀等）：顶层 content[] 提交、
+# 裸任务对象轮询。终态（小写）：succeeded 出片；failed/cancelled/expired 都应
+# 立即判失败，否则会被当成进行中空转到轮询超时。
+ARK_SUCCESS = "succeeded"
+ARK_FAILED = ("failed", "cancelled", "expired")
 
 
 def _origin(url: str) -> Tuple[str, str, int]:
@@ -40,23 +43,16 @@ def _origin(url: str) -> Tuple[str, str, int]:
 
 
 class VideoClient(BaseClient):
-    SUBMIT_ENDPOINTS = {
-        "gateway": "/v1/video/generations",
-        "ztuo": "/api/v3/contents/generations/tasks",
-        "xinlingxi": "/api/v3/contents/generations/tasks",
-    }
-    STATUS_ENDPOINTS = {
-        "gateway": "/v1/video/generations/{task_id}",
-        "ztuo": "/api/v3/contents/generations/tasks/{task_id}",
-        "xinlingxi": "/api/v3/contents/generations/tasks/{task_id}",
-    }
-
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
                  recorder=None, protocol: str = "gateway"):
         super().__init__(base_url, api_key, timeout=timeout, recorder=recorder)
-        self.protocol = protocol if protocol in self.SUBMIT_ENDPOINTS else "gateway"
-        self.submit_endpoint = self.SUBMIT_ENDPOINTS[self.protocol]
-        self.status_template = self.STATUS_ENDPOINTS[self.protocol]
+        spec = get_protocol(protocol)
+        if spec is None:
+            raise ValueError(f"未知接口协议: {protocol!r}（注册表支持：{', '.join(PROTOCOL_NAMES)}）")
+        self.protocol = protocol
+        self.video_style = spec["video_style"]
+        self.submit_endpoint = spec["video_submit_endpoint"]
+        self.status_template = spec["video_status_endpoint"]
 
     def build_payload(self, model: str, prompt: str, asset_id: str, duration: int = 5,
                       resolution: str = "720p", ratio: str = "16:9") -> Dict[str, Any]:
@@ -66,7 +62,7 @@ class VideoClient(BaseClient):
             "type": "image_url",
             "image_url": {"url": f"asset://{asset_id}"},
         }
-        if self.protocol in ARK_NATIVE_PROTOCOLS:
+        if self.video_style == "ark_native":
             return {
                 "model": model,
                 "content": [{"type": "text", "text": prompt}, image_item],
@@ -165,9 +161,9 @@ class VideoClient(BaseClient):
             if callback:
                 callback(status, progress, round(time.time() - start, 1))
 
-            if self.protocol in ARK_NATIVE_PROTOCOLS:
+            if self.video_style == "ark_native":
                 verdict = status.lower()
-                if verdict == ZTUO_SUCCESS:
+                if verdict == ARK_SUCCESS:
                     content = data.get("content") if isinstance(data, dict) else None
                     video_url = (content or {}).get("video_url") or (content or {}).get("original_video_url")
                     if not video_url:
@@ -177,7 +173,7 @@ class VideoClient(BaseClient):
                             action="GetVideoGenerationStatus",
                         )
                     return data, video_url, req_id
-                if verdict in ZTUO_FAILED:
+                if verdict in ARK_FAILED:
                     err = data.get("error") if isinstance(data, dict) else None
                     if isinstance(err, dict):
                         fail_reason = err.get("message") or err.get("code") or "未知错误"

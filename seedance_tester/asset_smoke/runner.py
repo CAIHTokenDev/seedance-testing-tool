@@ -24,7 +24,8 @@ from .asset_client import AssetClient
 from .base_client import AssetApiError, ExchangeRecorder
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
-from .settings import PROTOCOLS, Settings
+from .protocols import PROTOCOL_NAMES
+from .settings import Settings
 from .video_client import VideoClient
 
 EXIT_OK = 0
@@ -57,7 +58,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--base-url", help="覆盖配置中的服务根地址")
     ap.add_argument("--task-tag", help="覆盖任务标识（支持中文，用于产物目录名）")
     ap.add_argument("--model", help="覆盖视频生成模型")
-    ap.add_argument("--protocol", choices=list(PROTOCOLS),
+    ap.add_argument("--protocol", choices=list(PROTOCOL_NAMES),
                     help="接口协议：gateway=Token 网关门面（默认），ztuo=正拓智能原生 /api/v3，xinlingxi=新灵犀 LXRouter /api/v3/assets；"
                          "未显式给 base_url/model 时跟随协议取默认值")
     ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材库 10 个 Action")
@@ -86,9 +87,9 @@ def run_smoke(args: argparse.Namespace) -> int:
                              task_tag=args.task_tag, model=args.model,
                              protocol=getattr(args, "protocol", None))
 
-    if settings.protocol not in PROTOCOLS:
+    if settings.protocol not in PROTOCOL_NAMES:
         print(f"❌ 未知接口协议: {settings.protocol}", file=sys.stderr)
-        print(f"   可选值：{' / '.join(PROTOCOLS)}（配置 protocol 或 --protocol）", file=sys.stderr)
+        print(f"   注册表可选值：{' / '.join(PROTOCOL_NAMES)}（见 seedance_tester/asset_smoke/protocols.py；配置 protocol 或 --protocol）", file=sys.stderr)
         return EXIT_CONFIG
 
     if not settings.has_valid_key():
@@ -416,7 +417,8 @@ def run_smoke(args: argparse.Namespace) -> int:
                         raise AssertionError("下载的视频文件大小为 0 字节")
                     size_mb = round(size / 1024 / 1024, 2)
                     sha256 = file_sha256(settings.video_output_path)
-                    dv.finish(True, details=f"视频下载成功: {size_mb} MB", request_id=req_dv)
+                    dv.finish(True, details=f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}",
+                              request_id=req_dv)
                     dv.resources = {"task_id": video_task_id, "asset_id": retained_asset_id,
                                     "task_status": str(task_data.get("status", ""))}
                     dv.videos = [{

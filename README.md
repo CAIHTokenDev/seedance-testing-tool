@@ -153,7 +153,7 @@ python -X utf8 _test/test_asset_smoke.py
 | `ztuo`（正拓智能） | `POST /api/v3/?Action=` | `POST /api/v3/contents/generations/tasks`（参数在顶层 `content[]`，裸任务对象响应，终态含 `cancelled`/`expired`） | `https://www.ztuo.com` | `doubao-seedance-2.0` |
 | `xinlingxi`（新灵犀） | `POST /api/v3/assets?Action=`（列表 Action 无 `Filter` 包装层） | 同 `ztuo`（Ark 兼容，同路径同报文） | `https://lxrouter.xinlx.com` | `seedance-2.0` |
 
-三套协议的素材库 Action 信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
+三套协议的素材库 Action 信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同。**协议清单与维度声明的唯一权威是 `seedance_tester/asset_smoke/protocols.py` 的注册表**：新增同族协议只需在该表追加一个条目（端点路径、列表过滤形态、视频报文族、默认 base_url/模型），客户端代码零改动；平台侧协议名只做格式校验、前端协议框支持手输，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
 
 默认测试图随仓库自带（`assets/test_image.png`，经 gitee raw 引用，1024x1024——素材库要求边长 300~6000px），可按需在配置中覆盖。旧默认（火山 TOS 对象）曾被上游删除，故改为自持文件。
 
