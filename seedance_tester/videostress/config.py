@@ -24,7 +24,7 @@ class EndpointConfig:
     """目标服务端接口配置"""
     url: str = "http://localhost:30010"
     type: str = "video_generation"  # "video_generation" | "chat"
-    protocol: str = "standard_t2v"  # "standard_t2v" | "ark" | "ark-lytokens" | "openai_video" | "minimax" | "qianfan"
+    protocol: str = "standard_t2v"  # "standard_t2v" | "ark" | "ark-lytokens" | "openai_video" | "minimax" | "qianfan" | "wan" | "wan-dashscope"
     streaming: bool = True          # 对 chat/completions 启用 SSE 流式
     timeout: float = 600.0          # 请求总超时时间（秒）
     poll_interval: float = 0.8      # 轮询探测间隔时间（秒）
@@ -113,7 +113,7 @@ class BenchmarkConfig:
         """是否为文生视频 (T2V) 任务"""
         if self.is_video_understanding:
             return False
-        known_protocols = ("standard_t2v", "ark", "ark-lytokens", "volcengine", "lytokens", "openai_video", "openai", "minimax", "qianfan")
+        known_protocols = ("standard_t2v", "ark", "ark-lytokens", "volcengine", "lytokens", "openai_video", "openai", "minimax", "qianfan", "wan", "wan-dashscope")
         return (
             self.endpoint.type in ("video_generation", "videos", "t2v")
             or self.endpoint.type in known_protocols
@@ -168,7 +168,7 @@ def parse_config(data: dict[str, Any], config_file_path: Path | None = None) -> 
     raw_protocol = ep_data.get("protocol")
 
     # 智能协议推导：若 type 传入了具体协议名称 (如 ark, minimax)，自动映射为文生视频大类并设置 protocol
-    protocol_aliases = ("ark", "ark-lytokens", "volcengine", "lytokens", "openai_video", "openai", "minimax", "qianfan", "standard_t2v")
+    protocol_aliases = ("ark", "ark-lytokens", "volcengine", "lytokens", "openai_video", "openai", "minimax", "qianfan", "wan", "wan-dashscope", "standard_t2v")
     if not raw_protocol and raw_type in protocol_aliases:
         raw_protocol = raw_type
         raw_type = "video_generation"

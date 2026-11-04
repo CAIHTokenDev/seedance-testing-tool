@@ -58,7 +58,8 @@ def _expand_env(value: Any) -> Any:
 # api.type 的全部合法值。这是唯一权威清单：config._parse_api 与 single --target-json
 # 的入口校验都必须引用本常量——曾经两处各自硬编码，新增 qianfan 时漏改 single.py
 # 导致平台传 qianfan 被入口拒收（2026-10-13）。
-VALID_API_TYPES = ("ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "mock")
+VALID_API_TYPES = ("ark", "ark-lytokens", "openai_video", "minimax", "qianfan",
+                   "wan", "wan-dashscope", "mock")
 
 
 @dataclass

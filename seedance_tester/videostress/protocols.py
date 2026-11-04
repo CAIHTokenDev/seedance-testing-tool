@@ -78,6 +78,17 @@ def _normalize_qianfan_base(base_url: str) -> str:
     return clean
 
 
+def _normalize_wan_base(base_url: str) -> str:
+    """规范化万相基础路径：剔除尾部 /api/v1、/v1 或 /v2（版本段固化在协议默认路径里，
+    base 统一填裸域名 https://model.service-inference.ai；/api/v1 先于 /v1 判断，
+    否则会被截成 /api）"""
+    clean = (base_url or "https://model.service-inference.ai").rstrip("/")
+    for seg in ("/api/v1", "/v1", "/v2"):
+        if clean.endswith(seg):
+            return clean[: -len(seg)]
+    return clean
+
+
 def _build_ark_param_suffix(params: dict[str, Any]) -> str:
     """构造火山方舟 prompt 文本后缀 (--resolution 1080p --duration 10 --fps 24 --ratio 16:9)
     用于在丢弃 JSON 字段的中转网关中保障参数透传
@@ -985,6 +996,259 @@ class QianfanProtocol(BaseT2VProtocol):
             )
 
 
+class WanProtocol(BaseT2VProtocol):
+    """万相 wan3.0 统一格式 (model.service-inference.ai /v1/video/generate)
+    - 提交端点: POST {base}/v1/video/generate，响应 {task:{id, status}}；resolution 必填
+    - 轮询端点: GET {base}/v1/video/tasks/{id}
+      status ∈ pending|processing|completed|failed（小写），完成后 outputs[] 为视频地址数组
+    - 纯净 content 文本：无 Ark 文本后缀（--xx 会被当提示词生成进画面）；
+      无 fps 字段（固定 30fps），不透传
+    /v2 变体仅路径不同，用 submit_path/query_path 覆盖。
+    """
+
+    name = "wan"
+    DEFAULT_SUBMIT_PATH = "/v1/video/generate"
+    DEFAULT_POLL_PATH = "/v1/video/tasks/{id}"
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        url = f"{_normalize_wan_base(base_url)}/{(submit_path or self.DEFAULT_SUBMIT_PATH).lstrip('/')}"
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        resolution = str(extra.get("resolution") or extra.get("size") or "720p").lower()
+        duration = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
+        ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
+        if ratio == "adaptive":
+            ratio = "16:9"  # 压测须确定画幅（出片分析按分辨率宽高表），不用自适应
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "content": [{"type": "text", "text": prompt}],
+            "resolution": resolution,
+            "duration": duration,
+            "ratio": ratio,
+        }
+        # 允许外部额外字段补充（fps 非万相字段——固定 30fps，不透传）
+        for k, v in extra.items():
+            if k not in payload and k not in ("size", "duration_s", "seconds", "aspect_ratio", "fps"):
+                payload[k] = v
+
+        return SubmitRequestSpec(url=url, headers=req_headers, json_data=payload)
+
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        if status_code not in (200, 201, 202):
+            return None, f"万相 submit HTTP {status_code}: {response_json}"
+        task = response_json.get("task")
+        job_id = None
+        if isinstance(task, dict):
+            job_id = task.get("id") or task.get("task_id")
+        job_id = job_id or response_json.get("id") or response_json.get("task_id")
+        if not job_id:
+            return None, f"No task.id in 万相 submit response: {response_json}"
+        return str(job_id), None
+
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        path = (query_path or self.DEFAULT_POLL_PATH).lstrip("/")
+        url = f"{_normalize_wan_base(base_url)}/{path}".replace("{id}", job_id).replace("{task_id}", job_id)
+
+        req_headers = {"Accept": "application/json"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return PollRequestSpec(url=url, headers=req_headers)
+
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        task = response_json.get("task") if isinstance(response_json.get("task"), dict) else {}
+        job_id = str(task.get("id") or response_json.get("id") or "")
+        state = str(task.get("status") or "").strip().lower()
+
+        if state in ("completed", "succeeded", "success"):
+            outputs = task.get("outputs")
+            video_url = None
+            if isinstance(outputs, list):
+                video_url = next((u for u in outputs
+                                  if isinstance(u, str) and u.startswith("http")), None)
+            return PollResult(
+                state="SUCCESS",
+                job_id=job_id,
+                video_url=video_url or _extract_video_url(response_json),
+                usage=_extract_usage(response_json),
+                raw_data=response_json,
+            )
+        elif state in ("failed", "error", "cancelled", "canceled", "expired"):
+            err = task.get("error") or "万相 task failed"
+            if isinstance(err, dict):
+                err = err.get("message") or err.get("code") or str(err)
+            return PollResult(
+                state="FAILED",
+                job_id=job_id,
+                error_message=str(err),
+                raw_data=response_json,
+            )
+        else:
+            # pending / processing
+            return PollResult(
+                state="WAITING",
+                job_id=job_id,
+                raw_data=response_json,
+            )
+
+
+class WanDashscopeProtocol(BaseT2VProtocol):
+    """万相 wan3.0 百炼官方格式 (/api/v1/services/aigc/video-generation/video-synthesis)
+    - 提交端点: POST，请求体 input.prompt + parameters.{resolution, ratio, duration}；
+      X-DashScope-Async: enable（官方要求必带，本平台可带可不带，照官方带上）；
+      resolution 为大写 P 枚举且不传按 1080P 计费，故始终显式发送
+    - 轮询端点: GET /api/v1/tasks/{id}
+      output.task_status ∈ PENDING|RUNNING|SUCCEEDED|FAILED|CANCELED|UNKNOWN（大写）；
+      UNKNOWN = 任务不存在/已过期（该接口以 200+UNKNOWN 代替 404），按失败终态处理
+    """
+
+    name = "wan-dashscope"
+    DEFAULT_SUBMIT_PATH = "/api/v1/services/aigc/video-generation/video-synthesis"
+    DEFAULT_POLL_PATH = "/api/v1/tasks/{id}"
+
+    def build_submit_request(
+        self,
+        base_url: str,
+        model: str,
+        prompt: str,
+        extra: dict[str, Any],
+        api_key: str | None,
+        headers: dict[str, str],
+        submit_path: str | None = None,
+    ) -> SubmitRequestSpec:
+        url = f"{_normalize_wan_base(base_url)}/{(submit_path or self.DEFAULT_SUBMIT_PATH).lstrip('/')}"
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-DashScope-Async": "enable",
+        }
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+
+        resolution = str(extra.get("resolution") or extra.get("size") or "720p").upper()
+        duration = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
+        ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
+        if ratio == "adaptive":
+            ratio = "16:9"  # 压测须确定画幅，不用自适应
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "input": {"prompt": prompt},
+            "parameters": {
+                "resolution": resolution,
+                "duration": duration,
+                "ratio": ratio,
+            },
+        }
+        for k, v in extra.items():
+            if k not in payload and k not in ("size", "duration_s", "seconds", "aspect_ratio", "fps"):
+                payload[k] = v
+
+        return SubmitRequestSpec(url=url, headers=req_headers, json_data=payload)
+
+    def parse_submit_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> tuple[str | None, str | None]:
+        if status_code not in (200, 201, 202):
+            return None, f"万相百炼 submit HTTP {status_code}: {response_json}"
+        output = response_json.get("output")
+        job_id = None
+        if isinstance(output, dict):
+            job_id = output.get("task_id") or output.get("id")
+        job_id = job_id or response_json.get("task_id") or response_json.get("id")
+        if not job_id:
+            return None, f"No output.task_id in 万相百炼 submit response: {response_json}"
+        return str(job_id), None
+
+    def build_poll_request(
+        self,
+        base_url: str,
+        job_id: str,
+        api_key: str | None,
+        headers: dict[str, str],
+        query_path: str | None = None,
+    ) -> PollRequestSpec:
+        path = (query_path or self.DEFAULT_POLL_PATH).lstrip("/")
+        url = f"{_normalize_wan_base(base_url)}/{path}".replace("{id}", job_id).replace("{task_id}", job_id)
+
+        req_headers = {"Accept": "application/json"}
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+        req_headers.update(headers)
+        return PollRequestSpec(url=url, headers=req_headers)
+
+    def parse_poll_response(
+        self,
+        response_json: dict[str, Any],
+        status_code: int,
+    ) -> PollResult:
+        output = response_json.get("output") if isinstance(response_json.get("output"), dict) else {}
+        job_id = str(output.get("task_id") or response_json.get("task_id") or "")
+        state = str(output.get("task_status") or "").strip().lower()
+
+        if state in ("succeeded", "success", "completed"):
+            return PollResult(
+                state="SUCCESS",
+                job_id=job_id,
+                video_url=output.get("video_url") or _extract_video_url(response_json),
+                usage=_extract_usage(response_json),
+                raw_data=response_json,
+            )
+        elif state in ("failed", "error", "canceled", "cancelled", "unknown"):
+            parts = [p for p in (str(output.get("code") or ""), str(output.get("message") or "")) if p]
+            err = ": ".join(parts) if parts \
+                else f"万相百炼 task failed ({output.get('task_status') or 'UNKNOWN'})"
+            return PollResult(
+                state="FAILED",
+                job_id=job_id,
+                error_message=str(err),
+                raw_data=response_json,
+            )
+        else:
+            # PENDING / RUNNING
+            return PollResult(
+                state="WAITING",
+                job_id=job_id,
+                raw_data=response_json,
+            )
+
+
 # 协议注册表映射
 PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
     "standard_t2v": StandardT2VProtocol,
@@ -998,6 +1262,8 @@ PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
     "openai": OpenAIVideoProtocol,
     "minimax": MiniMaxProtocol,
     "qianfan": QianfanProtocol,
+    "wan": WanProtocol,
+    "wan-dashscope": WanDashscopeProtocol,
 }
 
 

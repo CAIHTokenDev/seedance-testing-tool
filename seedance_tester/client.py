@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import requests
 
-from .config import Target
+from .config import VALID_API_TYPES, Target
 
 
 class ApiError(RuntimeError):
@@ -103,17 +103,33 @@ def _failure_detail(last: Any) -> str:
     """从轮询终态响应里提取人类可读的失败原因（err_code/err_msg 或 error.message）。
 
     各渠道字段名不一：千帆是顶层 err_code/err_msg，Ark/OpenAI 风格是 error 对象或
-    message。提取不到返回空串，调用方回退为只报状态。
+    message；万相统一格式嵌在 task.error，百炼官方格式嵌在 output.code/output.message。
+    提取不到返回空串，调用方回退为只报状态。
     """
     raw = last.get("raw") if isinstance(last, dict) else None
     if not isinstance(raw, dict):
         return ""
-    code = str(raw.get("err_code") or raw.get("code") or "")
-    msg = str(raw.get("err_msg") or raw.get("message") or "")
+
+    def _pick(node: dict) -> tuple[str, str]:
+        code = str(node.get("err_code") or node.get("code") or "")
+        msg = str(node.get("err_msg") or node.get("message") or "")
+        if not msg:
+            err = node.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or err.get("msg") or "")
+            elif isinstance(err, str) and err.strip():
+                msg = err.strip()
+        return code, msg
+
+    code, msg = _pick(raw)
     if not msg:
-        err = raw.get("error")
-        if isinstance(err, dict):
-            msg = str(err.get("message") or err.get("msg") or "")
+        # 嵌套任务对象：task（万相统一格式）、output（百炼官方格式）里才带失败原因
+        for key in ("task", "output"):
+            node = raw.get(key)
+            if isinstance(node, dict):
+                code, msg = _pick(node)
+                if msg:
+                    break
     parts = [p for p in (code, msg) if p]
     return ": ".join(parts)[:300]
 
@@ -179,6 +195,20 @@ def _qianfan_base(base_url: str) -> str:
     b = (base_url or "https://qianfan.baidubce.com").rstrip("/")
     if b.endswith("/v1"):
         return b[: -len("/v1")]
+    return b
+
+
+def _wan_base(base_url: str) -> str:
+    """规整出万相基础路径（去掉末尾 /api/v1、/v1 或 /v2，避免与固定路径叠加）。
+
+    万相两接口（统一格式 /v1/video/generate、百炼官方 /api/v1/...）的版本段固化在
+    各自默认路径里，base 统一填裸域名 https://model.service-inference.ai；
+    用户误带版本段时先剥掉（/api/v1 必须先于 /v1 判断，否则会被截成 /api）。
+    """
+    b = (base_url or "https://model.service-inference.ai").rstrip("/")
+    for seg in ("/api/v1", "/v1", "/v2"):
+        if b.endswith(seg):
+            return b[: -len(seg)]
     return b
 
 
@@ -830,6 +860,8 @@ TYPE_HINT = (
     "  api.type: openai_video  → OpenAI 风格   POST <base>/video/generations（或 submit_path: /videos）\n"
     "  api.type: minimax       → MiniMax V2 视频  POST <base>/v2/video_generation\n"
     "  api.type: qianfan       → 百度千帆 Fire 系列（Seedance S2.0）  POST <base>/beta/video/generations/qianfan-video/fireseries\n"
+    "  api.type: wan           → 万相 wan3.0 统一格式  POST <base>/v1/video/generate\n"
+    "  api.type: wan-dashscope → 万相 wan3.0 百炼官方格式  POST <base>/api/v1/services/aigc/video-generation/video-synthesis\n"
     "  api.type: mock          → 本地合成演练\n"
     "不确定填什么：python newapi_smoke.py --api-type auto（自动适配并打印应固化的写法）。"
 )
@@ -943,8 +975,210 @@ class QianfanClient(BaseClient):
                 "usage": _extract_usage(data), "raw": data}
 
 
+class WanClient(BaseClient):
+    """万相 wan3.0（service-inference 统一 content 数组格式）客户端。
+
+    异步任务制：提交 POST {base}/v1/video/generate 返回 {task:{id,...}}，
+    查询 GET {base}/v1/video/tasks/{id}，status ∈ pending|processing|completed|failed
+    （小写），完成后从 task.outputs[] 取视频地址（限时约 24h）。
+    - resolution 必填（480p/720p/1080p，大小写不敏感），用例未配时兜底 720p；
+    - 纯净 content 文本：不发 Ark 文本后缀（--resolution 会被当提示词生成进画面）；
+    - 无 fps 字段（固定 30fps），fps 不透传；/v2 变体仅路径不同，用
+      api.submit_path=/v2/video/generate + api.query_path=/v2/video/tasks/{id} 覆盖。
+    """
+
+    def __init__(self, target: Target):
+        super().__init__(target)
+        self.wan_base = _wan_base(target.base_url)
+        self.submit_path = target.api.submit_path or "/v1/video/generate"
+        self.query_path = target.api.query_path or "/v1/video/tasks/{id}"
+
+    def submit_url(self) -> str:
+        return _join(self.wan_base, self.submit_path)
+
+    def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "model": self.t.model,
+            "content": [{"type": "text", "text": prompt}],
+            # resolution 为平台必填字段，缺失直接 400 Missing required field
+            "resolution": str(params.get("resolution") or "720p").lower(),
+        }
+        if params.get("duration_s"):
+            body["duration"] = int(params["duration_s"])
+        if params.get("aspect_ratio"):
+            body["ratio"] = params["aspect_ratio"]  # wan 原生支持 adaptive，原样透传
+        return body
+
+    def image_input_support(self, transport: str) -> bool:
+        return transport in ("url", "base64")
+
+    def _build_image_body(self, prompt: str, params: Dict[str, Any], image_url: str) -> Dict[str, Any]:
+        body = self._build_body(prompt, params)
+        body["content"].append({"type": "image_url", "image_url": {"url": image_url},
+                                "role": "first_frame"})
+        return body
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        return self._submit_body(self._build_image_body(prompt, params, image_url), safe=True)
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        return self._submit_body(self._build_body(prompt, params))
+
+    def _submit_body(self, body: Dict[str, Any], safe: bool = False) -> SubmitResult:
+        url = self.submit_url()
+        options = {"allow_redirects": False} if safe else {}
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s, **options)
+        if r.status_code not in (200, 201, 202):
+            if safe:
+                raise _safe_api_error(r.status_code, _response_data(r), "submit")
+            hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
+            raise ApiError(f"万相 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
+                           r.status_code, r.text[:300])
+        data = _response_data(r) if safe else _json_or_raise(r, "submit", "万相 提交")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "submit")
+        if safe:
+            error = _safe_api_error(r.status_code, data, "submit")
+            if error.code != "unrecognized":
+                raise error
+        task = data.get("task") if isinstance(data.get("task"), dict) else {}
+        task_id = task.get("id") or task.get("task_id") or data.get("id") or data.get("task_id")
+        if safe and not ((isinstance(task_id, str) and task_id.strip())
+                         or (type(task_id) is int and task_id > 0)):
+            raise _safe_api_error(r.status_code, data, "submit")
+        if not task_id:
+            if safe:
+                raise _safe_api_error(r.status_code, data, "submit")
+            raise ApiError(f"万相 提交响应缺少 task.id: {r.text[:200]}", body=r.text[:300])
+        return SubmitResult(task_id=str(task_id), raw=data)
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        path = self.query_path.format(id=task_id)
+        url = _join(self.wan_base, path)
+        r = self.session.get(url, timeout=self.t.api.timeout_s)
+        if r.status_code != 200:
+            raise _safe_api_error(r.status_code, _response_data(r), "poll")
+        data = _json_or_raise(r, "poll", "万相 查询")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "poll")
+        task = data.get("task") if isinstance(data.get("task"), dict) else {}
+        status = str(task.get("status") or "").strip().lower()
+        outputs = task.get("outputs")
+        video_url = None
+        if isinstance(outputs, list):
+            video_url = next((u for u in outputs
+                              if isinstance(u, str) and u.strip()), None)
+        metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+        meta_output = metadata.get("output") if isinstance(metadata.get("output"), dict) else {}
+        video_url = video_url or meta_output.get("video_url")
+        return {"status": status, "video_url": video_url,
+                "usage": _extract_usage(data), "raw": data}
+
+
+class WanDashscopeClient(BaseClient):
+    """万相 wan3.0（阿里云百炼官方格式）客户端。
+
+    提交 POST {base}/api/v1/services/aigc/video-generation/video-synthesis
+    （input.prompt + parameters.*，X-DashScope-Async: enable），
+    查询 GET {base}/api/v1/tasks/{id}：output.task_status ∈
+    PENDING|RUNNING|SUCCEEDED|FAILED|CANCELED|UNKNOWN（大写）。
+    - resolution 为大写 P 枚举（480P/720P/1080P），不传按 1080P 生成并计费，
+      故用例未配时显式兜底 720P；
+    - UNKNOWN = 任务不存在/已过期（该接口以 200+UNKNOWN 代替 404），按失败终态处理；
+    - 纯净 input.prompt：不发 Ark 文本后缀。
+    """
+
+    DEFAULT_SUBMIT_PATH = "/api/v1/services/aigc/video-generation/video-synthesis"
+    DEFAULT_QUERY_PATH = "/api/v1/tasks/{id}"
+
+    def __init__(self, target: Target):
+        super().__init__(target)
+        self.wan_base = _wan_base(target.base_url)
+        self.submit_path = target.api.submit_path or self.DEFAULT_SUBMIT_PATH
+        self.query_path = target.api.query_path or self.DEFAULT_QUERY_PATH
+        # 官方要求必带；本平台可带可不带，照官方带上
+        self.session.headers.update({"X-DashScope-Async": "enable"})
+
+    def submit_url(self) -> str:
+        return _join(self.wan_base, self.submit_path)
+
+    def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        parameters: Dict[str, Any] = {
+            "resolution": str(params.get("resolution") or "720p").upper(),
+        }
+        if params.get("duration_s"):
+            parameters["duration"] = int(params["duration_s"])
+        if params.get("aspect_ratio"):
+            parameters["ratio"] = params["aspect_ratio"]
+        return {
+            "model": self.t.model,
+            "input": {"prompt": prompt},
+            "parameters": parameters,
+        }
+
+    def image_input_support(self, transport: str) -> bool:
+        return transport in ("url", "base64")
+
+    def _build_image_body(self, prompt: str, params: Dict[str, Any], image_url: str) -> Dict[str, Any]:
+        body = self._build_body(prompt, params)
+        body["input"]["media"] = [{"type": "first_frame", "url": image_url}]
+        return body
+
+    def submit_image(self, prompt: str, params: Dict[str, Any], image_url: str) -> SubmitResult:
+        return self._submit_body(self._build_image_body(prompt, params, image_url), safe=True)
+
+    def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
+        return self._submit_body(self._build_body(prompt, params))
+
+    def _submit_body(self, body: Dict[str, Any], safe: bool = False) -> SubmitResult:
+        url = self.submit_url()
+        options = {"allow_redirects": False} if safe else {}
+        r = self.session.post(url, json=body, timeout=self.t.api.timeout_s, **options)
+        if r.status_code not in (200, 201, 202):
+            if safe:
+                raise _safe_api_error(r.status_code, _response_data(r), "submit")
+            hint = f"\n{TYPE_HINT}" if r.status_code == 404 else ""
+            raise ApiError(f"万相百炼 提交失败 HTTP {r.status_code}（POST {url}）: {r.text[:200]}{hint}",
+                           r.status_code, r.text[:300])
+        data = _response_data(r) if safe else _json_or_raise(r, "submit", "万相百炼 提交")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "submit")
+        if safe:
+            error = _safe_api_error(r.status_code, data, "submit")
+            if error.code != "unrecognized":
+                raise error
+        output = data.get("output") if isinstance(data.get("output"), dict) else {}
+        task_id = output.get("task_id") or data.get("task_id") or data.get("id")
+        if safe and not ((isinstance(task_id, str) and task_id.strip())
+                         or (type(task_id) is int and task_id > 0)):
+            raise _safe_api_error(r.status_code, data, "submit")
+        if not task_id:
+            if safe:
+                raise _safe_api_error(r.status_code, data, "submit")
+            raise ApiError(f"万相百炼 提交响应缺少 output.task_id: {r.text[:200]}", body=r.text[:300])
+        return SubmitResult(task_id=str(task_id), raw=data)
+
+    def poll(self, task_id: str) -> Dict[str, Any]:
+        path = self.query_path.format(id=task_id)
+        url = _join(self.wan_base, path)
+        r = self.session.get(url, timeout=self.t.api.timeout_s)
+        if r.status_code != 200:
+            raise _safe_api_error(r.status_code, _response_data(r), "poll")
+        data = _json_or_raise(r, "poll", "万相百炼 查询")
+        if not isinstance(data, dict):
+            raise _safe_api_error(r.status_code, {}, "poll")
+        output = data.get("output") if isinstance(data.get("output"), dict) else {}
+        status = str(output.get("task_status") or "").strip().lower()
+        if status == "unknown":
+            # 查询不存在/已过期任务该接口回 200+UNKNOWN（与官方一致）；按失败终态
+            # 处理，否则 wait_for_video 会把它当进行中空转到超时
+            status = "failed"
+        return {"status": status, "video_url": output.get("video_url"),
+                "usage": _extract_usage(data), "raw": data}
+
+
 def make_client(target: Target) -> BaseClient:
-    """按 target.api.type 构造客户端。type 必填：ark | ark-lytokens | openai_video | minimax | qianfan | mock。"""
+    """按 target.api.type 构造客户端。type 必填，取值见 config.VALID_API_TYPES。"""
     t = (target.api.type or "").strip().lower()
     if t == "ark":
         return ArkClient(target)
@@ -958,10 +1192,14 @@ def make_client(target: Target) -> BaseClient:
         return MiniMaxClient(target)
     if t == "qianfan":
         return QianfanClient(target)
+    if t == "wan":
+        return WanClient(target)
+    if t == "wan-dashscope":
+        return WanDashscopeClient(target)
     if t == "mock":
         return MockClient(target)
     raise ValueError(
-        f"api.type 填写无效: {target.api.type!r}。必须为 ark | ark-lytokens | openai_video | minimax | qianfan | mock。\n{TYPE_HINT}"
+        f"api.type 填写无效: {target.api.type!r}。必须为 {' | '.join(VALID_API_TYPES)}。\n{TYPE_HINT}"
     )
 
 

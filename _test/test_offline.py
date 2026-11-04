@@ -758,6 +758,153 @@ def test_minimax_unit():
     check("poll 从 task.usage 提取 token 用量", res["usage"].get("completion_tokens") == 108000)
 
 
+def test_wan_unit():
+    """万相两协议单元测试：配置解析、地址规整、报文构造、提交/查询解析、失败详情。"""
+    print("[wan unit]")
+    from unittest.mock import Mock
+    from seedance_tester.client import (make_client, WanClient, WanDashscopeClient,
+                                        _wan_base, _failure_detail, ApiError)
+    from seedance_tester.config import _parse_api, Target, ApiConf
+
+    check("配置识别 wan", _parse_api({"type": "wan"}).type == "wan")
+    check("配置识别 wan-dashscope", _parse_api({"type": "wan-dashscope"}).type == "wan-dashscope")
+
+    # 地址规整（裸域名 + 误带版本段均归一到裸域名；/api/v1 先于 /v1 判断）
+    check("wan 地址规整裸域名", _wan_base("https://model.service-inference.ai") == "https://model.service-inference.ai")
+    check("wan 地址规整末尾斜杠", _wan_base("https://model.service-inference.ai/") == "https://model.service-inference.ai")
+    check("wan 地址规整剥离 /v1", _wan_base("https://model.service-inference.ai/v1") == "https://model.service-inference.ai")
+    check("wan 地址规整剥离 /api/v1", _wan_base("https://model.service-inference.ai/api/v1") == "https://model.service-inference.ai")
+    check("wan 地址规整剥离 /v2", _wan_base("https://model.service-inference.ai/v2") == "https://model.service-inference.ai")
+
+    # --- wan 统一格式 ---
+    t_wan = Target(channel="wan", base_url="https://model.service-inference.ai", model="wan3.0-video",
+                   api=ApiConf(type="wan"))
+    c_wan = make_client(t_wan)
+    check("make_client 分发 WanClient", isinstance(c_wan, WanClient))
+    check("wan 默认提交 URL", c_wan.submit_url() == "https://model.service-inference.ai/v1/video/generate")
+    check("wan 默认查询 URL", c_wan.query_path == "/v1/video/tasks/{id}")
+    check("wan 支持图生视频（url 与 base64）", c_wan.image_input_support("url") is True
+          and c_wan.image_input_support("base64") is True)
+
+    body = c_wan._build_body("a cat", {"resolution": "1080p", "duration_s": 8, "aspect_ratio": "21:9"})
+    check("wan 报文 content 数组纯净文本", body["content"] == [{"type": "text", "text": "a cat"}])
+    check("wan resolution 小写必填", body["resolution"] == "1080p")
+    check("wan duration 整数秒", body["duration"] == 8)
+    check("wan ratio 原样透传", body["ratio"] == "21:9")
+    check("wan 缺 resolution 兜底 720p", c_wan._build_body("p", {})["resolution"] == "720p")
+    check("wan 无 fps 字段", "fps" not in c_wan._build_body("p", {"fps": 24}))
+    img_body = c_wan._build_image_body("p", {}, "https://example.com/first.png")
+    check("wan 首帧图 role=first_frame", img_body["content"][-1] == {
+        "type": "image_url", "image_url": {"url": "https://example.com/first.png"}, "role": "first_frame"})
+
+    c_wan.session.post = Mock(return_value=Mock(status_code=200, text='{"task":{"id":"mvt-x"}}', json=lambda: {
+        "task": {"id": "mvt-x", "status": "pending"},
+    }))
+    sub = c_wan.submit("a cat", {"resolution": "720p", "duration_s": 5})
+    check("wan 提交提取 task.id", sub.task_id == "mvt-x")
+
+    # 轮询：completed 从 outputs[] 取视频地址
+    c_wan.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "task": {"id": "mvt-x", "status": "completed",
+                 "outputs": ["https://oss.example.com/video.mp4?sig=1"], "error": None},
+    }))
+    res = c_wan.poll("mvt-x")
+    check("wan poll 提取 status=completed", res["status"] == "completed")
+    check("wan poll 从 outputs 取视频地址", res["video_url"] == "https://oss.example.com/video.mp4?sig=1")
+
+    # 失败详情：task.error 字符串经 _failure_detail 透出
+    fail_raw = {"task": {"id": "mvt-x", "status": "failed", "error": "DataInspectionFailed: 内容审核未通过"}}
+    check("wan 失败详情提取", _failure_detail({"raw": fail_raw}) == "DataInspectionFailed: 内容审核未通过")
+
+    # --- wan-dashscope 百炼官方格式 ---
+    t_ds = Target(channel="wan-ds", base_url="https://model.service-inference.ai", model="wan3.0-video",
+                  api=ApiConf(type="wan-dashscope"))
+    c_ds = make_client(t_ds)
+    check("make_client 分发 WanDashscopeClient", isinstance(c_ds, WanDashscopeClient))
+    check("dashscope 默认提交 URL",
+          c_ds.submit_url() == "https://model.service-inference.ai/api/v1/services/aigc/video-generation/video-synthesis")
+    check("dashscope 带异步请求头", c_ds.session.headers.get("X-DashScope-Async") == "enable")
+
+    ds_body = c_ds._build_body("a cat", {"resolution": "480p", "duration_s": 5, "aspect_ratio": "9:16"})
+    check("dashscope 报文 input.prompt", ds_body["input"] == {"prompt": "a cat"})
+    check("dashscope resolution 大写 P", ds_body["parameters"]["resolution"] == "480P")
+    check("dashscope 缺 resolution 兜底 720P（不传按 1080P 计费）",
+          c_ds._build_body("p", {})["parameters"]["resolution"] == "720P")
+    check("dashscope ratio 进 parameters", ds_body["parameters"]["ratio"] == "9:16")
+    ds_img = c_ds._build_image_body("p", {}, "https://example.com/first.png")
+    check("dashscope 首帧图 input.media", ds_img["input"]["media"] == [
+        {"type": "first_frame", "url": "https://example.com/first.png"}])
+
+    c_ds.session.post = Mock(return_value=Mock(status_code=200, text='{"output":{"task_id":"ds-1"}}', json=lambda: {
+        "output": {"task_id": "ds-1", "task_status": "PENDING"}, "request_id": "req-1",
+    }))
+    sub_ds = c_ds.submit("a cat", {"resolution": "720p", "duration_s": 5})
+    check("dashscope 提交提取 output.task_id", sub_ds.task_id == "ds-1")
+
+    # 轮询：SUCCEEDED → success + video_url；UNKNOWN 视为失败终态
+    c_ds.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "request_id": "req-1",
+        "output": {"task_id": "ds-1", "task_status": "SUCCEEDED",
+                   "video_url": "https://oss.example.com/ds.mp4"},
+        "usage": {"video_count": 1, "output_video_duration": 5, "SR": 720},
+    }))
+    res_ds = c_ds.poll("ds-1")
+    check("dashscope poll SUCCEEDED→success", res_ds["status"] == "succeeded")
+    check("dashscope poll 提取 video_url", res_ds["video_url"] == "https://oss.example.com/ds.mp4")
+
+    c_ds.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "request_id": "req-2",
+        "output": {"task_id": "ds-1", "task_status": "UNKNOWN"},
+    }))
+    res_unknown = c_ds.poll("ds-1")
+    check("dashscope UNKNOWN 映射为 failed（不空转超时）", res_unknown["status"] == "failed")
+
+    ds_fail_raw = {"output": {"task_status": "FAILED", "code": "InvalidParameter",
+                              "message": "duration must be -1 or in [2,30]"}}
+    check("dashscope 失败详情提取 output.code/message",
+          _failure_detail({"raw": ds_fail_raw}) == "InvalidParameter: duration must be -1 or in [2,30]")
+
+    # --- 压测协议注册表 ---
+    from seedance_tester.videostress.protocols import get_t2v_protocol, PROTOCOL_REGISTRY
+    check("压测注册表含 wan/wan-dashscope", "wan" in PROTOCOL_REGISTRY and "wan-dashscope" in PROTOCOL_REGISTRY)
+    wp = get_t2v_protocol("wan")
+    spec = wp.build_submit_request("https://model.service-inference.ai", "wan3.0-video", "p",
+                                   {"resolution": "720p", "duration": 5, "fps": 24}, "sk", {})
+    check("压测 wan 提交 URL", spec.url == "https://model.service-inference.ai/v1/video/generate")
+    check("压测 wan 不透传 fps", "fps" not in spec.json_data)
+    check("压测 wan resolution 小写", spec.json_data["resolution"] == "720p")
+    job_id, err = wp.parse_submit_response({"task": {"id": "mvt-y", "status": "pending"}}, 200)
+    check("压测 wan 提交解析 task.id", job_id == "mvt-y" and err is None)
+    poll_req = wp.build_poll_request("https://model.service-inference.ai", "mvt-y", "sk", {})
+    check("压测 wan 轮询 URL 含任务 ID", poll_req.url.endswith("/v1/video/tasks/mvt-y"))
+    pr = wp.parse_poll_response({"task": {"id": "mvt-y", "status": "completed",
+                                          "outputs": ["https://o/v.mp4"]}}, 200)
+    check("压测 wan 轮询 completed→SUCCESS", pr.state == "SUCCESS" and pr.video_url == "https://o/v.mp4")
+    pf = wp.parse_poll_response({"task": {"id": "mvt-y", "status": "failed",
+                                          "error": "IPInfringementSuspect"}}, 200)
+    check("压测 wan 轮询 failed→FAILED 带原因", pf.state == "FAILED" and pf.error_message == "IPInfringementSuspect")
+
+    dp = get_t2v_protocol("wan-dashscope")
+    dspec = dp.build_submit_request("https://model.service-inference.ai", "wan3.0-video", "p",
+                                    {"resolution": "720p", "duration": 5}, "sk", {})
+    check("压测 dashscope 提交 URL", dspec.url.endswith("/api/v1/services/aigc/video-generation/video-synthesis"))
+    check("压测 dashscope 异步请求头", dspec.headers.get("X-DashScope-Async") == "enable")
+    check("压测 dashscope resolution 大写", dspec.json_data["parameters"]["resolution"] == "720P")
+    dj, derr = dp.parse_submit_response({"output": {"task_id": "ds-2", "task_status": "PENDING"}}, 200)
+    check("压测 dashscope 提交解析 output.task_id", dj == "ds-2" and derr is None)
+    dpr = dp.parse_poll_response({"output": {"task_id": "ds-2", "task_status": "SUCCEEDED",
+                                             "video_url": "https://o/ds.mp4"}}, 200)
+    check("压测 dashscope SUCCEEDED→SUCCESS", dpr.state == "SUCCESS" and dpr.video_url == "https://o/ds.mp4")
+    dpf = dp.parse_poll_response({"output": {"task_id": "ds-2", "task_status": "FAILED",
+                                             "code": "DataInspectionFailed", "message": "审核未通过"}}, 200)
+    check("压测 dashscope FAILED→FAILED 带原因",
+          dpf.state == "FAILED" and "DataInspectionFailed" in dpf.error_message)
+    dpu = dp.parse_poll_response({"output": {"task_id": "ds-2", "task_status": "UNKNOWN"}}, 200)
+    check("压测 dashscope UNKNOWN→FAILED", dpu.state == "FAILED")
+    dpi = dp.parse_poll_response({"output": {"task_id": "ds-2", "task_status": "RUNNING"}}, 200)
+    check("压测 dashscope RUNNING→WAITING", dpi.state == "WAITING")
+
+
 def test_minimax_gateway(port):
     print(f"[minimax client :{port}]")
     from seedance_tester.client import make_client
@@ -816,6 +963,7 @@ if __name__ == "__main__":
     test_ark_lytokens_body_fields()
     test_openai_body_fields()
     test_minimax_unit()
+    test_wan_unit()
     test_ark_base()
     test_resolution_override()
     test_baseline_flow()
