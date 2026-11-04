@@ -26,6 +26,7 @@ from .handle_client import HandleClient
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
 from .protocols import PROTOCOL_NAMES, get_protocol, is_handle_family
+from .video_client import upstream_task_id
 from .settings import Settings
 from .video_client import VideoClient
 
@@ -427,6 +428,9 @@ def run_smoke(args: argparse.Namespace) -> int:
                             f"  --> 视频生成中: Status={st}, 进度={prog or '-'} (已等待 {el}s)"))
                     logger.success(f"视频渲染完成 | URL: {video_url}")
                     reporter.retained["video_url"] = video_url
+                    up_id = upstream_task_id(task_data)
+                    if up_id:
+                        reporter.retained["upstream_task_id"] = up_id
 
                     logger.step(f"下载视频到: {settings.video_output_path}")
                     download_started = time.time()
@@ -436,9 +440,13 @@ def run_smoke(args: argparse.Namespace) -> int:
                         raise AssertionError("下载的视频文件大小为 0 字节")
                     size_mb = round(size / 1024 / 1024, 2)
                     sha256 = file_sha256(settings.video_output_path)
-                    dv.finish(True, details=f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}",
-                              request_id=req_dv)
+                    ark_up_id = upstream_task_id(task_data)
+                    dv_detail = f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}"
+                    if ark_up_id:
+                        dv_detail += f" | 上游任务号: {ark_up_id}"
+                    dv.finish(True, details=dv_detail, request_id=req_dv)
                     dv.resources = {"task_id": video_task_id, "asset_id": retained_asset_id,
+                                    "upstream_task_id": ark_up_id,
                                     "task_status": str(task_data.get("status", ""))}
                     dv.videos = [{
                         "sha256": sha256,
@@ -754,6 +762,9 @@ def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:
                             f"  --> 视频生成中: Status={st}, 进度={prog or '-'} (已等待 {el}s)"))
                     logger.success(f"视频渲染完成 | URL: {video_url}")
                     reporter.retained["video_url"] = video_url
+                    up_id = upstream_task_id(task_data)
+                    if up_id:
+                        reporter.retained["upstream_task_id"] = up_id
 
                     logger.step(f"下载视频到: {settings.video_output_path}")
                     download_started = time.time()
@@ -763,9 +774,13 @@ def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:
                         raise AssertionError("下载的视频文件大小为 0 字节")
                     size_mb = round(size / 1024 / 1024, 2)
                     sha256 = file_sha256(settings.video_output_path)
-                    dv.finish(True, details=f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}",
-                              request_id=req_dv)
+                    up_id = upstream_task_id(task_data)
+                    detail_tail = f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}"
+                    if up_id:
+                        detail_tail += f" | 上游任务号: {up_id}"
+                    dv.finish(True, details=detail_tail, request_id=req_dv)
                     dv.resources = {"task_id": video_task_id, "handle_id": retained_handle_id,
+                                    "upstream_task_id": up_id,
                                     "task_status": str(task_data.get("status", ""))}
                     dv.videos = [{
                         "sha256": sha256,

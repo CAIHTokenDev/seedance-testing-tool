@@ -460,6 +460,13 @@ def main():
                 check("notes 提及句柄自过期", any("7 天自过期" in n for n in retained_s.get("notes", [])))
                 check("retained 有 mva- 句柄",
                       str(retained_s["metrics"]["retained"].get("handle_id", "")).startswith("mva-"))
+                check("retained 提取上游官方任务号（metadata.id）",
+                      str(retained_s["metrics"]["retained"].get("upstream_task_id", "")).startswith("cgt-"),
+                      str(retained_s["metrics"]["retained"].get("upstream_task_id")))
+                d4s_up = by_ids_.get("download-video", {})
+                check("出片步骤明细含上游任务号",
+                      "上游任务号: cgt-" in str(d4s_up.get("detail", "")),
+                      d4s_up.get("detail"))
                 d1s = by_ids_.get("upload-asset", {})
                 check("上传走 /v2/sd-max/assets",
                       d1s.get("request_url", "").endswith("/v2/sd-max/assets"),

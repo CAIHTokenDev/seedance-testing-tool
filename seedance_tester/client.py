@@ -853,6 +853,22 @@ class MiniMaxClient(BaseClient):
 
 # --- 客户端构造（协议类型由 config 显式指定，填错直接报错）---
 
+def upstream_task_id_from_raw(raw: Any) -> Optional[str]:
+    """从轮询终态响应提取上游厂商官方任务号。
+
+    service-inference 系（wan / seedance-max）在 ``task.metadata.id`` 里透传火山
+    ``cgt-`` 号；直连协议（ark/ztuo 等）的 task_id 本身就是上游号，raw 无 metadata
+    返回 None。用于质检证据与渠道对账。
+    """
+    if not isinstance(raw, dict):
+        return None
+    task = raw.get("task") if isinstance(raw.get("task"), dict) else raw
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else None
+    if meta and meta.get("id"):
+        return str(meta["id"])
+    return None
+
+
 TYPE_HINT = (
     "协议类型/路径可能填错。可选：\n"
     "  api.type: ark           → 火山方舟风格  POST <base>/../api/v3/contents/generations/tasks\n"

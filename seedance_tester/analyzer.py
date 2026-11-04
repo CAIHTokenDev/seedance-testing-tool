@@ -150,6 +150,10 @@ def _probe_with_cv2(path: str) -> Dict[str, Any]:
         "nb_frames": int(frames) if frames else None,
         "size_bytes": size,
         "probe_source": "opencv-fallback",
+        "audio_streams": None,   # OpenCV 拿不到容器流信息，未知=不判音轨缺失
+        "audio_codec": None,
+        "profile": None,
+        "encoder": None,
     }
 
 
@@ -226,6 +230,14 @@ def _probe_with_ffprobe(path: str, exe: str) -> Dict[str, Any]:
         "pix_fmt": vstream.get("pix_fmt"),
         "nb_frames": vstream.get("nb_frames"),
         "size_bytes": int(fmt.get("size")) if fmt.get("size") else None,
+        # 掺水检测扩展：音轨（转码丢轨/降级渲染信号）与编码元数据（转码降质留痕，
+        # 只记录不判定，基线样本积累后再定阈值）
+        "audio_streams": sum(1 for s in data.get("streams", []) or []
+                             if s.get("codec_type") == "audio"),
+        "audio_codec": next((s.get("codec_name") for s in data.get("streams", []) or []
+                             if s.get("codec_type") == "audio"), None),
+        "profile": vstream.get("profile"),
+        "encoder": (vstream.get("tags") or {}).get("encoder") or (fmt.get("tags") or {}).get("encoder"),
     }
 
 
@@ -330,3 +342,74 @@ def analyze_video(path: str, frames_dir: Optional[str] = None,
     out = dict(meta)
     out["quality"] = asdict(fm)
     return out
+
+
+# ======================== 掺水检测：视频指纹 ========================
+
+def _dhash(img_bgr) -> int:
+    """dHash 感知哈希：缩到 9x8 灰度，行内相邻像素亮暗比较出 64 位指纹。
+
+    对分辨率/码率/编码变化不敏感——同一画面的不同编码版本哈希几乎一致，
+    是"不同提示词返回同一视频"（复读掺水）检测的基础信号。
+    """
+    g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(g, (9, 8), interpolation=cv2.INTER_AREA)
+    bits = 0
+    for row in small:
+        for i in range(8):
+            bits = (bits << 1) | (1 if row[i] > row[i + 1] else 0)
+    return bits
+
+
+def video_fingerprint(path: str, samples: int = 12) -> Dict[str, Any]:
+    """均匀抽 samples 帧算 dHash 指纹与黑屏/冻结比（掺水检测的输入）。
+
+    - hashes：16 位十六进制字符串（JSON/跨语言安全，避免 64 位整数的精度坑）；
+    - black_ratio：平均亮度 < 10 的帧占比（黑屏/纯色低成本渲染信号）；
+    - frozen_ratio：相邻采样帧哈希完全相同的占比（静止/冻结画面信号，
+      均匀采样的近似口径——精确冻结检测需连续帧，这里够用且便宜）。
+    """
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise ProbeError(f"无法打开视频: {path}")
+    hashes: List[int] = []
+    black = 0
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        positions = []
+        if total > 0:
+            positions = sorted({round(i * (total - 1) / max(samples - 1, 1))
+                                for i in range(samples)})
+            frames = []
+            for p in positions:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, p)
+                ok, frame = cap.read()
+                if ok:
+                    frames.append(frame)
+        else:
+            # 帧数未知（个别流头缺失）：顺序读取后均匀取样
+            all_frames = []
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                all_frames.append(frame)
+            if all_frames:
+                pos = sorted({round(i * (len(all_frames) - 1) / max(samples - 1, 1))
+                              for i in range(samples)})
+                frames = [all_frames[i] for i in pos]
+            else:
+                frames = []
+        for frame in frames:
+            g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if float(np.mean(g)) < 10.0:
+                black += 1
+            hashes.append(_dhash(frame))
+    finally:
+        cap.release()
+    frozen = sum(1 for a, b in zip(hashes, hashes[1:]) if a == b)
+    return {
+        "hashes": [format(h, "016x") for h in hashes],
+        "black_ratio": round(black / max(len(hashes), 1), 3),
+        "frozen_ratio": round(frozen / max(len(hashes) - 1, 1), 3),
+    }

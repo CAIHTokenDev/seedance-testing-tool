@@ -28,9 +28,9 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import analyzer, billing, ensure_utf8_stdio, scorer
+from . import analyzer, authenticity, billing, ensure_utf8_stdio, scorer
 from .analyzer import ProbeError
-from .client import ApiError, BaseClient, make_client
+from .client import ApiError, BaseClient, make_client, upstream_task_id_from_raw
 from .config import ApiConf, BaselineConf, RESOLUTIONS, VALID_API_TYPES, Target, VlmConf
 
 # 与 run.py 的 resolution_wh 同口径：分辨率只按目标配置，没有全局设置
@@ -174,17 +174,24 @@ def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
     out: Dict[str, Any] = {
         "ok": False, "case": name, "index": case_index, "round": round_no,
         "prompt": case.get("prompt", ""), "request": req, "error": None,
-        "video": None, "frames": [], "meta": None,
+        "task_id": None, "upstream_task_id": None, "video": None, "frames": [], "meta": None,
         "params_score": None, "capability_score": None, "quality_score": None,
         "score": None, "latency_s": None,
         "usage_tokens": None, "expected_tokens": None, "token_ratio": None,
         "token_verdict": "unknown", "anomalies": [],
+        "authenticity": None,
     }
 
     try:
         log(f"提交用例「{name}」（{req['resolution']}/{req['duration_s']}s/{req['fps']}fps）…")
         sub = client.submit(case.get("prompt", ""), params)
+        out["task_id"] = sub.task_id
         url, elapsed, raw = client.wait_for_video(sub.task_id, log=log)
+        # 上游厂商官方任务号（service-inference 系在轮询响应 metadata.id 透传火山
+        # cgt- 号），用于与渠道/上游对账；直连协议无 metadata 时为空。
+        out["upstream_task_id"] = upstream_task_id_from_raw(raw)
+        if out["upstream_task_id"]:
+            log(f"上游任务号: {out['upstream_task_id']}")
         log(f"出片 {elapsed:.0f}s，下载中…")
         data = client.download(url)
 
@@ -201,6 +208,49 @@ def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
         try:
             meta = analyzer.analyze_video(str(vpath), frames_dir=fdir,
                                           frame_prefix=f"{case_index:02d}_{name}_r{round_no}")
+            # 掺水检测（单用例侧信号）：任务 ID 格式 / 期望音轨 / 黑屏冻结比 /
+            # C2PA 溯源对账 / 帧率真实性 / 官方尺寸表。跨用例聚合（同渠道任务 ID
+            # 去重、视频复读两两比对）在平台侧做——single.py 是逐用例调用的，
+            # 没有全跑视角。指纹/C2PA 失败不影响质检主流程。
+            fp: Dict[str, Any] = {}
+            try:
+                fp = analyzer.video_fingerprint(str(vpath))
+            except Exception as fp_err:  # noqa: BLE001
+                log(f"视频指纹计算失败（不影响评分）: {fp_err}")
+            c2pa = authenticity.c2pa_scan(data)
+            c2pa_mis = authenticity.c2pa_mismatch(target.model, c2pa.get("model_name"))
+            auth = {
+                "task_id_format": authenticity.task_id_issue(target.api.type, sub.task_id),
+                "missing_audio": authenticity.audio_issue(target.api.type, meta.get("audio_streams")),
+                "stale_frames": authenticity.stale_frames_issue(fp) if fp else None,
+                "fps_overdrive": authenticity.fps_issue(target.api.type, req.get("fps"), meta.get("fps")),
+                "nonstandard_size": authenticity.size_issue(
+                    target.api.type, req.get("resolution"), meta.get("width"), meta.get("height")),
+                "c2pa": {"present": bool(c2pa.get("present")),
+                         "model_name": c2pa.get("model_name"),
+                         "mismatch": c2pa_mis},
+                "video_fingerprint": fp or None,
+            }
+            out["authenticity"] = auth
+            for kind, issue in (("task_id_format", auth["task_id_format"]),
+                                ("missing_audio_track", auth["missing_audio"]),
+                                ("stale_frames", auth["stale_frames"]),
+                                ("fps_overdrive", auth["fps_overdrive"]),
+                                ("nonstandard_size", auth["nonstandard_size"])):
+                if issue:
+                    out["anomalies"].append({
+                        "kind": kind,
+                        "request": f"{req['resolution']}/{req['duration_s']}s/{req['fps']}fps",
+                        "actual": issue,
+                        "issue": issue,
+                    })
+            if c2pa_mis:
+                out["anomalies"].append({
+                    "kind": "c2pa_model_mismatch",
+                    "request": target.model,
+                    "actual": f"C2PA model_name={c2pa.get('model_name')}",
+                    "issue": c2pa_mis,
+                })
         finally:
             if not save_video:
                 vpath.unlink(missing_ok=True)

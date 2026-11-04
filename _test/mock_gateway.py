@@ -301,6 +301,8 @@ class H(BaseHTTPRequestHandler):
                         "outputs": [f"http://localhost:{self.server.server_port}/media.mp4"],
                         "error": None,
                         "usage": {"completion_tokens": 40000, "total_tokens": 40000},
+                        # 上游官方任务号透传（service-inference 真实行为：metadata.id=cgt- 号）
+                        "metadata": {"id": "cgt-20261104142334-ie59a", "status": "succeeded"},
                     },
                 }).encode())
             else:

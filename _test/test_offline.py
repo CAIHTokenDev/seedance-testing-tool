@@ -758,6 +758,111 @@ def test_minimax_unit():
     check("poll 从 task.usage 提取 token 用量", res["usage"].get("completion_tokens") == 108000)
 
 
+def test_authenticity():
+    """掺水检测单元测试：任务 ID 规范表、音轨期望、dHash 指纹与相似距离、黑屏冻结阈值。"""
+    print("[authenticity]")
+    import tempfile
+    from pathlib import Path
+    from seedance_tester import authenticity, analyzer
+
+    # 任务 ID 规范表：有官方口径的协议严格校验，无口径的不校验
+    check("ark 合规 cgt- 放行", authenticity.task_id_issue("ark", "cgt-2026x") is None)
+    check("ark 非 cgt- 前缀报疑", authenticity.task_id_issue("ark", "task_123") is not None)
+    check("wan 合规 mvt- 放行", authenticity.task_id_issue("wan", "mvt-abc") is None)
+    check("wan-dashscope UUID 放行",
+          authenticity.task_id_issue("wan-dashscope", "c19072d3-7c58-410b-862a-b5426969a3af") is None)
+    check("wan-dashscope 非 UUID 报疑",
+          authenticity.task_id_issue("wan-dashscope", "abc123") is not None)
+    check("seedance-max 走 mvt- 口径",
+          authenticity.task_id_issue("doubao-seedance-max", "task_1") is not None)
+    check("openai_video 无口径不校验", authenticity.task_id_issue("openai_video", "任意") is None)
+    check("mock 不校验", authenticity.task_id_issue("mock", "mock-1") is None)
+    check("wan 缺任务 ID 报疑", authenticity.task_id_issue("wan", "") is not None)
+
+    # 音轨期望：官方直出默认带音轨（2026-11-04 实测实锤：Ark 2.0/mini 均 mp4a 立体声）
+    check("wan 无音轨报疑", authenticity.audio_issue("wan", 0) is not None)
+    check("wan 有音轨放行", authenticity.audio_issue("wan", 1) is None)
+    check("wan 音轨未知不判", authenticity.audio_issue("wan", None) is None)
+    check("ark 无音轨也报疑（实测实锤已入表）", authenticity.audio_issue("ark", 0) is not None)
+
+    # 汉明距离
+    check("同哈希距离 0", authenticity.hamming("ab", "ab") == 0)
+    check("全 0 全 1 距离 64",
+          authenticity.hamming("0" * 16, "f" * 16) == 64)
+    check("pair_min_distance 取最小", authenticity.pair_min_distance(
+        ["0000000000000000", "ffffffffffffffff"], ["0000000000000000"]) == 0)
+
+    # 黑屏/冻结阈值：低于阈值不报，高占比报疑
+    check("低占比不报", authenticity.stale_frames_issue(
+        {"black_ratio": 0.1, "frozen_ratio": 0.2, "hashes": ["ab"] * 3}) is None)
+    check("高黑屏占比报疑", authenticity.stale_frames_issue(
+        {"black_ratio": 0.9, "frozen_ratio": 0.0, "hashes": ["ab"] * 3}) is not None)
+    check("高冻结占比报疑", authenticity.stale_frames_issue(
+        {"black_ratio": 0.0, "frozen_ratio": 0.9, "hashes": ["ab"] * 3}) is not None)
+
+    # C2PA 扫描与模型名对账（合成 CBOR 片段：jmodel_name + CBOR 文本串头/值）
+    fake_head = (b"\x00\x00ftypisom" + b"c2pa" + b"\xa1jmodel_name\x78\x18"
+                 + b"doubao-seedance-2-0-mini" + b"\x64name")
+    sc = authenticity.c2pa_scan(fake_head)
+    check("C2PA 扫到且提取 model_name",
+          sc["present"] is True and sc["model_name"] == "doubao-seedance-2-0-mini",
+          str(sc))
+    check("无 C2PA 字节→不存在", authenticity.c2pa_scan(b"\x00\x00ftypisom")["present"] is False)
+    check("C2PA mini vs 请求 2.0-max → 冒充实锤",
+          authenticity.c2pa_mismatch("doubao-seedance-2-0-260128-max", "doubao-seedance-2-0-mini") is not None)
+    check("C2PA 同系别名（点/横杠/max/日期）归一后匹配",
+          authenticity.c2pa_mismatch("doubao-seedance-2.0-260128-max", "doubao-seedance-2-0") is None)
+    check("C2PA 无 model_name 不判", authenticity.c2pa_mismatch("doubao-seedance-2.0", None) is None)
+    check("C2PA demo 前缀剥离",
+          authenticity.c2pa_mismatch("demo/doubao-seedance-2.0", "doubao-seedance-2-0") is None)
+
+    # 帧率真实性：固定帧率协议查官方值偏离，fps 参数协议查上偏
+    check("wan 官方 30fps 放行", authenticity.fps_issue("wan", 24, 30.0) is None)
+    check("seedance-max 60fps 插帧报疑", authenticity.fps_issue("seedance-max", 24, 60.0) is not None)
+    check("seedance-max 24fps 放行", authenticity.fps_issue("seedance-max", 24, 24.0) is None)
+    check("ark 请求 24 实测 60 上偏报疑", authenticity.fps_issue("ark", 24, 60.0) is not None)
+    check("ark 请求 24 实测 24 放行", authenticity.fps_issue("ark", 24, 24.0) is None)
+    check("minimax 无口径不判", authenticity.fps_issue("minimax", 24, 60.0) is None)
+
+    # 官方尺寸表：档位内标准尺寸放行，表外尺寸报疑（后处理指纹），无口径档位不判
+    check("720p 标准 1280x720 放行", authenticity.size_issue("ark", "720p", 1280, 720) is None)
+    check("480p 官方 864x496 放行", authenticity.size_issue("wan", "480p", 864, 496) is None)
+    check("超分管线 1256x720 报疑", authenticity.size_issue("ark", "720p", 1256, 720) is not None)
+    check("竖排 720x1280 放行", authenticity.size_issue("ark", "720p", 720, 1280) is None)
+    check("2k 无官方尺寸口径不判", authenticity.size_issue("ark", "2k", 2048, 1152) is None)
+
+    # 视频指纹：对 mock 合成视频算 dHash——形状与值域校验
+    from seedance_tester.config import Target, ApiConf
+    from seedance_tester.client import make_client
+    t = Target(channel="t", base_url="http://mock", model="m", api=ApiConf(type="mock"))
+    data = make_client(t).download("mock://x")
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+        f.write(data)
+        tmp = Path(f.name)
+    try:
+        fp = analyzer.video_fingerprint(str(tmp))
+        check("指纹 12 帧", len(fp["hashes"]) == 12, str(len(fp["hashes"])))
+        check("哈希为 16 位十六进制", all(len(h) == 16 for h in fp["hashes"]))
+        check("同视频二次指纹一致", analyzer.video_fingerprint(str(tmp))["hashes"] == fp["hashes"])
+        check("占比值域合法",
+              0.0 <= fp["black_ratio"] <= 1.0 and 0.0 <= fp["frozen_ratio"] <= 1.0)
+        check("不同视频（改哈希）距离判定正常",
+              authenticity.pair_min_distance(fp["hashes"], ["0" * 16] * 3) >= 0)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    # 单帧 dHash：同画面稳定、不同画面大概率不同
+    # （dHash 只比行内相邻像素——垂直渐变行内无差、纯色块也无差，都退化成同值；
+    # 用正/反水平渐变构造确定性的全 0 / 全 1 两个指纹）
+    import numpy as np
+    gx = np.tile(np.arange(64, dtype=np.uint8) * 3, (64, 1))
+    img_a = np.stack([gx] * 3, axis=2)              # 左暗右亮 → 行内比较全 0
+    img_b = np.stack([np.fliplr(gx)] * 3, axis=2)   # 左亮右暗 → 行内比较全 1
+    ha, hb = analyzer._dhash(img_a), analyzer._dhash(img_b)
+    check("渐变帧 dHash 稳定", analyzer._dhash(img_a) == ha)
+    check("不同画面 dHash 有区分度", ha != hb)
+
+
 def test_wan_unit():
     """万相两协议单元测试：配置解析、地址规整、报文构造、提交/查询解析、失败详情。"""
     print("[wan unit]")
@@ -806,11 +911,16 @@ def test_wan_unit():
     # 轮询：completed 从 outputs[] 取视频地址
     c_wan.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {
         "task": {"id": "mvt-x", "status": "completed",
-                 "outputs": ["https://oss.example.com/video.mp4?sig=1"], "error": None},
+                 "outputs": ["https://oss.example.com/video.mp4?sig=1"], "error": None,
+                 "metadata": {"id": "cgt-20261104142334-ie59a", "status": "succeeded"}},
     }))
     res = c_wan.poll("mvt-x")
     check("wan poll 提取 status=completed", res["status"] == "completed")
     check("wan poll 从 outputs 取视频地址", res["video_url"] == "https://oss.example.com/video.mp4?sig=1")
+    from seedance_tester.client import upstream_task_id_from_raw
+    check("wan poll 提取上游 cgt- 任务号",
+          upstream_task_id_from_raw(res["raw"]) == "cgt-20261104142334-ie59a")
+    check("直连协议无 metadata 返回 None", upstream_task_id_from_raw({"id": "cgt-x"}) is None)
 
     # 失败详情：task.error 字符串经 _failure_detail 透出
     fail_raw = {"task": {"id": "mvt-x", "status": "failed", "error": "DataInspectionFailed: 内容审核未通过"}}
@@ -1021,6 +1131,7 @@ if __name__ == "__main__":
     test_ark_lytokens_body_fields()
     test_openai_body_fields()
     test_minimax_unit()
+    test_authenticity()
     test_wan_unit()
     test_ark_base()
     test_resolution_override()

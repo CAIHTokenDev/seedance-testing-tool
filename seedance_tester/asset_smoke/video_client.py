@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -36,6 +36,22 @@ FAILED_STATUSES = ("FAILURE", "FAILED")
 # 进行中空转到轮询超时。
 ARK_SUCCESS = ("succeeded", "completed")
 ARK_FAILED = ("failed", "cancelled", "expired")
+
+
+def upstream_task_id(task_data: Any) -> Optional[str]:
+    """提取上游厂商官方任务号（如火山 ``cgt-`` 号）。
+
+    service-inference /v2 在 ``task.metadata.id`` 里透传上游任务号（实测
+    2026-11-04：mvt-4936bc452b56424e ↔ cgt-20261104142334-ie59a 配对留档于
+    轮询响应原文）；直连原生协议（ztuo/xinlingxi）的 task_data.id 本身就是
+    上游号，此时返回 None——调用方已有的 task_id 即官方号。无 metadata 返回 None。
+    """
+    if not isinstance(task_data, dict):
+        return None
+    meta = task_data.get("metadata")
+    if isinstance(meta, dict) and meta.get("id"):
+        return str(meta["id"])
+    return None
 
 
 def _origin(url: str) -> Tuple[str, str, int]:
