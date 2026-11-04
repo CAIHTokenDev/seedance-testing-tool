@@ -59,7 +59,7 @@ def _expand_env(value: Any) -> Any:
 # 的入口校验都必须引用本常量——曾经两处各自硬编码，新增 qianfan 时漏改 single.py
 # 导致平台传 qianfan 被入口拒收（2026-10-13）。
 VALID_API_TYPES = ("ark", "ark-lytokens", "openai_video", "minimax", "qianfan",
-                   "wan", "wan-dashscope", "mock")
+                   "wan", "wan-dashscope", "seedance-max", "doubao-seedance-max", "mock")
 
 
 @dataclass

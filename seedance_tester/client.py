@@ -862,6 +862,8 @@ TYPE_HINT = (
     "  api.type: qianfan       → 百度千帆 Fire 系列（Seedance S2.0）  POST <base>/beta/video/generations/qianfan-video/fireseries\n"
     "  api.type: wan           → 万相 wan3.0 统一格式  POST <base>/v1/video/generate\n"
     "  api.type: wan-dashscope → 万相 wan3.0 百炼官方格式  POST <base>/api/v1/services/aigc/video-generation/video-synthesis\n"
+    "  api.type: seedance-max  → Seedance 全能参考 /v2（dreamina 系）  POST <base>/v2/video/generate\n"
+    "  api.type: doubao-seedance-max → Seedance 全能参考 /v2（doubao 系，与 seedance-max 同报文）\n"
     "  api.type: mock          → 本地合成演练\n"
     "不确定填什么：python newapi_smoke.py --api-type auto（自动适配并打印应固化的写法）。"
 )
@@ -1177,6 +1179,23 @@ class WanDashscopeClient(BaseClient):
                 "usage": _extract_usage(data), "raw": data}
 
 
+class SdMaxClient(WanClient):
+    """Seedance 全能参考 /v2（seedance-max=dreamina 系 / doubao-seedance-max=doubao 系）。
+
+    与万相统一格式**完全同族**（同一 /v2/video/generate + /v2/video/tasks/{id}、
+    {"task": {...}} 壳、preparing/completed/outputs[]/task.error——全部复用 WanClient），
+    仅默认路径落到 /v2：模型填 dreamina-seedance-*-max 或 doubao-seedance-*-max 系
+    （以 Key 的 GET /v1/models 实际返回为准，部分套餐不带 -max 后缀）。
+    """
+
+    def __init__(self, target: Target):
+        super().__init__(target)
+        if not target.api.submit_path:
+            self.submit_path = "/v2/video/generate"
+        if not target.api.query_path:
+            self.query_path = "/v2/video/tasks/{id}"
+
+
 def make_client(target: Target) -> BaseClient:
     """按 target.api.type 构造客户端。type 必填，取值见 config.VALID_API_TYPES。"""
     t = (target.api.type or "").strip().lower()
@@ -1196,6 +1215,8 @@ def make_client(target: Target) -> BaseClient:
         return WanClient(target)
     if t == "wan-dashscope":
         return WanDashscopeClient(target)
+    if t in ("seedance-max", "doubao-seedance-max"):
+        return SdMaxClient(target)
     if t == "mock":
         return MockClient(target)
     raise ValueError(

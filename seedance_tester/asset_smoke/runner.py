@@ -22,9 +22,10 @@ from typing import Any, Dict
 from .. import ensure_utf8_stdio
 from .asset_client import AssetClient
 from .base_client import AssetApiError, ExchangeRecorder
+from .handle_client import HandleClient
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
-from .protocols import PROTOCOL_NAMES
+from .protocols import PROTOCOL_NAMES, get_protocol, is_handle_family
 from .settings import Settings
 from .video_client import VideoClient
 
@@ -33,6 +34,8 @@ EXIT_FAILED = 1
 EXIT_CONFIG = 2
 
 METHODOLOGY_VERSION = "asset-library-action-v1"
+# 句柄族（handle_rest）lite 模板的方法版本：素材面只有上传+查询、无删除端点
+METHODOLOGY_HANDLE = "handle-rest-asset-v1"
 
 # 步骤元数据：case_id / group / note 与 ``retained_assets.json`` 的 details 对应
 STEPS = {
@@ -50,18 +53,29 @@ STEPS = {
     12: ("delete-asset-group-isolated", "delete", "DeleteAssetGroup：仅在临时素材组上验证"),
 }
 
+# 句柄族 lite 模板（asset_family=handle_rest，如 seedance-max）：素材面只有
+# 上传 + 查询两个动作，出片走统一格式 /v2 接口；无隔离删除步骤——句柄 7 天
+# 自过期、素材接口不计费，"跑完不留痕"由自过期兜底。
+STEPS_LITE = {
+    1: ("upload-asset", "asset", "UploadAsset：上传素材并返回 mva- 前缀句柄"),
+    2: ("get-asset-active", "asset", "GetAsset：轮询句柄至 Active 后核验属性"),
+    3: ("submit-video", "video", "以 asset://<handle_id> 提交视频生成"),
+    4: ("download-video", "video", "轮询出片并下载到本地"),
+}
+
 
 def _parse_args(argv=None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Token 平台素材库（10 个 Action）与视频生成冒烟测试")
+    ap = argparse.ArgumentParser(description="素材库/句柄族与视频生成冒烟测试（Ark Action 族 12 步、句柄族 4 步，按协议自动选模板）")
     ap.add_argument("--config", help="YAML 配置路径，默认 configs/asset-smoke/asset-smoke.yaml")
     ap.add_argument("--api-key", help="覆盖配置中的 API Key（也可用环境变量 SEEDANCE_API_KEY）")
     ap.add_argument("--base-url", help="覆盖配置中的服务根地址")
     ap.add_argument("--task-tag", help="覆盖任务标识（支持中文，用于产物目录名）")
     ap.add_argument("--model", help="覆盖视频生成模型")
     ap.add_argument("--protocol", choices=list(PROTOCOL_NAMES),
-                    help="接口协议：gateway=Token 网关门面（默认），ztuo=正拓智能原生 /api/v3，xinlingxi=新灵犀 LXRouter /api/v3/assets；"
+                    help="接口协议：gateway=Token 网关门面（默认），ztuo=正拓智能原生 /api/v3，xinlingxi=新灵犀 LXRouter /api/v3/assets，"
+                         "seedance-max / doubao-seedance-max=全能参考（句柄族 lite 模板，句柄路径 /v2/sd-max 或 /v2/db-sd-max）；"
                          "未显式给 base_url/model 时跟随协议取默认值")
-    ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材库 10 个 Action")
+    ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材面（Action 族 10 步 / 句柄族 2 步）")
     return ap.parse_args(argv)
 
 
@@ -98,6 +112,11 @@ def run_smoke(args: argparse.Namespace) -> int:
               "或设置环境变量 SEEDANCE_API_KEY，或传 --api-key。", file=sys.stderr)
         print(f"   当前读取的配置: {settings.config_path}", file=sys.stderr)
         return EXIT_CONFIG
+
+    # 步骤模板按素材协议族分流（注册表 asset_family 维度）：Ark Action 族走
+    # 完整 12 步，句柄族（仅上传+查询、无删除端点）走 lite 4 步。
+    if is_handle_family(settings.protocol):
+        return _run_smoke_handle(args, settings)
 
     settings.prepare_output_dir()
     logger = SmokeLogger(log_file=settings.log_path)
@@ -529,6 +548,276 @@ def run_smoke(args: argparse.Namespace) -> int:
                 "task_tag": settings.task_tag,
             },
             video=video_metrics or None,
+        )
+        reporter.generate_markdown_report(settings.report_path)
+
+        total = len(reporter.steps)
+        print("\n" + "=" * 85)
+        print(f"📊 冒烟测试执行完毕！ 步骤总数: {total} | 通过: {reporter.passed} | 失败: {reporter.failed}"
+              f" | 跳过: {reporter.skipped}")
+        print("=" * 85)
+        print(f"📁 产物归档目录:\n   {settings.output_dir.resolve()}")
+        print(f"📄 测试报告: {settings.report_path.name}")
+        print(f"📦 证据链: {settings.retained_assets_path.name}")
+        if settings.video_output_path.exists():
+            print(f"🎬 视频产物: {settings.video_output_path.name} "
+                  f"({round(settings.video_output_path.stat().st_size / 1024 / 1024, 2)} MB)")
+        print("=" * 85 + "\n")
+
+    return EXIT_FAILED if (reporter.failed or reporter.error) else EXIT_OK
+
+
+def _new_lite_step(reporter: SmokeReporter, no: int):
+    case_id, group, note = STEPS_LITE[no]
+    return reporter.new_step(no, note.split("：")[0], case_id=case_id, group=group, note=note)
+
+
+def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:
+    """句柄族（handle_rest）lite 冒烟：上传素材 → 轮询 Active → 句柄渲染 → 出片下载。
+
+    与 Ark Action 族 12 步的差异：素材面只有上传 + 查询两个动作（无组/列表/更新/
+    删除端点），故无隔离删除步骤——"跑完不留痕"由句柄 7 天自过期 + 素材接口不计费
+    兜底；失败不中止、skip_video、证据链格式与完整模板同一套。
+    """
+    settings.prepare_output_dir()
+    logger = SmokeLogger(log_file=settings.log_path)
+    reporter = SmokeReporter(task_tag=settings.task_tag, output_dir=settings.output_dir)
+    recorder = ExchangeRecorder()
+    reporter.recorder = recorder
+    reporter.retained_note = ("句柄族素材接口无删除端点：上述句柄 7 天自过期、素材接口不计费，"
+                              "未执行（也无法执行）删除。")
+    reporter.steps_section_title = "上传句柄 + Active 轮询 + 句柄渲染 + 出片下载"
+    job_id = _job_id()
+    reporter.effective_params = {
+        "job_id": job_id,
+        "base_url": settings.base_url,
+        "protocol": settings.protocol,
+        "task_tag": settings.task_tag,
+        "model": settings.video_model,
+        "duration_s": settings.video_duration,
+        "resolution": settings.video_resolution,
+        "ratio": settings.video_ratio,
+        "test_image_url": settings.test_image_url,
+        "skip_video": bool(args.skip_video),
+        "request_timeout_s": settings.request_timeout,
+        "asset_poll_timeout_s": settings.asset_poll_timeout,
+        "asset_poll_interval_s": settings.asset_poll_interval,
+        "video_poll_timeout_s": settings.video_poll_timeout,
+        "video_poll_interval_s": settings.video_poll_interval,
+    }
+    reporter.notes = [
+        "句柄族 lite 模板共 4 步：上传素材 → 轮询 Active → asset:// 句柄渲染 → 出片下载。",
+        "该协议素材接口无删除端点：句柄 7 天自过期、素材接口不计费，不执行隔离删除。",
+        "失败不中止：依赖失败步骤的后续步骤记 SKIP（注明前置原因）。",
+        "details[].request_id 为网关返回 ID；upstream_request_id 为上游透传 ID（无则为同一值）。",
+        "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",
+    ]
+
+    spec = get_protocol(settings.protocol) or {}
+    print("\n" + "=" * 85)
+    print("🚀 句柄族素材与视频生成冒烟测试（lite 4 步）")
+    print(f"📁 专属输出目录: {settings.output_dir}")
+    print(f"🏷️  任务标识: {settings.task_tag}")
+    print(f"🔌 接口协议: {settings.protocol}（asset_family=handle_rest）")
+    print(f"🌐 服务端点: {settings.base_url}")
+    print("=" * 85 + "\n")
+
+    handle_client = HandleClient(base_url=settings.base_url, api_key=settings.api_key,
+                                 timeout=settings.request_timeout, recorder=recorder,
+                                 endpoint=spec.get("handle_endpoint", "/v2/sd-max/assets"))
+    video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
+                               timeout=settings.request_timeout, recorder=recorder,
+                               protocol=settings.protocol)
+
+    retained_handle_id = None
+    video_task_id = None
+    video_metrics: Dict[str, Any] = {}
+
+    def _gate(step, ok: bool, reason: str) -> bool:
+        if ok:
+            return True
+        step.skip(reason)
+        _close_step(reporter, step)
+        logger.warn(f"⏭️ 步骤 {step.step_no} 跳过：{reason}")
+        return False
+
+    try:
+        # ========== 步骤 1：上传素材句柄 ==========
+
+        s1 = _new_lite_step(reporter, 1)
+        handle_name = f"smoke_handle_{settings.task_tag}_{int(time.time())}"[:60]
+        logger.step(f"[句柄 1/2] UploadAsset | URL: {settings.test_image_url} | 名称: {handle_name}")
+        try:
+            res1, req1 = handle_client.upload_asset(url=settings.test_image_url,
+                                                    asset_type="Image", name=handle_name)
+            retained_handle_id = res1.get("Id")
+            if not retained_handle_id or not retained_handle_id.startswith("mva-"):
+                raise AssertionError(f"返回句柄 Id 格式异常（应为 mva- 前缀）: {retained_handle_id}")
+            s1.finish(True, details=f"HandleId: {retained_handle_id} | Ref: {res1.get('Ref')}",
+                      request_id=req1)
+            s1.resources = {"handle_id": retained_handle_id, "ref": res1.get("Ref"),
+                            "name": handle_name, "asset_type": "Image",
+                            "source_url": settings.test_image_url,
+                            "initial_status": res1.get("Status")}
+            _close_step(reporter, s1)
+            reporter.retained["handle_id"] = retained_handle_id
+            reporter.retained["handle_ref"] = res1.get("Ref")
+            reporter.retained["handle_name"] = handle_name
+            reporter.retained["handle_source_url"] = settings.test_image_url
+            logger.success(f"UploadAsset 成功 | HandleId: {retained_handle_id} ({s1.duration}s)")
+        except Exception as e:
+            s1.finish(False, error_message=str(e))
+            _close_step(reporter, s1)
+            logger.error(f"UploadAsset 失败: {e}")
+
+        # ========== 步骤 2：轮询句柄至 Active 并核验属性 ==========
+
+        s2 = _new_lite_step(reporter, 2)
+        if _gate(s2, retained_handle_id, "前置 UploadAsset 失败，无法执行"):
+            logger.step(f"[句柄 2/2] GetAsset | Id: {retained_handle_id}")
+            try:
+                logger.step("等待素材异步处理就绪（轮询至 Status=Active）...")
+                handle_client.wait_for_active(
+                    handle_id=retained_handle_id,
+                    timeout=settings.asset_poll_timeout,
+                    interval=settings.asset_poll_interval,
+                    callback=lambda st, el: logger.wait(f"  --> 句柄状态: {st} (已耗时 {el}s)"))
+                res2, req2 = handle_client.get_asset(retained_handle_id)
+                if res2.get("Id") != retained_handle_id:
+                    raise AssertionError(f"句柄详情 Id 不匹配: {res2.get('Id')}")
+                if res2.get("Status") != "Active":
+                    raise AssertionError(f"句柄状态异常: {res2.get('Status')}")
+                if res2.get("AssetType") != "Image":
+                    raise AssertionError(f"素材类型不匹配: {res2.get('AssetType')}")
+                if not res2.get("URL"):
+                    raise AssertionError("素材源 URL 为空")
+                s2.finish(True, details=f"Status=Active, Type=Image, Ref={res2.get('Ref')}",
+                          request_id=req2)
+                s2.resources = {k: res2.get(k) for k in
+                                ("Id", "Ref", "Name", "AssetType", "Status", "URL")}
+                _close_step(reporter, s2)
+                reporter.retained["handle_status"] = res2.get("Status")
+                logger.success(f"GetAsset 成功 | 句柄已就绪 ({s2.duration}s)")
+            except Exception as e:
+                s2.finish(False, error_message=str(e))
+                _close_step(reporter, s2)
+                logger.error(f"GetAsset 失败（含轮询至 Active）: {e}")
+
+        # ========== 步骤 3/4：句柄渲染与出片下载 ==========
+
+        if args.skip_video:
+            for no in (3, 4):
+                step = _new_lite_step(reporter, no)
+                step.skip("按 --skip-video 跳过")
+                _close_step(reporter, step)
+            logger.warn("⏩ 指定 --skip-video，跳过视频生成与下载")
+        else:
+            sv = _new_lite_step(reporter, 3)
+            if _gate(sv, retained_handle_id, "前置 UploadAsset 失败，无法执行"):
+                submit_body = video_client.build_payload(
+                    model=settings.video_model, prompt=settings.video_prompt,
+                    asset_id=retained_handle_id, duration=settings.video_duration,
+                    resolution=settings.video_resolution, ratio=settings.video_ratio)
+                logger.step(f"[视频 1/2] 提交任务 | Model={settings.video_model} | 引用 asset://{retained_handle_id}")
+                try:
+                    sub_res, req_v = video_client.submit_video_generation(
+                        model=settings.video_model,
+                        prompt=settings.video_prompt,
+                        asset_id=retained_handle_id,
+                        duration=settings.video_duration,
+                        resolution=settings.video_resolution,
+                        ratio=settings.video_ratio)
+                    video_task_id = sub_res.get("task_id") or sub_res.get("id")
+                    if not video_task_id:
+                        raise AssertionError(f"提交视频未返回 task_id: {sub_res}")
+                    sv.finish(True, details=f"TaskId: {video_task_id} (已进入队列)", request_id=req_v)
+                    sv.resources = {"task_id": video_task_id, "handle_id": retained_handle_id,
+                                    "asset_uri": f"asset://{retained_handle_id}",
+                                    "request_payload": submit_body}
+                    _close_step(reporter, sv)
+                    reporter.retained["video_task_id"] = video_task_id
+                    logger.success(f"视频任务已提交入队 | TaskId: {video_task_id} ({sv.duration}s)")
+                except Exception as e:
+                    sv.finish(False, error_message=str(e))
+                    _close_step(reporter, sv)
+                    logger.error(f"视频任务提交失败: {e}")
+
+            dv = _new_lite_step(reporter, 4)
+            if _gate(dv, video_task_id, "前置视频提交失败，无法轮询"):
+                logger.step(f"[视频 2/2] 轮询渲染状态（最长等待 {settings.video_poll_timeout}s）...")
+                try:
+                    task_data, video_url, req_dv = video_client.wait_for_video_completed(
+                        task_id=video_task_id,
+                        timeout=settings.video_poll_timeout,
+                        interval=settings.video_poll_interval,
+                        callback=lambda st, prog, el: logger.wait(
+                            f"  --> 视频生成中: Status={st}, 进度={prog or '-'} (已等待 {el}s)"))
+                    logger.success(f"视频渲染完成 | URL: {video_url}")
+                    reporter.retained["video_url"] = video_url
+
+                    logger.step(f"下载视频到: {settings.video_output_path}")
+                    download_started = time.time()
+                    size = video_client.download_video(video_url, settings.video_output_path)
+                    download_s = round(time.time() - download_started, 2)
+                    if size <= 0:
+                        raise AssertionError("下载的视频文件大小为 0 字节")
+                    size_mb = round(size / 1024 / 1024, 2)
+                    sha256 = file_sha256(settings.video_output_path)
+                    dv.finish(True, details=f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}",
+                              request_id=req_dv)
+                    dv.resources = {"task_id": video_task_id, "handle_id": retained_handle_id,
+                                    "task_status": str(task_data.get("status", ""))}
+                    dv.videos = [{
+                        "sha256": sha256,
+                        "file": settings.video_output_path.name,
+                        "previewable": True,
+                        "format": settings.video_output_path.suffix.lstrip(".") or "mp4",
+                        "bytes": size,
+                    }]
+                    dv.saved_files = [settings.video_output_path.name]
+                    dv.speed = {"download_ms": round(download_s * 1000)}
+                    _close_step(reporter, dv)
+                    reporter.retained["local_video_path"] = str(settings.video_output_path)
+                    reporter.retained["video_size_mb"] = size_mb
+                    video_metrics = {
+                        "task_id": video_task_id,
+                        "status": str(task_data.get("status", "")),
+                        "url": video_url,
+                        "file": settings.video_output_path.name,
+                        "sha256": sha256,
+                        "bytes": size,
+                        "download_ms": round(download_s * 1000),
+                        "render_s": round(dv.duration - download_s, 2),
+                    }
+                    logger.success(f"视频下载成功 | {size_mb} MB ({dv.duration}s)")
+                except Exception as e:
+                    dv.finish(False, error_message=str(e))
+                    _close_step(reporter, dv)
+                    logger.error(f"视频轮询或下载失败: {e}")
+
+    except AssetApiError as e:
+        reporter.error = str(e)
+        logger.error(str(e))
+        return EXIT_FAILED
+    except Exception as e:
+        reporter.error = f"冒烟测试中断: {e}"
+        logger.error(reporter.error)
+        return EXIT_FAILED
+    finally:
+        reporter.finish()
+        reporter.save_retained_assets_json(
+            settings.retained_assets_path,
+            job_id=job_id,
+            target={
+                "base_url": settings.base_url,
+                "api_key_masked": _mask_key(settings.api_key),
+                "model": settings.video_model,
+                "protocol": "handle-rest-asset",
+                "api_protocol": settings.protocol,
+                "task_tag": settings.task_tag,
+            },
+            video=video_metrics or None,
+            methodology=METHODOLOGY_HANDLE,
         )
         reporter.generate_markdown_report(settings.report_path)
 

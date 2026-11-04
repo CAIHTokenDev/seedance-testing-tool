@@ -31,9 +31,10 @@ from .protocols import PROTOCOL_NAMES, get_protocol
 SUCCESS_STATUSES = ("SUCCESS", "COMPLETED", "SUCCEEDED")
 FAILED_STATUSES = ("FAILURE", "FAILED")
 # Ark 原生族（video_style=ark_native，正拓/新灵犀等）：顶层 content[] 提交、
-# 裸任务对象轮询。终态（小写）：succeeded 出片；failed/cancelled/expired 都应
-# 立即判失败，否则会被当成进行中空转到轮询超时。
-ARK_SUCCESS = "succeeded"
+# 裸任务对象轮询。终态（小写）：succeeded 出片（service-inference /v2 用
+# completed，同义）；failed/cancelled/expired 都应立即判失败，否则会被当成
+# 进行中空转到轮询超时。
+ARK_SUCCESS = ("succeeded", "completed")
 ARK_FAILED = ("failed", "cancelled", "expired")
 
 
@@ -118,7 +119,11 @@ class VideoClient(BaseClient):
                 action="SubmitVideoGeneration",
                 response_body=data,
             )
-        return data, req_id
+        # service-inference /v2 把任务对象包在 {"task": {...}} 壳里（ztuo/xinlingxi
+        # 为裸对象、gateway 壳无 task 键，均不受影响）；统一剥壳后 runner 按
+        # task_id / id 提取的既有逻辑不变。
+        task = data.get("task") if isinstance(data.get("task"), dict) else None
+        return task or data, req_id
 
     def get_video_generation_status(self, task_id: str) -> Tuple[Dict[str, Any], str]:
         resp = self.request("GET", self.status_template.format(task_id=task_id))
@@ -136,6 +141,8 @@ class VideoClient(BaseClient):
         req_id = self.extract_request_id(resp, data) or header_req_id
         # Ark 原生族（ztuo/xinlingxi）：裸任务对象没有 code 键（None 视为成功），
         # gateway 壳带 code=success/0/200；错误时 code 为业务错误码 + message。
+        # service-inference /v2 的任务对象包在 {"task": {...}} 壳里且无 code 键，
+        # 剥壳后再取状态（与提交侧同款，对既有三族无影响）。
         code = data.get("code") if isinstance(data, dict) else None
         if resp.status_code != 200 or code not in ("success", 0, 200, None):
             err_msg = (data.get("message") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
@@ -146,7 +153,10 @@ class VideoClient(BaseClient):
                 action="GetVideoGenerationStatus",
                 response_body=data,
             )
-        return data.get("data", data), req_id
+        node = data.get("data")
+        if not isinstance(node, dict):
+            node = data.get("task")
+        return node if isinstance(node, dict) else data, req_id
 
     def wait_for_video_completed(self, task_id: str, timeout: int = 600, interval: int = 10,
                                  callback=None) -> Tuple[Dict[str, Any], str, str]:
@@ -163,12 +173,21 @@ class VideoClient(BaseClient):
 
             if self.video_style == "ark_native":
                 verdict = status.lower()
-                if verdict == ARK_SUCCESS:
+                if verdict in ARK_SUCCESS:
+                    # 出片地址两处形态：官方族在 content.video_url（ztuo/xinlingxi、
+                    # /v2 的 metadata 里同款）；service-inference /v2 在顶层 outputs[]
+                    # 数组（限时签名直链），优先取它、回落 content。
+                    outputs = data.get("outputs")
                     content = data.get("content") if isinstance(data, dict) else None
-                    video_url = (content or {}).get("video_url") or (content or {}).get("original_video_url")
+                    video_url = None
+                    if isinstance(outputs, list):
+                        video_url = next((u for u in outputs
+                                          if isinstance(u, str) and u.startswith("http")), None)
+                    video_url = video_url or (content or {}).get("video_url") \
+                        or (content or {}).get("original_video_url")
                     if not video_url:
                         raise AssetApiError(
-                            message=f"视频任务状态为 {status}，但未找到 content.video_url: {data}",
+                            message=f"视频任务状态为 {status}，但未找到 outputs/content.video_url: {data}",
                             request_id=req_id,
                             action="GetVideoGenerationStatus",
                         )

@@ -1249,6 +1249,18 @@ class WanDashscopeProtocol(BaseT2VProtocol):
             )
 
 
+class SdMaxProtocol(WanProtocol):
+    """Seedance 全能参考 /v2 (seedance-max=dreamina 系 / doubao-seedance-max=doubao 系)
+    与万相统一格式完全同族（同 /v2 路径族、{"task":{...}} 壳、preparing/completed/
+    outputs[]、task.error——全部复用 WanProtocol），仅默认路径落 /v2；
+    preparing 态不在成功/失败集合里，自然归入 WAITING 继续轮询。
+    """
+
+    name = "seedance-max"
+    DEFAULT_SUBMIT_PATH = "/v2/video/generate"
+    DEFAULT_POLL_PATH = "/v2/video/tasks/{id}"
+
+
 # 协议注册表映射
 PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
     "standard_t2v": StandardT2VProtocol,
@@ -1264,6 +1276,8 @@ PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
     "qianfan": QianfanProtocol,
     "wan": WanProtocol,
     "wan-dashscope": WanDashscopeProtocol,
+    "seedance-max": SdMaxProtocol,
+    "doubao-seedance-max": SdMaxProtocol,
 }
 
 

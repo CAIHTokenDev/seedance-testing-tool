@@ -422,6 +422,166 @@ def main():
             except subprocess.TimeoutExpired:
                 proc_quirk.kill()
 
+        # ---- 12) seedance-max 句柄族 lite 模板：4 步（上传→Active→句柄渲染→出片）----
+        print("[seedance-max 句柄族]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        sdm_port = port + 5
+        proc_sdm = subprocess.Popen([sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(sdm_port)],
+                                    env=dict(os.environ, MOCK_MODE="asset-sdmax"),
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(sdm_port), "sdmax mock gateway not up"
+
+            def run_sdm(extra=(), protocol="seedance-max"):
+                return subprocess.run(
+                    [sys.executable, "-X", "utf8", "asset_smoke.py",
+                     "--config", str(cfg),
+                     "--base-url", f"http://127.0.0.1:{sdm_port}",
+                     "--api-key", KEY,
+                     "--protocol", protocol,
+                     "--task-tag", "离线自检"] + list(extra),
+                    capture_output=True, text=True, encoding="utf-8", timeout=180)
+
+            rs = run_sdm()
+            check("seedance-max lite 4 步 exit 0", rs.returncode == 0, rs.stdout[-1500:] + rs.stderr[-1500:])
+            run_dirs_ = latest_run_dir(tmp)
+            if run_dirs_:
+                retained_s = json.loads((run_dirs_ / "retained_assets.json").read_text(encoding="utf-8"))
+                by_ids_ = {d["case_id"]: d for d in retained_s["details"]}
+                check("lite details 4 条全 PASS",
+                      len(retained_s["details"]) == 4
+                      and all(d["verdict"] == "PASS" for d in retained_s["details"]),
+                      str({d["case_id"]: d["verdict"] for d in retained_s["details"]}))
+                check("lite 无删除步骤", all("delete" not in d["case_id"] for d in retained_s["details"]))
+                check("lite 方法版本 handle-rest-asset-v1",
+                      retained_s["job_meta"]["methodology_version"] == "handle-rest-asset-v1")
+                check("lite target.protocol=handle-rest-asset",
+                      retained_s["job_meta"]["target"]["protocol"] == "handle-rest-asset")
+                check("notes 提及句柄自过期", any("7 天自过期" in n for n in retained_s.get("notes", [])))
+                check("retained 有 mva- 句柄",
+                      str(retained_s["metrics"]["retained"].get("handle_id", "")).startswith("mva-"))
+                d1s = by_ids_.get("upload-asset", {})
+                check("上传走 /v2/sd-max/assets",
+                      d1s.get("request_url", "").endswith("/v2/sd-max/assets"),
+                      d1s.get("request_url", ""))
+                d2s = by_ids_.get("get-asset-active", {})
+                check("Active 轮询保留多次往返",
+                      d2s.get("verdict") == "PASS" and (d2s.get("exchange_count") or 0) >= 2,
+                      str(d2s.get("exchange_count")))
+                d3s = by_ids_.get("submit-video", {})
+                body3 = d3s.get("request_body", "")
+                check("渲染提交走 /v2/video/generate 且带 asset://mva- 句柄（无 metadata 包装）",
+                      d3s.get("request_url", "").endswith("/v2/video/generate")
+                      and "asset://mva-" in body3 and '"metadata"' not in body3,
+                      d3s.get("request_url", "") + " | " + body3[:200])
+                check("task 壳提交响应成功提取任务 ID",
+                      "TaskId: mvt-" in str(d3s.get("detail", "")), d3s.get("detail"))
+                d4s = by_ids_.get("download-video", {})
+                check("出片已下载且详情含 TaskId",
+                      d4s.get("verdict") == "PASS" and "TaskId: mvt-" in str(d4s.get("detail", ""))
+                      and (run_dirs_ / "generated_video.mp4").exists())
+                audit_s = json.loads(subprocess.run(
+                    [sys.executable, "-X", "utf8", "-c",
+                     f"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:{sdm_port}/__audit').read().decode())"],
+                    capture_output=True, text=True, encoding="utf-8").stdout)
+                check("lite 跨域媒体未被塞 Authorization",
+                      audit_s["media_auth"] and all(h == "" for h in audit_s["media_auth"]),
+                      str(audit_s["media_auth"]))
+                check("mock 句柄最终 Active",
+                      any(h.get("Status") == "Active" for h in audit_s.get("handles", {}).values()),
+                      str(audit_s.get("handles")))
+
+            # skip_video：句柄 2 步 PASS + 出片 2 步 SKIP
+            shutil.rmtree(tmp / "out", ignore_errors=True)
+            rs2 = run_sdm(("--skip-video",))
+            check("lite skip_video exit 0", rs2.returncode == 0, rs2.stdout[-1200:] + rs2.stderr[-1200:])
+            run_dir_s2 = latest_run_dir(tmp)
+            if run_dir_s2:
+                retained_s2 = json.loads((run_dir_s2 / "retained_assets.json").read_text(encoding="utf-8"))
+                counts_s2 = retained_s2["metrics"]["verdict_counts"]
+                check("lite skip_video 2 PASS + 2 SKIP",
+                      counts_s2.get("PASS") == 2 and counts_s2.get("SKIP") == 2
+                      and counts_s2.get("FAIL") == 0, str(counts_s2))
+                check("lite skip_video 无 mp4", not (run_dir_s2 / "generated_video.mp4").exists())
+
+            # doubao-seedance-max：与 seedance-max 完全同族，仅句柄路径多 db 前缀、模型不同
+            shutil.rmtree(tmp / "out", ignore_errors=True)
+            rs3 = run_sdm(protocol="doubao-seedance-max")
+            check("doubao-seedance-max lite 4 步 exit 0",
+                  rs3.returncode == 0, rs3.stdout[-1500:] + rs3.stderr[-1500:])
+            run_dir_s3 = latest_run_dir(tmp)
+            if run_dir_s3:
+                retained_s3 = json.loads((run_dir_s3 / "retained_assets.json").read_text(encoding="utf-8"))
+                by_id_s3 = {d["case_id"]: d for d in retained_s3["details"]}
+                check("doubao-seedance-max 4 条全 PASS",
+                      len(retained_s3["details"]) == 4
+                      and all(d["verdict"] == "PASS" for d in retained_s3["details"]),
+                      str({d["case_id"]: d["verdict"] for d in retained_s3["details"]}))
+                d1s3 = by_id_s3.get("upload-asset", {})
+                check("doubao 句柄走 /v2/db-sd-max/assets",
+                      d1s3.get("request_url", "").endswith("/v2/db-sd-max/assets"),
+                      d1s3.get("request_url", ""))
+                d3s3 = by_id_s3.get("submit-video", {})
+                check("doubao 渲染提交与 dreamina 同路径 /v2/video/generate",
+                      d3s3.get("request_url", "").endswith("/v2/video/generate")
+                      and "asset://mva-" in d3s3.get("request_body", ""),
+                      d3s3.get("request_url", ""))
+                check("doubao-seedance-max 出片已下载",
+                      by_id_s3.get("download-video", {}).get("verdict") == "PASS"
+                      and (run_dir_s3 / "generated_video.mp4").exists())
+        finally:
+            proc_sdm.terminate()
+            try:
+                proc_sdm.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_sdm.kill()
+
+        # ---- 13) 句柄上传失败：失败不中止，后续三步 SKIP ----
+        print("[句柄上传失败]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        sdmf_port = port + 6
+        proc_sdmf = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(sdmf_port)],
+            env=dict(os.environ, MOCK_MODE="asset-sdmax", ASSET_MOCK_FAIL_UPLOAD="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(sdmf_port), "sdmax fail mock gateway not up"
+            rsf = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{sdmf_port}",
+                 "--api-key", KEY,
+                 "--protocol", "seedance-max",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("上传失败 exit 1", rsf.returncode == 1, rsf.stdout[-1200:] + rsf.stderr[-1200:])
+            run_dirf = latest_run_dir(tmp)
+            if run_dirf:
+                retained_f2 = json.loads((run_dirf / "retained_assets.json").read_text(encoding="utf-8"))
+                by_idf = {d["case_id"]: d for d in retained_f2["details"]}
+                check("上传步 FAIL（含渠道 message）",
+                      by_idf.get("upload-asset", {}).get("verdict") == "FAIL"
+                      and "Failed to download media" in str(by_idf.get("upload-asset", {}).get("error", "")),
+                      str(by_idf.get("upload-asset", {}).get("error")))
+                check("2~4 步 SKIP 注明前置原因",
+                      all(by_idf.get(x, {}).get("verdict") == "SKIP"
+                          for x in ("get-asset-active", "submit-video", "download-video"))
+                      and all("前置 UploadAsset 失败" in str(by_idf.get(x, {}).get("detail", ""))
+                              for x in ("get-asset-active", "submit-video"))
+                      and "前置视频提交失败" in str(by_idf.get("download-video", {}).get("detail", "")),
+                      str({d["case_id"]: (d["verdict"], d.get("detail")) for d in retained_f2["details"]}))
+                counts_f2 = retained_f2["metrics"]["verdict_counts"]
+                check("计数 PASS=0 FAIL=1 SKIP=3",
+                      counts_f2.get("PASS") == 0 and counts_f2.get("FAIL") == 1
+                      and counts_f2.get("SKIP") == 3, str(counts_f2))
+                check("顶层 verdict=fail", retained_f2.get("verdict") == "fail")
+        finally:
+            proc_sdmf.terminate()
+            try:
+                proc_sdmf.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_sdmf.kill()
+
         # ---- 9) 非法协议名：CLI choices 拦下（exit 2） ----
         print("[非法协议]")
         rb = subprocess.run(

@@ -65,13 +65,13 @@ def build_parser() -> argparse.ArgumentParser:
     # 快捷覆盖参数
     parser.add_argument(
         "--type",
-        choices=["video_generation", "chat", "t2v", "vlm", "ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "wan", "wan-dashscope"],
+        choices=["video_generation", "chat", "t2v", "vlm", "ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "wan", "wan-dashscope", "seedance-max", "doubao-seedance-max"],
         help="接口类型或协议别名"
     )
     parser.add_argument(
         "--protocol",
-        choices=["standard_t2v", "ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "wan", "wan-dashscope"],
-        help="指定文生视频协议适配器 (如 ark, ark-lytokens, openai_video, minimax, qianfan, wan, wan-dashscope)"
+        choices=["standard_t2v", "ark", "ark-lytokens", "openai_video", "minimax", "qianfan", "wan", "wan-dashscope", "seedance-max", "doubao-seedance-max"],
+        help="指定文生视频协议适配器 (如 ark, ark-lytokens, openai_video, minimax, qianfan, wan, wan-dashscope, seedance-max)"
     )
     parser.add_argument("--verify-billing", action="store_true", help="开启基于 Seedance 官方标准帧算力模型的 Token 计费审计")
     parser.add_argument("--download-video", action="store_true", help="任务完成后主动下载视频二进制流 (带跨域安全剥离)")

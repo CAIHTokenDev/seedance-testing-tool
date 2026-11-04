@@ -1,4 +1,6 @@
-"""素材库冒烟入口：10 个素材库 Action + asset:// 视频生成（12 步）。
+"""素材冒烟入口：Ark Action 族 12 步（组/素材 CRUD + asset:// 出片 + 隔离删除）、
+句柄族协议（asset_family=handle_rest，如 seedance-max）4 步 lite（上传 → Active →
+句柄渲染 → 出片，无删除端点、句柄自过期）；步骤模板按协议自动选择。
 
 与 ``newapi_smoke.py``（文生视频协议冒烟）并列，互不影响：
 

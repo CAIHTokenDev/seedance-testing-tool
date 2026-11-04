@@ -36,8 +36,10 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
-ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi")  # 素材库冒烟的三套协议 mock，共享内存素材库
+ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax")  # 素材冒烟各协议 mock，共享审计
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
+# 句柄族（asset-sdmax）失败注入：前 N 次 UploadAsset 返回 400（模拟素材拉取失败）
+_FAIL_UPLOAD_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_UPLOAD", "0"))
 # 渠道怪癖注入（回归 runner 的容错分支）：
 #   ASSET_MOCK_DEDUP_CREATE_URL=1 — CreateAsset 对同组同 URL 幂等去重（LXRouter 实测行为），
 #                                   直接返回已存在素材的 Id/Status
@@ -55,6 +57,21 @@ ASSETS = {}             # asset-id -> {...}
 ASSET_DELETED = set()
 ASSET_SEQ = {"group": 0, "asset": 0, "task": 0, "req": 0}
 MEDIA_AUTH_HEADERS = []  # 媒体请求里出现过的 Authorization，供跨域断言
+
+# asset-sdmax 模式：内存句柄库（{success, data} 信封族，无删除端点）
+HANDLES = {}            # mva-id -> {...}
+
+
+def _handle_ok(data):
+    return {"success": True, "data": data}
+
+
+def _handle_error(message, status=400):
+    return status, {
+        "success": False,
+        "message": message,
+        "request_id": f"req-sdmax-{ASSET_SEQ['req']:04d}",
+    }
 
 
 
@@ -256,6 +273,39 @@ class H(BaseHTTPRequestHandler):
             else:
                 status = "running" if t["polls"] == 1 else "queued"
                 self._send(200, json.dumps({"id": tid, "task_id": tid, "status": status}).encode())
+        elif MODE == "asset-sdmax" and (p.startswith("/v2/sd-max/assets/") or p.startswith("/v2/db-sd-max/assets/")):
+            # 句柄族查询：首次 Processing、之后转 Active（覆盖轮询分支）；
+            # {"success": true, "data": {...}} 信封。dreamina 与 doubao 两协议句柄
+            # 路径同构（/v2/sd-max/assets 与 /v2/db-sd-max/assets），mock 双路径兼容
+            hid = p.rsplit("/", 1)[-1]
+            h = HANDLES.get(hid)
+            if h is None:
+                status_code, data = _handle_error(f"handle {hid} not found", 400)
+                self._send(status_code, json.dumps(data).encode())
+                return
+            h["_polls"] = h.get("_polls", 0) + 1
+            if h["_polls"] >= 2:
+                h["Status"] = "Active"
+            self._send(200, json.dumps(_handle_ok({k: v for k, v in h.items() if not k.startswith("_")})).encode())
+        elif p.startswith("/v2/video/tasks/") and MODE == "asset-sdmax":
+            # /v2 统一格式：任务对象包在 {"task": {...}} 壳里；preparing→processing→completed
+            # （句柄预上传也保留 preparing 轮询分支，覆盖客户端的进行中状态处理）；
+            # 出片在 outputs[] 数组，故意指向 localhost（与 127.0.0.1 不同源，验证下载不带 Bearer）
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid, {})
+            t["polls"] = t.get("polls", 0) + 1
+            if t["polls"] >= 3:
+                self._send(200, json.dumps({
+                    "task": {
+                        "id": tid, "status": "completed",
+                        "outputs": [f"http://localhost:{self.server.server_port}/media.mp4"],
+                        "error": None,
+                        "usage": {"completion_tokens": 40000, "total_tokens": 40000},
+                    },
+                }).encode())
+            else:
+                status = "processing" if t["polls"] == 2 else "preparing"
+                self._send(200, json.dumps({"task": {"id": tid, "status": status}}).encode())
         elif p.startswith("/api/v3/contents/generations/tasks/"):
             tid = p.rsplit("/", 1)[-1]
             t = TASKS.get(tid, {})
@@ -363,6 +413,8 @@ class H(BaseHTTPRequestHandler):
                 "assets": {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
                            for k, v in ASSETS.items()},
                 "deleted": sorted(ASSET_DELETED),
+                "handles": {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
+                            for k, v in HANDLES.items()},
             }, ensure_ascii=False).encode())
         elif p.startswith("/dur") and MODE == "suffix":
             # /dur{秒}.mp4：按任务记录的后缀时长出片（无后缀任务为 /dur5.mp4）
@@ -437,6 +489,63 @@ class H(BaseHTTPRequestHandler):
             self._send(200, json.dumps({
                 "id": tid, "task_id": tid, "object": "video", "model": body.get("model", ""),
                 "status": "queued", "progress": 0,
+            }).encode())
+        elif MODE == "asset-sdmax" and p in ("/v2/sd-max/assets", "/v2/db-sd-max/assets"):
+            # 句柄族上传：URL 须公网 http(s)，AssetType 枚举校验；失败注入模拟素材拉取
+            # 失败。双路径兼容：/v2/sd-max/assets（dreamina）与 /v2/db-sd-max/assets（doubao）
+            global _FAIL_UPLOAD_LEFT
+            body = json.loads(raw or b"{}")
+            url_ = body.get("URL")
+            atype = body.get("AssetType")
+            if not isinstance(url_, str) or not url_.startswith(("http://", "https://")) \
+                    or atype not in ("Image", "Video", "Audio"):
+                status_code, data = _handle_error("invalid URL or AssetType", 400)
+                self._send(status_code, json.dumps(data).encode())
+                return
+            if _FAIL_UPLOAD_LEFT > 0:
+                _FAIL_UPLOAD_LEFT -= 1
+                status_code, data = _handle_error("Failed to download media from the provided URL", 400)
+                self._send(status_code, json.dumps(data).encode())
+                return
+            ASSET_SEQ["asset"] += 1
+            hid = f"mva-{ASSET_SEQ['asset']:04d}"
+            HANDLES[hid] = {
+                "Id": hid,
+                "Ref": f"asset://{hid}",
+                "Status": "Processing",
+                "AssetType": atype,
+                "Name": body.get("Name") or None,
+                "Model": None,
+                "URL": url_,
+                "Error": None,
+            }
+            self._send(200, json.dumps(_handle_ok(dict(HANDLES[hid]))).encode())
+        elif p == "/v2/video/generate" and MODE == "asset-sdmax":
+            # /v2 统一格式提交：content[]（text 必填 + asset:// 句柄引用），
+            # 响应任务对象包在 {"task": {...}} 壳里；句柄引用不合法直接 400
+            body = json.loads(raw or b"{}")
+            content = body.get("content") or []
+            text_ok = any(isinstance(i, dict) and i.get("type") == "text" and i.get("text") for i in content)
+            ref = ""
+            for item in content:
+                url = ((item or {}).get("image_url") or {}).get("url", "")
+                if isinstance(url, str) and url.startswith("asset://"):
+                    ref = url[len("asset://"):]
+            if not text_ok or not ref or ref not in HANDLES:
+                self._send(400, json.dumps({
+                    "error": {"message": f"invalid content or handle reference: {ref or '(none)'}",
+                              "type": "invalid_request_error"},
+                    "request_id": f"req-sdmax-{ASSET_SEQ['req']:04d}",
+                }).encode())
+                return
+            ASSET_SEQ["task"] += 1
+            tid = f"mvt-{ASSET_SEQ['task']:04d}"
+            TASKS[tid] = {"handle_ref": ref}
+            self._send(200, json.dumps({
+                "task": {
+                    "id": tid, "status": "pending", "model": body.get("model", ""),
+                    "duration_seconds": body.get("duration", 5), "outputs": [], "error": None,
+                },
             }).encode())
         elif p.startswith("/api/v3/") and MODE == "asset-ztuo" and "Action=" in p:
             # ztuo 原生素材库：与 gateway 同一 Action 信封，只有路径不同

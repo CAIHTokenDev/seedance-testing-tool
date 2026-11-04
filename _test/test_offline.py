@@ -904,6 +904,64 @@ def test_wan_unit():
     dpi = dp.parse_poll_response({"output": {"task_id": "ds-2", "task_status": "RUNNING"}}, 200)
     check("压测 dashscope RUNNING→WAITING", dpi.state == "WAITING")
 
+    # --- seedance-max / doubao-seedance-max（Seedance 全能参考 /v2，与 wan 同族）---
+    from seedance_tester.client import SdMaxClient
+    t_sd = Target(channel="sd", base_url="https://model.service-inference.ai",
+                  model="dreamina-seedance-2-0-fast-260128-max", api=ApiConf(type="seedance-max"))
+    c_sd = make_client(t_sd)
+    check("make_client 分发 SdMaxClient (seedance-max)", isinstance(c_sd, SdMaxClient))
+    check("seedance-max 默认提交 URL /v2",
+          c_sd.submit_url() == "https://model.service-inference.ai/v2/video/generate")
+    check("seedance-max 默认查询路径 /v2", c_sd.query_path == "/v2/video/tasks/{id}")
+    t_db = Target(channel="db", base_url="https://model.service-inference.ai",
+                  model="doubao-seedance-2-0-fast-260128-max", api=ApiConf(type="doubao-seedance-max"))
+    check("make_client 分发 SdMaxClient (doubao-seedance-max)", isinstance(make_client(t_db), SdMaxClient))
+    t_sp = Target(channel="sp", base_url="https://model.service-inference.ai", model="m",
+                  api=ApiConf(type="seedance-max", submit_path="/v9/video/generate"))
+    check("seedance-max 显式路径覆盖仍生效", make_client(t_sp).submit_url().endswith("/v9/video/generate"))
+
+    # preparing 归进行中（wait_for_video 的成功/失败集合都不含它，继续轮询）
+    c_sd.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "task": {"id": "mvt-p", "status": "preparing"}}))
+    res_p = c_sd.poll("mvt-p")
+    check("seedance-max preparing 归进行中", res_p["status"] == "preparing")
+    check("preparing 不在成功/失败终态集合",
+          res_p["status"] not in ("succeeded", "success", "completed", "done", "finished",
+                                  "failed", "error", "cancelled", "canceled", "expired"))
+    # completed 从 outputs[] 取片 + usage 从 task.usage 提取（计费审计的输入）
+    c_sd.session.get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "task": {"id": "mvt-p", "status": "completed", "outputs": ["https://o/v.mp4"],
+                 "usage": {"completion_tokens": 40000, "total_tokens": 40000}}}))
+    res_c = c_sd.poll("mvt-p")
+    check("seedance-max completed→outputs 取片", res_c["video_url"] == "https://o/v.mp4")
+    check("seedance-max usage 从 task.usage 提取", res_c["usage"].get("completion_tokens") == 40000)
+    # 失败详情：task.error 字符串（复用 wan 的嵌套提取）
+    check("seedance-max 失败详情提取", _failure_detail(
+        {"raw": {"task": {"status": "failed", "error": "Reference material @Image1 could not be prepared"}}}
+    ) == "Reference material @Image1 could not be prepared")
+
+    # 压测注册表：两协议名同分发 SdMaxProtocol、/v2 默认路径
+    sp2 = get_t2v_protocol("doubao-seedance-max")
+    check("压测 doubao-seedance-max 分发同族协议", type(sp2).__name__ == "SdMaxProtocol")
+    sspec = sp2.build_submit_request("https://model.service-inference.ai",
+                                     "doubao-seedance-2-0-fast-260128-max", "p",
+                                     {"resolution": "480p", "duration": 4}, "sk", {})
+    check("压测 seedance-max 提交 URL /v2",
+          sspec.url == "https://model.service-inference.ai/v2/video/generate")
+    check("压测 seedance-max 报文与 wan 同族（content 数组无后缀）",
+          sspec.json_data["content"] == [{"type": "text", "text": "p"}]
+          and sspec.json_data["resolution"] == "480p")
+    spq = sp2.build_poll_request("https://model.service-inference.ai", "mvt-z", "sk", {})
+    check("压测 seedance-max 轮询 URL /v2", spq.url.endswith("/v2/video/tasks/mvt-z"))
+    spr = sp2.parse_poll_response({"task": {"id": "mvt-z", "status": "preparing"}}, 200)
+    check("压测 seedance-max preparing→WAITING", spr.state == "WAITING")
+    spc = sp2.parse_poll_response({"task": {"id": "mvt-z", "status": "completed",
+                                            "outputs": ["https://o/z.mp4"],
+                                            "usage": {"completion_tokens": 40000}}}, 200)
+    check("压测 seedance-max completed→SUCCESS 带 usage",
+          spc.state == "SUCCESS" and spc.video_url == "https://o/z.mp4"
+          and spc.usage.get("completion_tokens") == 40000)
+
 
 def test_minimax_gateway(port):
     print(f"[minimax client :{port}]")

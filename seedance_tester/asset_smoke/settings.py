@@ -36,14 +36,14 @@ PLACEHOLDER_KEY = "sk-your-token-here"
 def normalize_base_url(url: str) -> str:
     """规整成不带版本段的服务根地址。
 
-    素材接口是 ``{root}/openapi/v1/asset-api``（gateway）、``{root}/api/v3/``（ztuo）
-    或 ``{root}/api/v3/assets``（xinlingxi），
-    视频是 ``{root}/v1/video/generations`` / ``{root}/api/v3/contents/generations/tasks``。
-    用户按文档习惯填 ``https://www.ztuo.com/api/v3`` 时，直接拼接会重复版本段，
-    这里统一剥掉末尾的版本路径。
+    素材接口是 ``{root}/openapi/v1/asset-api``（gateway）、``{root}/api/v3/``（ztuo）、
+    ``{root}/api/v3/assets``（xinlingxi）或 ``{root}/v2/sd-max/assets``（seedance-max），
+    视频是 ``{root}/v1/video/generations`` / ``{root}/api/v3/contents/generations/tasks``
+    / ``{root}/v2/video/generate``。用户按文档习惯填 ``https://www.ztuo.com/api/v3`` 时，
+    直接拼接会重复版本段，这里统一剥掉末尾的版本路径。
     """
     b = (url or DEFAULT_BASE_URLS[DEFAULT_PROTOCOL]).strip().rstrip("/")
-    for suffix in ("/api/v3/assets", "/api/v3", "/v1"):
+    for suffix in ("/api/v3/assets", "/api/v3", "/v1", "/v2"):
         if b.endswith(suffix):
             b = b[: -len(suffix)]
             break

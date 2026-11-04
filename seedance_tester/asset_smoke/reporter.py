@@ -134,6 +134,9 @@ class SmokeReporter:
         self.retained: Dict[str, Any] = {}
         self.effective_params: Dict[str, Any] = {}
         self.notes: List[str] = []
+        # 报告文案随步骤模板切换（ark_action 12 步 / handle_rest 4 步语义不同）
+        self.retained_note = "上述线上素材组与素材均在平台素材库中永久保留，未执行删除，可随时在控制台复查。"
+        self.steps_section_title = "10 个 Action + 视频生成 + 2 个隔离删除"
         self.start_time = datetime.now()
         self.finished_time: Optional[datetime] = None
         self.error: Optional[str] = None
@@ -192,7 +195,8 @@ class SmokeReporter:
 
     def save_retained_assets_json(self, path: Path, *, job_id: str,
                                   target: Dict[str, Any],
-                                  video: Optional[Dict[str, Any]] = None) -> None:
+                                  video: Optional[Dict[str, Any]] = None,
+                                  methodology: str = "asset-library-action-v1") -> None:
         """写出完整证据链 JSON（英文键）。"""
         self._write_step_artifacts()
         finished = self.finished_time or datetime.now()
@@ -220,7 +224,7 @@ class SmokeReporter:
             "job_meta": {
                 "job_id": job_id,
                 "category": "asset-smoke",
-                "methodology_version": "asset-library-action-v1",
+                "methodology_version": methodology,
                 "task_tag": self.task_tag,
                 "created_at": self.start_time.isoformat(),
                 "started_at": self.start_time.isoformat(),
@@ -252,9 +256,9 @@ class SmokeReporter:
         md.append("|---|---|---|")
         for k, v in self.retained.items():
             md.append(f"| `{k}` | `{v}` | 线上保留或本地已落盘 |")
-        md.append("\n> **注意**：上述线上素材组与素材均在平台素材库中永久保留，未执行删除，可随时在控制台复查。\n")
+        md.append(f"\n> **注意**：{self.retained_note}\n")
 
-        md.append("## 2. 步骤执行明细（10 个 Action + 视频生成 + 2 个隔离删除）\n")
+        md.append(f"## 2. 步骤执行明细（{self.steps_section_title}）\n")
         md.append("| 步骤 | 测试项目 | Action 名称 | 结果 | 耗时(s) | RequestId / 详情 |")
         md.append("|---|---|---|---|---|---|")
         for s in self.steps:

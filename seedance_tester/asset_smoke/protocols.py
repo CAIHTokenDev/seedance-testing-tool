@@ -8,16 +8,25 @@
 每个条目的维度（其余键固定为 ``base_url`` / ``video_model`` 两个默认值，
 用户显式配置仍可覆盖）：
 
-  asset_action_endpoint — 素材 Action 统一入口路径，``POST {base}<path>?Action=<Action>&Version=``；
-                          三套协议的 Action 信封同族（PascalCase + Result/ResponseMetadata）
-  asset_list_style      — 列表类 Action 的过滤字段形态：
+  asset_family         — 素材面协议族，决定冒烟步骤模板（runner 分流）：
+                           ark_action   — Ark Action 信封族（PascalCase + Result/
+                                          ResponseMetadata），12 步完整模板：
+                                          组/素材 CRUD + asset:// 出片 + 隔离删除
+                           handle_rest  — REST 句柄族（{success, data} 信封，只有
+                                          上传+查询两个动作、无删除端点），4 步
+                                          lite 模板：上传 → Active → 句柄渲染 → 出片
+  asset_action_endpoint — （仅 ark_action）素材 Action 统一入口路径，
+                          ``POST {base}<path>?Action=<Action>&Version=``
+  handle_endpoint       — （仅 handle_rest）句柄统一路径，
+                          ``POST {base}<path>`` 上传 / ``GET {base}<path>/{id}`` 查询
+  asset_list_style      — （仅 ark_action）列表类 Action 的过滤字段形态：
                             filter_wrapped — 过滤字段包在 ``body["Filter"]``（caih / ztuo），
                                              另支持 SortBy/SortOrder
                             top_level      — 过滤字段在 body 顶层、无 Filter 包装（LXRouter）；
                                              规范未定义的 Statuses/SortBy 一律不传
   video_style           — 视频生成报文族（决定提交体与轮询解析，见 video_client）：
                             ark_native    — 顶层 content[] 提交、裸任务对象轮询
-                                            （小写状态 6 态，content.video_url，官方同族）
+                                            （小写状态，content.video_url，官方同族）
                             gateway_shell — metadata 包装提交、{code, data:{status(大写), result_url}}
                                             壳轮询（caih 网关门面）
   video_submit_endpoint / video_status_endpoint — 视频提交与查单路径（{task_id} 占位）
@@ -29,6 +38,7 @@ from typing import Any, Dict, Optional
 PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "gateway": {
         # token.caih 网关门面（one-api 系）：素材换门面路径，视频为 OpenAI 皮 + Ark 里子
+        "asset_family": "ark_action",
         "asset_action_endpoint": "/openapi/v1/asset-api",
         "asset_list_style": "filter_wrapped",
         "video_style": "gateway_shell",
@@ -39,6 +49,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "ztuo": {
         # 正拓智能原生（www.ztuo.com）：官方 Ark 骨架，素材 Action 挂在 /api/v3/ 根路径
+        "asset_family": "ark_action",
         "asset_action_endpoint": "/api/v3/",
         "asset_list_style": "filter_wrapped",
         "video_style": "ark_native",
@@ -50,6 +61,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "xinlingxi": {
         # 新灵犀 LXRouter（lxrouter.xinlx.com）：视频与 ztuo 完全同形；
         # 差异在素材路径（多 assets 后缀）与列表过滤字段在顶层（无 Filter 包装）
+        "asset_family": "ark_action",
         "asset_action_endpoint": "/api/v3/assets",
         "asset_list_style": "top_level",
         "video_style": "ark_native",
@@ -57,6 +69,33 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
         "base_url": "https://lxrouter.xinlx.com",
         "video_model": "seedance-2.0",
+    },
+    "seedance-max": {
+        # dreamina Seedance 全能参考（model.service-inference.ai）：素材为 REST 句柄族
+        # （POST /v2/sd-max/assets 上传拿 mva- 句柄、GET 同路径/{id} 轮询 Active；
+        # {success, data} 信封，无组/列表/更新/删除端点——句柄 7 天自过期、素材接口
+        # 不计费，故 lite 模板无隔离删除步骤）。视频为 /v2 统一格式：报文与官方同族
+        # 但任务对象包在 {"task": {...}} 壳里，多 preparing 态（素材上传中），
+        # 出片在 task.outputs[] 数组。
+        "asset_family": "handle_rest",
+        "handle_endpoint": "/v2/sd-max/assets",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/v2/video/generate",
+        "video_status_endpoint": "/v2/video/tasks/{task_id}",
+        "base_url": "https://model.service-inference.ai",
+        "video_model": "dreamina-seedance-2-0-fast-260128-max",
+    },
+    "doubao-seedance-max": {
+        # doubao Seedance 全能参考：与 seedance-max 完全同族（同一 /v2 统一格式视频
+        # 接口、同样的句柄语义与信封），仅两处不同——素材句柄路径多 db 前缀、
+        # 模型为 doubao-seedance-*-max 系。
+        "asset_family": "handle_rest",
+        "handle_endpoint": "/v2/db-sd-max/assets",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/v2/video/generate",
+        "video_status_endpoint": "/v2/video/tasks/{task_id}",
+        "base_url": "https://model.service-inference.ai",
+        "video_model": "doubao-seedance-2-0-fast-260128-max",
     },
     # 新增协议照此格式追加；乖协议无需改任何客户端代码。
 }
@@ -76,3 +115,9 @@ def get_protocol(name: str) -> Optional[Dict[str, Any]]:
     if not name:
         return PROTOCOL_REGISTRY[DEFAULT_PROTOCOL]
     return PROTOCOL_REGISTRY.get(name)
+
+
+def is_handle_family(name: str) -> bool:
+    """协议的素材面是否句柄族（决定冒烟步骤模板与平台冻结清单）。"""
+    spec = get_protocol(name) or {}
+    return spec.get("asset_family") == "handle_rest"
