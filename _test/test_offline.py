@@ -250,6 +250,27 @@ def test_ark_lytokens_body_fields():
     check("不发 fps 仍按 24fps 评分，20fps 仍扣分", full["score"] == 100 and low["score"] < 100)
 
 
+def test_hailuo_openai_body():
+    """Hailuo-2.3 经统一视频端点（openai_video）：纯净提示词、时长钳 6/10 两档、
+    分辨率映射 768p/1080p、无 size/fps/aspect_ratio 字段（实测 token.caih
+    2026-11-05：上游严格校验，duration 5s 直接被拒）。"""
+    from seedance_tester.config import Target, ApiConf
+    from seedance_tester.client import make_client
+    t_h = Target(channel="h", base_url="https://token.caih.com", model="MiniMax-Hailuo-2.3",
+                 api=ApiConf(type="openai_video"))
+    c_h = make_client(t_h)
+    body_h = c_h._build_body("测试画面", {"resolution": "720p", "duration_s": 5, "fps": 24})
+    check("Hailuo(openai_video) 纯净提示词无 Ark 后缀", body_h["prompt"] == "测试画面")
+    check("Hailuo(openai_video) 720p → 768p", body_h["resolution"] == "768p")
+    check("Hailuo(openai_video) 5s 钳到 6s", body_h["duration"] == 6)
+    check("Hailuo(openai_video) 无 size/fps/aspect_ratio 字段",
+          "size" not in body_h and "fps" not in body_h and "aspect_ratio" not in body_h)
+    check("Hailuo(openai_video) 15s 取 10s 档",
+          c_h._build_body("p", {"duration_s": 15})["duration"] == 10)
+    check("Hailuo(openai_video) 1080p 请求映射 1080p",
+          c_h._build_body("p", {"resolution": "1080p"})["resolution"] == "1080p")
+
+
 def test_openai_body_fields():
     """OpenAI 视频报文双保险：JSON 显式字段 + prompt 文本后缀（token.caih 只认后缀）。"""
     print("[openai body fields]")
@@ -757,6 +778,44 @@ def test_minimax_unit():
     check("poll 提取 video_url", res["video_url"] == "https://cdn.example.com/out.mp4")
     check("poll 从 task.usage 提取 token 用量", res["usage"].get("completion_tokens") == 108000)
 
+    # Hailuo-2.3（海螺）适配：小写两档分辨率 + 时长 6~10 + 两段式 file_id 换链
+    # （实测 2026-11-05 网关 /minimax 前缀：完成态只回 file_id，需 files/retrieve
+    #   换 OSS 直链；retrieve 要求 file_id 与外部任务号同时携带）
+    t_hl = Target(channel="hl", base_url="http://10.96.136.250/minimax", model="MiniMax-Hailuo-2.3",
+                  api=ApiConf(type="minimax"))
+    c_hl = make_client(t_hl)
+    check("make_client 分发 MiniMaxClient (Hailuo)", isinstance(c_hl, MiniMaxClient))
+    check("Hailuo 提交 URL 带 /minimax 前缀",
+          c_hl.submit_url() == "http://10.96.136.250/minimax/v2/video_generation")
+    check("Hailuo 720p → 768p（官方小写枚举）",
+          c_hl._build_body("p", {"resolution": "720p"})["resolution"] == "768p")
+    check("Hailuo 1080p → 1080p",
+          c_hl._build_body("p", {"resolution": "1080p"})["resolution"] == "1080p")
+    check("Hailuo 时长 5s 钳到 6s", c_hl._build_body("p", {"duration_s": 5})["duration"] == 6)
+    check("Hailuo 时长 15s 钳到 10s", c_hl._build_body("p", {"duration_s": 15})["duration"] == 10)
+    check("Hailuo 报文为 content 数组（适配器只认 content 取提示词）",
+          c_hl._build_body("p", {})["content"] == [{"type": "text", "text": "p"}])
+
+    calls = {"n": 0, "urls": []}
+
+    def _get2(url, **kw):
+        calls["n"] += 1
+        calls["urls"].append(str(url))
+        if calls["n"] == 1:
+            return Mock(status_code=200, json=lambda: {"task_id": "460010579992769", "status": "Success",
+                                                       "file_id": 460010291740926,
+                                                       "base_resp": {"status_code": 0, "status_msg": "success"}})
+        return Mock(status_code=200, json=lambda: {"file": {"file_id": 460010291740926,
+                                                            "download_url": "https://oss/x.mp4?sig=1"}})
+
+    c_hl.session.get = _get2
+    res_hl = c_hl.poll("task_5B7ao9")
+    check("Hailuo 完成态 file_id 两段式换链拿到 download_url",
+          res_hl["video_url"] == "https://oss/x.mp4?sig=1", str(res_hl))
+    check("files/retrieve 携带外部任务号",
+          calls["n"] == 2 and calls["urls"][1] == "http://10.96.136.250/minimax/v1/files/retrieve"
+          "?file_id=460010291740926&task_id=task_5B7ao9", str(calls["urls"]))
+
 
 def test_authenticity():
     """掺水检测单元测试：任务 ID 规范表、音轨期望、dHash 指纹与相似距离、黑屏冻结阈值。"""
@@ -1130,6 +1189,7 @@ if __name__ == "__main__":
     test_ark_body_fields()
     test_ark_lytokens_body_fields()
     test_openai_body_fields()
+    test_hailuo_openai_body()
     test_minimax_unit()
     test_authenticity()
     test_wan_unit()

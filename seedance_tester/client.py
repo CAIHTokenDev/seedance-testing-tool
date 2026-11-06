@@ -511,11 +511,20 @@ class OpenAIVideoClient(BaseClient):
         return _join(self.t.base_url, self.submit_path)
 
     def _build_body(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        # Hailuo 系（海螺/Hailuo-2.3，经统一视频端点，实测 2026-11-05 token.caih）：
+        # 上游严格校验、时长仅 6/10s、分辨率仅 768p/1080p、无 size/fps/aspect_ratio
+        # 字段；文本后缀（--resolution 等）会被当提示词内容生成进画面，必须纯净。
+        if _is_hailuo(self.t.model):
+            body: Dict[str, Any] = {"model": self.t.model, "prompt": prompt}
+            if params.get("resolution"):
+                body["resolution"] = _map_hailuo_resolution(params["resolution"])
+            body["duration"] = _clamp_hailuo_duration(params.get("duration_s"))
+            return body
         # 参数双形式携带：JSON 显式字段（读 JSON 的网关，如 vshiai）+ prompt 文本
         # 后缀（"OpenAI 皮、Ark 里子"的中转——token.caih 实测丢弃 JSON 参数字段、
         # 上游只认后缀；JSON-only 请求全按上游默认 5s 出片）。两路值相同不冲突。
-        body: Dict[str, Any] = {"model": self.t.model,
-                                "prompt": prompt + _param_suffix(params)}
+        body = {"model": self.t.model,
+                "prompt": prompt + _param_suffix(params)}
         # 尽量以显式字段传参；不同网关字段名不同，多放几个常见键
         if params.get("resolution"):
             body["resolution"] = params["resolution"]
@@ -710,15 +719,42 @@ def _is_minimax_max(model: str) -> bool:
     return "max" in m
 
 
+def _is_hailuo(model: str) -> bool:
+    """Hailuo 系（海螺/Hailuo-2.3 等）：分辨率/时长枚举与 H3 系不同。"""
+    m = (model or "").lower()
+    return "hailuo" in m
+
+
+def _map_hailuo_resolution(res: Optional[str]) -> str:
+    """Hailuo 系官方小写两档：768p / 1080p（实测 768p=1366x768）。"""
+    r = str(res or "").strip().lower()
+    return "1080p" if r in ("1080p", "1080", "1440p", "2160p", "2k") else "768p"
+
+
+def _clamp_hailuo_duration(dur: Optional[Any]) -> int:
+    """Hailuo 系官方时长仅 6s / 10s 两档（实测错误信息实锤），就近取档（平手取便宜的 6）。"""
+    if dur is None:
+        return 6
+    try:
+        v = int(round(float(dur)))
+    except (ValueError, TypeError):
+        return 6
+    return 6 if v < 8 else 10
+
+
 def _map_minimax_resolution(model: str, res: Optional[str]) -> str:
     """根据 MiniMax 模型规范映射分辨率：
+    - Hailuo 系（Hailuo-2.3 等）: 官方小写枚举 768p / 1080p（实测 768p=1366x768）
     - MiniMax-H3: 支持 768P、2K（默认 2K，720p/768p -> 768P）
     - MiniMax-H3-Max: 支持 480P、768P（不支持 2K；默认 768P，480p -> 480P）
     """
-    is_max = _is_minimax_max(model)
     r = str(res or "").strip().lower()
     up = str(res or "").strip().upper()
 
+    if _is_hailuo(model):
+        return _map_hailuo_resolution(r)
+
+    is_max = _is_minimax_max(model)
     if is_max:
         if r in ("480p", "480") or up == "480P":
             return "480P"
@@ -731,7 +767,9 @@ def _map_minimax_resolution(model: str, res: Optional[str]) -> str:
 
 
 def _clamp_minimax_duration(model: str, dur: Optional[Any]) -> int:
-    """MiniMax-H3 时长 4~15s，MiniMax-H3-Max 时长 5~15s。"""
+    """Hailuo 系两档 6/10s；MiniMax-H3 时长 4~15s，MiniMax-H3-Max 时长 5~15s。"""
+    if _is_hailuo(model):
+        return _clamp_hailuo_duration(dur)
     min_s = 5 if _is_minimax_max(model) else 4
     if dur is None:
         return 5
@@ -847,6 +885,23 @@ class MiniMaxClient(BaseClient):
         status = (task.get("status") or data.get("status") or "").strip().lower()
         content = task.get("content")
         video_url = (content.get("url") if isinstance(content, dict) else None) or task.get("video_url") or task.get("url")
+        if status in ("success", "succeeded", "completed") and not video_url:
+            # MiniMax 两段式（实测 2026-11-05 网关 /minimax 前缀）：完成态只回
+            # file_id，需再调 files/retrieve（file_id 与**外部**任务号同时携带）
+            # 换 OSS 签名直链；检索失败则回 None 让轮询循环重试
+            file_id = task.get("file_id") or data.get("file_id")
+            if file_id:
+                try:
+                    u2 = _join(self.minimax_base, "/v1/files/retrieve") + \
+                        f"?file_id={file_id}&task_id={task_id}"
+                    r2 = self.session.get(u2, timeout=self.t.api.timeout_s)
+                    d2 = _response_data(r2)
+                    file_node = d2.get("file") if isinstance(d2, dict) and isinstance(d2.get("file"), dict) else {}
+                    video_url = file_node.get("download_url")
+                    if video_url:
+                        data = dict(data, file_retrieve=d2)
+                except Exception:  # noqa: BLE001 — 检索失败交给轮询循环重试
+                    pass
         usage = _extract_usage(data)
         return {"status": status, "video_url": video_url, "usage": usage, "raw": data}
 
