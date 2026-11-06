@@ -16,6 +16,26 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+_HDR_DROP = {"set-cookie"}
+_HDR_VALUE_LIMIT = 256
+_HDR_MAX_COUNT = 50
+
+
+def sanitize_headers(headers) -> Dict[str, str]:
+    """响应头压成可入 JSON 的紧凑形态（键小写、剥 Set-Cookie、值截断、限量）。"""
+    out: Dict[str, str] = {}
+    try:
+        for k, v in headers.items():
+            lk = str(k).lower()
+            if lk in _HDR_DROP or not str(v):
+                continue
+            out[lk] = str(v)[:_HDR_VALUE_LIMIT]
+            if len(out) >= _HDR_MAX_COUNT:
+                break
+    except Exception:
+        return {}
+    return out
+
 
 class AssetApiError(Exception):
     """素材库 / 视频接口的失败。
@@ -152,6 +172,7 @@ class BaseClient:
             "request_body": _dump(body),
             "http_status": resp.status_code,
             "response_body": resp.text,
+            "response_headers": sanitize_headers(resp.headers),
             "request_id": req_id,
             "upstream_request_id": header_upstream or req_id,
             "latency_ms": round((time.time() - started) * 1000, 1),

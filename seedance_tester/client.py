@@ -284,12 +284,44 @@ class SubmitResult:
 
 
 class BaseClient:
+    # 响应头快照的口径：剥 Set-Cookie（响应不应携带可回放凭据）、值截断、限量。
+    _HDR_DROP = {"set-cookie"}
+    _HDR_VALUE_LIMIT = 256
+    _HDR_MAX_COUNT = 50
+
     def __init__(self, target: Target):
         self.t = target
         self.session = requests.Session()
         if target.api_key:
             self.session.headers.update({"Authorization": f"Bearer {target.api_key}"})
         self.session.headers.update({"Content-Type": "application/json"})
+        # 最近一次 HTTP 响应的头快照：single.py 在提交/完成两个节点快照进结果
+        # JSON，供渠道对账（trace/请求 ID/限流头）。download 的匿名会话不走这里。
+        self.last_resp_headers: Optional[Dict[str, str]] = None
+        self.session.hooks["response"] = [self._capture_headers]
+
+    @classmethod
+    def sanitize_headers(cls, headers) -> Dict[str, str]:
+        """把响应头压成可入 JSON 的紧凑形态（键小写、剥 Set-Cookie、值截断、限量）。"""
+        out: Dict[str, str] = {}
+        try:
+            for k, v in headers.items():
+                lk = str(k).lower()
+                if lk in cls._HDR_DROP or not str(v):
+                    continue
+                out[lk] = str(v)[:cls._HDR_VALUE_LIMIT]
+                if len(out) >= cls._HDR_MAX_COUNT:
+                    break
+        except Exception:
+            return {}
+        return out
+
+    def _capture_headers(self, resp, *args, **kwargs):
+        try:
+            self.last_resp_headers = self.sanitize_headers(resp.headers)
+        except Exception:
+            pass
+        return resp
 
     # --- 子类实现 ---
     def submit(self, prompt: str, params: Dict[str, Any]) -> SubmitResult:
@@ -370,8 +402,9 @@ class BaseClient:
                 error = _safe_api_error(None, last, "poll")
                 # 失败原因必须透出（千帆 err_code/err_msg、通用 error.message）：
                 # 否则平台任务里每个失败用例只剩干巴巴的 "任务失败: failed"，
-                # 排障都得手 curl。轮询响应不含密钥，无脱敏顾虑。
-                detail = _failure_detail(last)
+                # 排障都得手 curl。唯一例外是审核拒绝——detail 可能原样携带被
+                # 标记的内容（用户 prompt/图片数据），只报类目不回显。
+                detail = "" if error.category == "moderation_rejected" else _failure_detail(last)
                 error.args = (f"任务失败: {status}" + (f"（{detail}）" if detail else ""),)
                 error.task_status = "failed"
                 raise error

@@ -180,13 +180,18 @@ def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
         "usage_tokens": None, "expected_tokens": None, "token_ratio": None,
         "token_verdict": "unknown", "anomalies": [],
         "authenticity": None,
+        # 渠道响应头快照（剥 Set-Cookie、值截断）：提交与完成两个节点各留一份，
+        # 供网关/渠道对账（trace、请求 ID、限流头）。download 不经过钩子不覆盖。
+        "resp_headers_submit": None, "resp_headers_completion": None,
     }
 
     try:
         log(f"提交用例「{name}」（{req['resolution']}/{req['duration_s']}s/{req['fps']}fps）…")
         sub = client.submit(case.get("prompt", ""), params)
+        out["resp_headers_submit"] = client.last_resp_headers
         out["task_id"] = sub.task_id
         url, elapsed, raw = client.wait_for_video(sub.task_id, log=log)
+        out["resp_headers_completion"] = client.last_resp_headers
         # 上游厂商官方任务号（service-inference 系在轮询响应 metadata.id 透传火山
         # cgt- 号），用于与渠道/上游对账；直连协议无 metadata 时为空。
         out["upstream_task_id"] = upstream_task_id_from_raw(raw)

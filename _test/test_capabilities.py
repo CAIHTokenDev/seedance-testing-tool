@@ -362,6 +362,29 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(error.exception.category, "moderation_rejected")
         self.assertNotIn("SECRET", str(error.exception))
 
+    def test_resp_headers_snapshot_sanitized(self):
+        """会话钩子把最近响应头快照到 last_resp_headers：剥 Set-Cookie、值截断、异常安全。"""
+        client = ArkClient(self.target)
+
+        class _Resp:
+            headers = {
+                "Content-Type": "application/json",
+                "Set-Cookie": "sid=SECRET_COOKIE",
+                "X-Request-Id": "req-9" * 300,
+                "Date": "Fri, 06 Nov 2026 00:00:00 GMT",
+            }
+
+        client._capture_headers(_Resp())
+        snap = client.last_resp_headers
+        self.assertNotIn("set-cookie", snap)
+        self.assertNotIn("SECRET_COOKIE", json.dumps(snap))
+        self.assertEqual(snap["x-request-id"], ("req-9" * 300)[:256])
+        self.assertIn("date", snap)
+        # 异常安全：无 headers 属性的对象不抛错，且不抹掉上一次的好快照
+        prev = dict(client.last_resp_headers)
+        client._capture_headers(object())
+        self.assertEqual(client.last_resp_headers, prev)
+
     def test_media_cdn_and_redirect_do_not_receive_api_session(self):
         client = ArkClient(self.target)
         redirect = http_response({})
