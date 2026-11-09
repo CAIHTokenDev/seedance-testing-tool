@@ -124,8 +124,12 @@ def run_smoke(args: argparse.Namespace) -> int:
                              ark_access_key=getattr(args, "ark_access_key", None),
                              ark_secret_key=getattr(args, "ark_secret_key", None),
                              face_image_url=getattr(args, "face_image_url", None))
-    # 素材面独立域名覆盖（ark-assets：素材库与视频域名不同；测试用 mock 双端口）
-    settings.asset_base_url = (getattr(args, "asset_base_url", None) or "").strip().rstrip("/") or None
+    # 素材面独立域名（ark-assets：素材库在 volcesengineapi.com，与视频域名不同；
+    # mock 双端口测试显式传 --asset-base-url）。优先级：显式 CLI > 协议注册表
+    # asset_base_url > 回落 base_url（旧协议素材与视频同域）。
+    settings.asset_base_url = (getattr(args, "asset_base_url", None) or "").strip().rstrip("/") \
+        or (get_protocol(settings.protocol) or {}).get("asset_base_url") \
+        or None
 
     if settings.protocol not in PROTOCOL_NAMES:
         print(f"❌ 未知接口协议: {settings.protocol}", file=sys.stderr)
