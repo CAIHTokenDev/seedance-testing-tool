@@ -25,7 +25,7 @@ from .base_client import AssetApiError, ExchangeRecorder
 from .handle_client import HandleClient
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
-from .protocols import PROTOCOL_NAMES, get_protocol, is_handle_family
+from .protocols import PROTOCOL_NAMES, get_protocol, is_direct_family, is_handle_family
 from .video_client import upstream_task_id
 from .settings import Settings
 from .video_client import VideoClient
@@ -37,6 +37,8 @@ EXIT_CONFIG = 2
 METHODOLOGY_VERSION = "asset-library-action-v1"
 # 句柄族（handle_rest）lite 模板的方法版本：素材面只有上传+查询、无删除端点
 METHODOLOGY_HANDLE = "handle-rest-asset-v1"
+# 直出族（direct）lite 模板的方法版本：无素材面，纯文本提交直出（火山官方直连）
+METHODOLOGY_DIRECT = "direct-video-v1"
 
 # 步骤元数据：case_id / group / note 与 ``retained_assets.json`` 的 details 对应
 STEPS = {
@@ -64,6 +66,15 @@ STEPS_LITE = {
     4: ("download-video", "video", "轮询出片并下载到本地"),
 }
 
+# 直出族 lite 模板（asset_family=direct，火山官方直连）：无素材面——官方素材库
+# API（ark.cn-beijing.volcesengineapi.com 的 Action 系）仅支持 Access Key 签名
+# 鉴权，与视频生成的 API Key（Bearer）是两套，直出冒烟不触素材面，纯文本
+# content 提交；出片链路与句柄族同一套轮询/下载。
+STEPS_DIRECT = {
+    1: ("submit-video", "video", "纯文本 content 提交视频生成（直出，无素材引用）"),
+    2: ("download-video", "video", "轮询出片并下载到本地"),
+}
+
 
 def _parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="素材库/句柄族与视频生成冒烟测试（Ark Action 族 12 步、句柄族 4 步，按协议自动选模板）")
@@ -74,7 +85,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--model", help="覆盖视频生成模型")
     ap.add_argument("--protocol", choices=list(PROTOCOL_NAMES),
                     help="接口协议：gateway=Token 网关门面（默认），ztuo=正拓智能原生 /api/v3，xinlingxi=新灵犀 LXRouter /api/v3/assets，"
-                         "seedance-max / doubao-seedance-max=全能参考（句柄族 lite 模板，句柄路径 /v2/sd-max 或 /v2/db-sd-max）；"
+                         "seedance-max / doubao-seedance-max=全能参考（句柄族 lite 模板，句柄路径 /v2/sd-max 或 /v2/db-sd-max），"
+                         "ark=火山方舟官方直连（直出 lite 模板，无素材面，API Key 鉴权）；"
                          "未显式给 base_url/model 时跟随协议取默认值")
     ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材面（Action 族 10 步 / 句柄族 2 步）")
     return ap.parse_args(argv)
@@ -115,7 +127,11 @@ def run_smoke(args: argparse.Namespace) -> int:
         return EXIT_CONFIG
 
     # 步骤模板按素材协议族分流（注册表 asset_family 维度）：Ark Action 族走
-    # 完整 12 步，句柄族（仅上传+查询、无删除端点）走 lite 4 步。
+    # 完整 12 步，句柄族（仅上传+查询、无删除端点）走 lite 4 步，直出族
+    # （无素材面，火山官方直连）走直出 lite 2 步。
+    if is_direct_family(settings.protocol):
+        return _run_smoke_direct(args, settings)
+
     if is_handle_family(settings.protocol):
         return _run_smoke_handle(args, settings)
 
@@ -578,6 +594,204 @@ def run_smoke(args: argparse.Namespace) -> int:
 def _new_lite_step(reporter: SmokeReporter, no: int):
     case_id, group, note = STEPS_LITE[no]
     return reporter.new_step(no, note.split("：")[0], case_id=case_id, group=group, note=note)
+
+
+def _new_direct_step(reporter: SmokeReporter, no: int):
+    case_id, group, note = STEPS_DIRECT[no]
+    return reporter.new_step(no, note.split("：")[0], case_id=case_id, group=group, note=note)
+
+
+def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
+    """直出族（direct）lite 冒烟：纯文本提交 → 轮询 → 出片下载。
+
+    与句柄族 lite 的差异：无素材面——火山官方素材库 API 仅支持 AK/SK 签名鉴权
+    （与视频生成的 API Key Bearer 是两套），直出冒烟不触素材面。证据链格式、
+    失败不中止、skip_video 语义与句柄族同一套；skip_video 时两步全跳（直出模板
+    没有素材面可单独验证）。
+    """
+    settings.prepare_output_dir()
+    logger = SmokeLogger(log_file=settings.log_path)
+    reporter = SmokeReporter(task_tag=settings.task_tag, output_dir=settings.output_dir)
+    recorder = ExchangeRecorder()
+    reporter.recorder = recorder
+    reporter.steps_section_title = "纯文本提交 + 轮询 + 出片下载"
+    job_id = _job_id()
+    reporter.effective_params = {
+        "job_id": job_id,
+        "base_url": settings.base_url,
+        "protocol": settings.protocol,
+        "task_tag": settings.task_tag,
+        "model": settings.video_model,
+        "duration_s": settings.video_duration,
+        "resolution": settings.video_resolution,
+        "ratio": settings.video_ratio,
+        "skip_video": bool(args.skip_video),
+        "video_poll_timeout_s": settings.video_poll_timeout,
+        "video_poll_interval_s": settings.video_poll_interval,
+    }
+    reporter.notes = [
+        "直出 lite 模板共 2 步：纯文本 content 提交 → 轮询出片并下载。",
+        "该协议无素材面：火山官方素材库 API 仅支持 AK/SK 签名鉴权（与视频生成的"
+        " API Key Bearer 是两套），素材全流程冒烟需另行开通签名鉴权后适配。",
+        "失败不中止：依赖失败步骤的后续步骤记 SKIP（注明前置原因）。",
+        "details[].request_id 为网关返回 ID；upstream_request_id 为上游透传 ID（无则为同一值）。",
+        "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",
+    ]
+
+    print("\n" + "=" * 85)
+    print("🚀 直出视频生成冒烟测试（lite 2 步）")
+    print(f"📁 专属输出目录: {settings.output_dir}")
+    print(f"🏷️  任务标识: {settings.task_tag}")
+    print(f"🔌 接口协议: {settings.protocol}（asset_family=direct）")
+    print(f"🌐 服务端点: {settings.base_url}")
+    print("=" * 85 + "\n")
+
+    video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
+                               timeout=settings.request_timeout, recorder=recorder,
+                               protocol=settings.protocol)
+
+    video_task_id = None
+
+    def _gate(step, ok: bool, reason: str) -> bool:
+        if ok:
+            return True
+        step.skip(reason)
+        _close_step(reporter, step)
+        logger.warn(f"⏭️ 步骤 {step.step_no} 跳过：{reason}")
+        return False
+
+    try:
+        # ========== --skip-video：直出模板没有素材面可单独验证，两步全跳 ==========
+        if args.skip_video:
+            for no in (1, 2):
+                step = _new_direct_step(reporter, no)
+                step.skip('按 --skip-video 跳过（直出模板无素材面，跳过即整跑无步骤）')
+                _close_step(reporter, step)
+            logger.warn('⏩ 指定 --skip-video，直出模板无素材面，两步全部跳过')
+
+        # ========== 步骤 1：纯文本提交 ==========
+        sv = _new_direct_step(reporter, 1)
+        if _gate(sv, not args.skip_video, '按 --skip-video 跳过'):
+            submit_body = video_client.build_payload(
+                model=settings.video_model, prompt=settings.video_prompt,
+                duration=settings.video_duration,
+                resolution=settings.video_resolution, ratio=settings.video_ratio)
+            logger.step(f"[直出] 提交任务 | Model={settings.video_model} | 纯文本 content（无素材引用）")
+            try:
+                sub_res, req_v = video_client.submit_video_generation(
+                    model=settings.video_model,
+                    prompt=settings.video_prompt,
+                    duration=settings.video_duration,
+                    resolution=settings.video_resolution,
+                    ratio=settings.video_ratio)
+                video_task_id = sub_res.get("task_id") or sub_res.get("id")
+                if not video_task_id:
+                    raise AssertionError(f"提交视频未返回 task_id: {sub_res}")
+                sv.finish(True, details=f"TaskId: {video_task_id} (已进入队列)", request_id=req_v)
+                sv.resources = {"task_id": video_task_id, "request_payload": submit_body}
+                _close_step(reporter, sv)
+                reporter.retained["video_task_id"] = video_task_id
+                logger.success(f"视频任务已提交入队 | TaskId: {video_task_id} ({sv.duration}s)")
+            except Exception as e:
+                sv.finish(False, error_message=str(e))
+                _close_step(reporter, sv)
+                logger.error(f"视频任务提交失败: {e}")
+
+        # ========== 步骤 2：轮询出片并下载 ==========
+        dv = _new_direct_step(reporter, 2)
+        if _gate(dv, video_task_id, '前置视频提交失败（或 --skip-video），无法轮询'):
+            logger.step(f"[直出] 轮询渲染状态（最长等待 {settings.video_poll_timeout}s）...")
+            try:
+                task_data, video_url, req_dv = video_client.wait_for_video_completed(
+                    task_id=video_task_id,
+                    timeout=settings.video_poll_timeout,
+                    interval=settings.video_poll_interval,
+                    callback=lambda st, prog, el: logger.wait(
+                        f"  --> 视频生成中: Status={st}, 进度={prog or '-'} (已等待 {el}s)"))
+                logger.success(f"视频渲染完成 | URL: {video_url}")
+                reporter.retained["video_url"] = video_url
+                up_id = upstream_task_id(task_data)
+                if up_id:
+                    reporter.retained["upstream_task_id"] = up_id
+
+                logger.step(f"下载视频到: {settings.video_output_path}")
+                download_started = time.time()
+                size = video_client.download_video(video_url, settings.video_output_path)
+                download_s = round(time.time() - download_started, 2)
+                if size <= 0:
+                    raise AssertionError("下载的视频文件大小为 0 字节")
+                size_mb = round(size / 1024 / 1024, 2)
+                sha256 = file_sha256(settings.video_output_path)
+                detail_tail = f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}"
+                if up_id:
+                    detail_tail += f" | 上游任务号: {up_id}"
+                dv.finish(True, details=detail_tail, request_id=req_dv)
+                dv.resources = {"task_id": video_task_id,
+                                "upstream_task_id": up_id,
+                                "task_status": str(task_data.get("status", ""))}
+                dv.videos = [{
+                    "sha256": sha256,
+                    "file": settings.video_output_path.name,
+                    "previewable": True,
+                    "format": settings.video_output_path.suffix.lstrip(".") or "mp4",
+                    "bytes": size,
+                }]
+                dv.saved_files = [settings.video_output_path.name]
+                dv.speed = {"download_ms": round(download_s * 1000)}
+                _close_step(reporter, dv)
+                reporter.retained["local_video_path"] = str(settings.video_output_path)
+                reporter.retained["video_size_mb"] = size_mb
+                logger.success(f"视频下载成功 | {size_mb} MB ({dv.duration}s)")
+            except Exception as e:
+                dv.finish(False, error_message=str(e))
+                _close_step(reporter, dv)
+                logger.error(f"视频轮询或下载失败: {e}")
+
+    except AssetApiError as e:
+        reporter.error = str(e)
+        logger.error(str(e))
+        return EXIT_FAILED
+    except Exception as e:
+        reporter.error = f"冒烟测试中断: {e}"
+        logger.error(reporter.error)
+        return EXIT_FAILED
+    finally:
+        reporter.finish()
+        reporter.save_retained_assets_json(
+            settings.retained_assets_path,
+            job_id=job_id,
+            target={
+                "base_url": settings.base_url,
+                "api_key_masked": _mask_key(settings.api_key),
+                "model": settings.video_model,
+                "protocol": "direct-video",
+                "api_protocol": settings.protocol,
+                "task_tag": settings.task_tag,
+            },
+            video=({
+                "task_id": video_task_id,
+                "url": reporter.retained.get("video_url"),
+                "status": "succeeded",
+                "local_file": settings.video_output_path.name,
+            } if reporter.retained.get("video_url") else None),
+            methodology=METHODOLOGY_DIRECT,
+        )
+        reporter.generate_markdown_report(settings.report_path)
+
+        total = len(reporter.steps)
+        print("\n" + "=" * 85)
+        print(f"📊 冒烟测试执行完毕！ 步骤总数: {total} | 通过: {reporter.passed} | 失败: {reporter.failed}"
+              f" | 跳过: {reporter.skipped}")
+        print("=" * 85)
+        print(f"📁 产物归档目录:\n   {settings.output_dir.resolve()}")
+        print(f"📄 测试报告: {settings.report_path.name}")
+        print(f"📦 证据链: {settings.retained_assets_path.name}")
+        if settings.video_output_path.exists():
+            print(f"🎬 视频产物: {settings.video_output_path.name} "
+                  f"({round(settings.video_output_path.stat().st_size / 1024 / 1024, 2)} MB)")
+        print("=" * 85 + "\n")
+
+    return EXIT_FAILED if (reporter.failed or reporter.error) else EXIT_OK
 
 
 def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:

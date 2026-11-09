@@ -20,6 +20,9 @@
      复现 LXRouter 实测行为）：Update 不回显改动字段 → 经 Get 复核判 PASS；
      CreateAsset 同组同 URL 去重返回主素材 Id → 第 11 步 FAIL 且跳过删除、
      主素材完好
+ 12) 火山官方直出（MOCK_MODE=asset-ark + --protocol ark）：直出 lite 2 步全 PASS、
+     提交体纯文本 content（出现 image_url mock 即 400）、cgt- 任务号、
+     methodology=direct-video-v1、跨域下载不带 Authorization
 """
 import json
 import os
@@ -305,6 +308,63 @@ def main():
                 proc_ztuo.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc_ztuo.kill()
+
+        # ---- 12) 火山官方直出：直出 lite 2 步、纯文本提交、cgt- 任务号 ----
+        print("[ark 官方直出]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        ark_port = port + 4
+        proc_ark = subprocess.Popen([sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(ark_port)],
+                                    env=dict(os.environ, MOCK_MODE="asset-ark"),
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(ark_port), "ark mock gateway not up"
+            ra = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{ark_port}",
+                 "--api-key", KEY,
+                 "--protocol", "ark",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("ark 直出 2 步 exit 0", ra.returncode == 0, ra.stdout[-1500:] + ra.stderr[-1500:])
+            run_dira = latest_run_dir(tmp)
+            if run_dira:
+                retained_a = json.loads((run_dira / "retained_assets.json").read_text(encoding="utf-8"))
+                by_ida = {d["case_id"]: d for d in retained_a["details"]}
+                check("ark details 2 条全 PASS",
+                      len(retained_a["details"]) == 2
+                      and all(d["verdict"] == "PASS" for d in retained_a["details"]),
+                      str([d["case_id"] + d["verdict"] for d in retained_a["details"]]))
+                check("ark methodology=direct-video-v1",
+                      retained_a.get("job_meta", {}).get("methodology_version") == "direct-video-v1",
+                      str(retained_a.get("job_meta", {}).get("methodology_version")))
+                d1a = by_ida.get("submit-video", {})
+                body1 = d1a.get("request_body", "")
+                check("ark 提交走官方 /api/v3 路径",
+                      d1a.get("request_url", "").endswith("/api/v3/contents/generations/tasks"),
+                      d1a.get("request_url", ""))
+                check("ark 提交体为纯文本 content（无 image_url / 无 metadata）",
+                      '"content"' in body1 and '"text"' in body1
+                      and "image_url" not in body1 and '"metadata"' not in body1, body1[:300])
+                check("ark 任务号为 cgt- 前缀",
+                      str(retained_a.get("metrics", {}).get("video", {}).get("task_id", "")).startswith("cgt-"),
+                      str(retained_a.get("metrics", {}).get("video", {})))
+                d2a = by_ida.get("download-video", {})
+                check("ark 出片已下载", d2a.get("verdict") == "PASS"
+                      and (run_dira / "generated_video.mp4").exists())
+                audit_a = json.loads(subprocess.run(
+                    [sys.executable, "-X", "utf8", "-c",
+                     f"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:{ark_port}/__audit').read().decode())"],
+                    capture_output=True, text=True, encoding="utf-8").stdout)
+                check("ark 跨域媒体未被塞 Authorization",
+                      audit_a["media_auth"] and all(h == "" for h in audit_a["media_auth"]),
+                      str(audit_a["media_auth"]))
+        finally:
+            proc_ark.terminate()
+            try:
+                proc_ark.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_ark.kill()
 
         # ---- 10) 新灵犀协议：/api/v3/assets?Action + 顶层 GroupIds + 视频同 ztuo ----
         print("[xinlingxi 协议]")

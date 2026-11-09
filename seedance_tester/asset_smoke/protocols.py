@@ -15,6 +15,10 @@
                            handle_rest  — REST 句柄族（{success, data} 信封，只有
                                           上传+查询两个动作、无删除端点），4 步
                                           lite 模板：上传 → Active → 句柄渲染 → 出片
+                           direct       — 无素材面（火山官方素材库 API 仅支持
+                                          AK/SK 签名鉴权，与视频生成的 API Key
+                                          Bearer 是两套），3 步直出 lite 模板：
+                                          纯文本提交 → 轮询 → 出片下载
   asset_action_endpoint — （仅 ark_action）素材 Action 统一入口路径，
                           ``POST {base}<path>?Action=<Action>&Version=``
   handle_endpoint       — （仅 handle_rest）句柄统一路径，
@@ -97,6 +101,20 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://model.service-inference.ai",
         "video_model": "doubao-seedance-2-0-fast-260128-max",
     },
+    "ark": {
+        # 火山方舟官方直连（docs.volcengine.com/docs/ark）：视频提交/查询与官方
+        # 文档一致（cgt- 任务号、content.video_url）；素材库（CreateAssetGroup/
+        # CreateAsset，asset:// 引用）在 ark.cn-beijing.volcesengineapi.com 上且
+        # 仅支持 Access Key（HMAC-SHA256 签名）鉴权——与视频生成的 API Key
+        # （Bearer）是两套鉴权，直出 lite 冒烟不触素材面（asset_family=direct，
+        # 纯文本 content 提交）。旗舰能力开关见质检侧 VALID_API_TYPES=ark。
+        "asset_family": "direct",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+        "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+        "base_url": "https://ark.cn-beijing.volces.com",
+        "video_model": "doubao-seedance-2-5-260628",
+    },
     # 新增协议照此格式追加；乖协议无需改任何客户端代码。
 }
 
@@ -121,3 +139,9 @@ def is_handle_family(name: str) -> bool:
     """协议的素材面是否句柄族（决定冒烟步骤模板与平台冻结清单）。"""
     spec = get_protocol(name) or {}
     return spec.get("asset_family") == "handle_rest"
+
+
+def is_direct_family(name: str) -> bool:
+    """协议是否无素材面直出族（决定冒烟步骤模板与平台冻结清单）。"""
+    spec = get_protocol(name) or {}
+    return spec.get("asset_family") == "direct"

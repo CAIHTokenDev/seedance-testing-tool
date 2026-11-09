@@ -71,22 +71,35 @@ class VideoClient(BaseClient):
         self.submit_endpoint = spec["video_submit_endpoint"]
         self.status_template = spec["video_status_endpoint"]
 
-    def build_payload(self, model: str, prompt: str, asset_id: str, duration: int = 5,
-                      resolution: str = "720p", ratio: str = "16:9") -> Dict[str, Any]:
-        """构造提交体；runner 用它把请求报文原样写进证据链。"""
-        image_item = {
-            "role": "reference_image",
-            "type": "image_url",
-            "image_url": {"url": f"asset://{asset_id}"},
-        }
+    def build_payload(self, model: str, prompt: str, asset_id: str = "",
+                      duration: int = 5, resolution: str = "720p",
+                      ratio: str = "16:9") -> Dict[str, Any]:
+        """构造提交体；runner 用它把请求报文原样写进证据链。
+
+        asset_id 为空 = 直出（纯文本 content，官方直连族 ark 的直出 lite 用）。
+        """
+        if asset_id:
+            image_item = {
+                "role": "reference_image",
+                "type": "image_url",
+                "image_url": {"url": f"asset://{asset_id}"},
+            }
+        else:
+            image_item = None
         if self.video_style == "ark_native":
+            content = [{"type": "text", "text": prompt}]
+            if image_item is not None:
+                content.append(image_item)
             return {
                 "model": model,
-                "content": [{"type": "text", "text": prompt}, image_item],
+                "content": content,
                 "duration": duration,
                 "resolution": resolution,
                 "ratio": ratio,
             }
+        if image_item is None:
+            # gateway_shell 门面不存在纯文本直出形态：素材引用是冒烟的本体
+            raise ValueError("gateway_shell 协议不支持直出（无素材引用）提交")
         return {
             "model": model,
             "prompt": prompt,
@@ -102,12 +115,12 @@ class VideoClient(BaseClient):
         self,
         model: str,
         prompt: str,
-        asset_id: str,
+        asset_id: str = "",
         duration: int = 5,
         resolution: str = "720p",
         ratio: str = "16:9",
     ) -> Tuple[Dict[str, Any], str]:
-        """提交引用素材的视频任务；素材统一写成 ``asset://<asset_id>``。"""
+        """提交视频任务；素材引用统一写成 ``asset://<asset_id>``，空 = 直出。"""
         payload = self.build_payload(model, prompt, asset_id, duration, resolution, ratio)
 
         resp = self.request("POST", self.submit_endpoint, data=payload)

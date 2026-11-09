@@ -19,6 +19,9 @@
     挂在 /api/v3/?Action=（信封与 asset 模式同族，只有路径不同），视频为
     /api/v3/contents/generations/tasks（顶层 content 参数、裸任务对象响应，
     queued→running→succeeded）；出片同样跨域指向 localhost。
+  - 环境变量 MOCK_MODE=asset-ark：火山官方直出 lite（--protocol ark）。仅视频
+    两端点（/api/v3/contents/generations/tasks 提交/查询，cgt- 任务号），纯文本
+    content 提交（出现 image_url 即 400）、无素材端点
   - 环境变量 MOCK_MODE=asset-xinlingxi：素材库冒烟新灵犀 LXRouter 协议。10 个
     Action 挂在 /api/v3/assets?Action=（信封同族），视频与 asset-ztuo 完全同形；
     列表类 Action 收到 Filter 包装层直接 422——mock 按规范严格校验，
@@ -36,7 +39,7 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
-ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax")  # 素材冒烟各协议 mock，共享审计
+ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark")  # 素材/直出冒烟各协议 mock，共享审计
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 # 句柄族（asset-sdmax）失败注入：前 N 次 UploadAsset 返回 400（模拟素材拉取失败）
 _FAIL_UPLOAD_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_UPLOAD", "0"))
@@ -259,6 +262,21 @@ class H(BaseHTTPRequestHandler):
         if p == "/v1/models":
             data = {"data": [{"id": "doubao-seedance-2-5-260628"}, {"id": "gpt-4o"}]}
             self._send(200, json.dumps(data).encode())
+        elif p.startswith("/api/v3/contents/generations/tasks/") and MODE == "asset-ark":
+            # 火山官方直出：裸任务对象（cgt- 任务号），queued→running→succeeded，
+            # 出片跨域指向 localhost（覆盖『跨域下载不带 Authorization』审计）
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid, {})
+            t["polls"] = t.get("polls", 0) + 1
+            if t["polls"] >= 2:
+                self._send(200, json.dumps({
+                    "id": tid, "status": "succeeded",
+                    "content": {"video_url": f"http://localhost:{self.server.server_port}/media.mp4"},
+                    "usage": {"completion_tokens": 108000},
+                }).encode())
+            else:
+                status = "running" if t["polls"] == 1 else "queued"
+                self._send(200, json.dumps({"id": tid, "status": status}).encode())
         elif p.startswith("/api/v3/contents/generations/tasks/") and MODE in ("asset-ztuo", "asset-xinlingxi"):
             # ztuo/xinlingxi 原生形状：裸任务对象，queued→running→succeeded；出片跨域指向 localhost
             tid = p.rsplit("/", 1)[-1]
@@ -467,6 +485,23 @@ class H(BaseHTTPRequestHandler):
             tid = f"cgt-{len(TASKS)+1:04d}"
             TASKS[tid] = {}
             self._send(200, json.dumps({"id": tid}).encode())
+        elif p == "/api/v3/contents/generations/tasks" and MODE == "asset-ark":
+            # 火山官方直出提交：纯文本 content[]，出现任何 image_url 即 400
+            #（直出 lite 不应带素材引用），响应裸任务对象（cgt- 前缀）
+            body = json.loads(raw or b"{}")
+            content = body.get("content") or []
+            text_ok = any(isinstance(i, dict) and i.get("type") == "text" and i.get("text") for i in content)
+            has_image = any(isinstance(i, dict) and "image_url" in i for i in content)
+            if not text_ok or has_image:
+                self._send(400, json.dumps({
+                    "code": "InvalidParameter",
+                    "message": "direct submit must be text-only content",
+                    "data": None,
+                }).encode())
+                return
+            tid = f"cgt-20261109000000-{len(TASKS)+1:04d}"
+            TASKS[tid] = {}
+            self._send(200, json.dumps({"id": tid, "status": "queued"}).encode())
         elif p == "/api/v3/contents/generations/tasks" and MODE in ("asset-ztuo", "asset-xinlingxi"):
             # ztuo/xinlingxi 原生提交：参数在顶层 content[]（text 必填 + asset:// 引用），
             # 响应为裸任务对象（id/task_id 同值）
