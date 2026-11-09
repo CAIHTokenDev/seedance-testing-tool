@@ -547,8 +547,10 @@ def run_smoke(args: argparse.Namespace) -> int:
                         f"渠道 CreateAsset 幂等去重：临时素材创建返回了主素材 Id {retained_asset_id}，"
                         "已跳过删除以保护主素材")
                 del_res, req9 = asset_client.delete_asset(temp_asset_id)
-                if del_res != {}:
-                    raise AssertionError(f"DeleteAsset 返回应为空对象: {del_res}")
+                # 官方口径 Result 为空对象或仅回显 Id（网关/官方实现或有差异，
+                # 两者皆视为删除成功；出现其他字段才是异常）。
+                if del_res and set(del_res) != {"Id"}:
+                    raise AssertionError(f"DeleteAsset 返回异常（应为空对象或仅回显 Id）: {del_res}")
                 s11.finish(True, details=f"成功删除临时素材 {temp_asset_id}", request_id=req9)
                 s11.resources = {"temp_asset_id": temp_asset_id, "retained_asset_id": retained_asset_id}
                 _close_step(reporter, s11)
@@ -570,8 +572,10 @@ def run_smoke(args: argparse.Namespace) -> int:
             if not temp_group_id:
                 raise AssertionError("临时素材组创建失败")
             del_group_res, req10 = asset_client.delete_asset_group(temp_group_id)
-            if del_group_res != {}:
-                raise AssertionError(f"DeleteAssetGroup 返回应为空对象: {del_group_res}")
+            # 官方 DeleteAssetGroup 的 Result 会回显被删组 Id（非空对象）；
+            # 网关实现返回空对象——空对象或仅回显 Id 皆视为删除成功。
+            if del_group_res and set(del_group_res) != {"Id"}:
+                raise AssertionError(f"DeleteAssetGroup 返回异常（应为空对象或仅回显 Id）: {del_group_res}")
             s12.finish(True, details=f"成功删除临时素材组 {temp_group_id}", request_id=req10)
             s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
             _close_step(reporter, s12)
