@@ -172,6 +172,7 @@ class AssetClient(BaseClient):
         statuses: Optional[List[str]] = None,
         page_number: int = 1,
         page_size: int = 10,
+        group_type: str = "AIGC",
     ) -> Tuple[Dict[str, Any], str]:
         """7. ListAssets"""
         body: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size}
@@ -181,13 +182,14 @@ class AssetClient(BaseClient):
             if group_ids:
                 body["GroupIds"] = group_ids
             return self.invoke_action("ListAssets", body=body)
-        filter_dict: Dict[str, Any] = {}
+        # 官方口径 Filter.GroupType 必选（AIGC/LivenessFace），缺失即
+        # MissingParameter.Filter.GroupType；冒烟建组固定 AIGC（虚拟人像库）。
+        filter_dict: Dict[str, Any] = {"GroupType": group_type}
         if group_ids:
             filter_dict["GroupIds"] = group_ids
         if statuses:
             filter_dict["Statuses"] = statuses
-        if filter_dict:
-            body["Filter"] = filter_dict
+        body["Filter"] = filter_dict
         return self.invoke_action("ListAssets", body=body)
 
     def get_asset(self, asset_id: str) -> Tuple[Dict[str, Any], str]:
