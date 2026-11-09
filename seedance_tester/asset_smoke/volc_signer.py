@@ -71,11 +71,15 @@ def sign_request(
         "x-content-sha256:" + x_content_sha256,
         "x-date:" + x_date,
     ])
+    # 空串元素不可省：官方规范 CanonicalHeaders 每行以 \n 结尾（含末行），拼进
+    # CanonicalRequest 后头块与 SignedHeaders 之间自然形成空行（AWS SigV4 同款）。
+    # 少了这个空行规范化请求就差一个字节，签名必不匹配（SignatureDoesNotMatch）。
     canonical_request = "\n".join([
         method.upper(),
         path or "/",
         canonical_query,
         canonical_headers,
+        "",
         signed_headers,
         x_content_sha256,
     ])
