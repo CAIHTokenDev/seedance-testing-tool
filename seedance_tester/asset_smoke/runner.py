@@ -71,7 +71,7 @@ STEPS_LITE = {
 }
 
 # 直出族 lite 模板（asset_family=direct，火山官方直连）：无素材面——官方素材库
-# API（ark.cn-beijing.volcesengineapi.com 的 Action 系）仅支持 Access Key 签名
+# API（ark.cn-beijing.volcengineapi.com 的 Action 系）仅支持 Access Key 签名
 # 鉴权，与视频生成的 API Key（Bearer）是两套，直出冒烟不触素材面，纯文本
 # content 提交；出片链路与句柄族同一套轮询/下载。
 STEPS_DIRECT = {
@@ -96,7 +96,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--ark-access-key", help="火山 IAM Access Key（ark-assets 素材面签名鉴权用；也可用环境变量 ARK_ACCESS_KEY）")
     ap.add_argument("--ark-secret-key", help="火山 IAM Secret Access Key（也可用环境变量 ARK_SECRET_KEY）")
     ap.add_argument("--face-image-url", help="虚拟人脸测试图 URL（可选段：配置后各模板追加虚拟人脸参考出片验证；未配置时人脸段 SKIP）")
-    ap.add_argument("--asset-base-url", help="覆盖素材面独立域名（ark-assets 的素材库在 volcesengineapi.com，与视频域名不同）")
+    ap.add_argument("--asset-base-url", help="覆盖素材面独立域名（ark-assets 的素材库在 volcengineapi.com，与视频域名不同）")
     return ap.parse_args(argv)
 
 
@@ -124,7 +124,7 @@ def run_smoke(args: argparse.Namespace) -> int:
                              ark_access_key=getattr(args, "ark_access_key", None),
                              ark_secret_key=getattr(args, "ark_secret_key", None),
                              face_image_url=getattr(args, "face_image_url", None))
-    # 素材面独立域名（ark-assets：素材库在 volcesengineapi.com，与视频域名不同；
+    # 素材面独立域名（ark-assets：素材库在 volcengineapi.com，与视频域名不同；
     # mock 双端口测试显式传 --asset-base-url）。优先级：显式 CLI > 协议注册表
     # asset_base_url > 回落 base_url（旧协议素材与视频同域）。
     settings.asset_base_url = (getattr(args, "asset_base_url", None) or "").strip().rstrip("/") \

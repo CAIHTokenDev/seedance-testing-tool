@@ -1,7 +1,7 @@
 """火山引擎 API 签名 v4（HMAC-SHA256）：素材库 Action 系（ARK asset API）专用。
 
 火山官方素材库 API（CreateAssetGroup/CreateAsset 等，域名为
-``ark.cn-beijing.volcesengineapi.com``、根路径挂 ``?Action=...&Version=...``）
+``ark.cn-beijing.volcengineapi.com``、根路径挂 ``?Action=...&Version=...``）
 **仅支持 Access Key 鉴权**（IAM AK/SK 的 HMAC-SHA256 签名），与视频生成端点
 （``ark.cn-beijing.volces.com/api/v3``，API Key Bearer）是两套鉴权。本模块按
 官方"签名方法 V4"文档实现签名流程：
