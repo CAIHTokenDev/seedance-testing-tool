@@ -110,6 +110,12 @@ class Settings:
         self.ark_secret_key = (
             os.getenv("ARK_SECRET_KEY") or self.raw_data.get("ark_secret_key") or ""
         ).strip()
+        # 火山项目名（可选）：素材库全家族 Action 支持 ProjectName（官方默认
+        # default）。子账号授权为项目级时必填正确项目名，否则 IAM 按 project/*
+        # 通配评估直接 AccessDenied。
+        self.project_name = (
+            os.getenv("ARK_PROJECT_NAME") or self.raw_data.get("project_name") or ""
+        ).strip()
 
         timeouts = self.raw_data.get("timeouts") or {}
         self.request_timeout = int(timeouts.get("request", 30))
@@ -140,7 +146,8 @@ class Settings:
                         protocol: str | None = None,
                         ark_access_key: str | None = None,
                         ark_secret_key: str | None = None,
-                        face_image_url: str | None = None) -> None:
+                        face_image_url: str | None = None,
+                        project_name: str | None = None) -> None:
         if api_key:
             self.api_key = api_key.strip()
         if protocol:
@@ -160,6 +167,8 @@ class Settings:
             self.ark_secret_key = ark_secret_key.strip()
         if face_image_url:
             self.face_image_url = face_image_url.strip()
+        if project_name is not None and project_name.strip():
+            self.project_name = project_name.strip()
         if task_tag:
             self.task_tag = _sanitize_tag(task_tag)
             self.output_dir = self.output_root / f"{self.task_tag}_{self.task_timestamp}"

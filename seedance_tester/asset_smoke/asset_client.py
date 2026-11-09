@@ -21,7 +21,8 @@ class AssetClient(BaseClient):
 
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
                  recorder=None, protocol: str = "gateway",
-                 ark_access_key: str = "", ark_secret_key: str = ""):
+                 ark_access_key: str = "", ark_secret_key: str = "",
+                 project_name: str = ""):
         # AK/SK 齐备时启用火山 V4 请求签名（官方素材库 Action 系仅支持 Access Key
         # 鉴权）；签名头覆盖 session 的 Bearer。二者任缺其一按 Bearer 走（在官方
         # 端点上会以验签失败暴露）。
@@ -48,6 +49,9 @@ class AssetClient(BaseClient):
         self.protocol = protocol
         self.action_endpoint = spec["asset_action_endpoint"]
         self.asset_list_style = spec["asset_list_style"]
+        # 火山项目名（可选）：非空时注入所有 Action 请求体的 ProjectName。官方
+        # 默认 default；子账号项目级授权时须与授权项目一致，否则 IAM 拒绝。
+        self.project_name = (project_name or "").strip()
 
     def invoke_action(
         self,
@@ -58,7 +62,10 @@ class AssetClient(BaseClient):
     ) -> Tuple[Dict[str, Any], str]:
         """调用 Action 统一入口，返回 (Result 字典, RequestId)。"""
         params = {"Action": action, "Version": version}
-        resp = self.request("POST", self.action_endpoint, params=params, data=body if body is not None else {})
+        data = dict(body) if body is not None else {}
+        if self.project_name and "ProjectName" not in data:
+            data["ProjectName"] = self.project_name
+        resp = self.request("POST", self.action_endpoint, params=params, data=data)
 
         header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
         try:

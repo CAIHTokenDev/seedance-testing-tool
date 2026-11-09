@@ -96,6 +96,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--ark-access-key", help="火山 IAM Access Key（ark-assets 素材面签名鉴权用；也可用环境变量 ARK_ACCESS_KEY）")
     ap.add_argument("--ark-secret-key", help="火山 IAM Secret Access Key（也可用环境变量 ARK_SECRET_KEY）")
     ap.add_argument("--face-image-url", help="虚拟人脸测试图 URL（可选段：配置后各模板追加虚拟人脸参考出片验证；未配置时人脸段 SKIP）")
+    ap.add_argument("--project-name", help="火山项目名（可选：注入素材库 Action 的 ProjectName；子账号项目级授权时须与授权项目一致，默认走官方 default）")
     ap.add_argument("--asset-base-url", help="覆盖素材面独立域名（ark-assets 的素材库在 volcengineapi.com，与视频域名不同）")
     return ap.parse_args(argv)
 
@@ -123,7 +124,8 @@ def run_smoke(args: argparse.Namespace) -> int:
                              protocol=getattr(args, "protocol", None),
                              ark_access_key=getattr(args, "ark_access_key", None),
                              ark_secret_key=getattr(args, "ark_secret_key", None),
-                             face_image_url=getattr(args, "face_image_url", None))
+                             face_image_url=getattr(args, "face_image_url", None),
+                             project_name=getattr(args, "project_name", None))
     # 素材面独立域名（ark-assets：素材库在 volcengineapi.com，与视频域名不同；
     # mock 双端口测试显式传 --asset-base-url）。优先级：显式 CLI > 协议注册表
     # asset_base_url > 回落 base_url（旧协议素材与视频同域）。
@@ -197,7 +199,8 @@ def run_smoke(args: argparse.Namespace) -> int:
                                timeout=settings.request_timeout, recorder=recorder,
                                protocol=settings.protocol,
                                ark_access_key=settings.ark_access_key,
-                               ark_secret_key=settings.ark_secret_key)
+                               ark_secret_key=settings.ark_secret_key,
+                               project_name=settings.project_name)
     video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
                                timeout=settings.request_timeout, recorder=recorder,
                                protocol=settings.protocol)
