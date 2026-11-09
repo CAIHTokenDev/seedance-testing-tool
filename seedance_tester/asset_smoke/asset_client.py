@@ -20,8 +20,28 @@ class AssetClient(BaseClient):
     DEFAULT_VERSION = "2024-01-01"
 
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
-                 recorder=None, protocol: str = "gateway"):
-        super().__init__(base_url, api_key, timeout=timeout, recorder=recorder)
+                 recorder=None, protocol: str = "gateway",
+                 ark_access_key: str = "", ark_secret_key: str = ""):
+        # AK/SK 齐备时启用火山 V4 请求签名（官方素材库 Action 系仅支持 Access Key
+        # 鉴权）；签名头覆盖 session 的 Bearer。二者任缺其一按 Bearer 走（在官方
+        # 端点上会以验签失败暴露）。
+        signer = None
+        if ark_access_key and ark_secret_key:
+            from urllib.parse import urlsplit
+
+            from .volc_signer import sign_request
+
+            def _signer(method, url, params, body_str,
+                        _ak=ark_access_key, _sk=ark_secret_key):
+                parts = urlsplit(url)
+                return sign_request(
+                    method=method, host=parts.hostname or "",
+                    path=parts.path or "/", query_params=params, body=body_str,
+                    access_key=_ak, secret_key=_sk)
+
+            signer = _signer
+        super().__init__(base_url, api_key, timeout=timeout, recorder=recorder,
+                         request_signer=signer)
         spec = get_protocol(protocol)
         if spec is None:
             raise ValueError(f"未知接口协议: {protocol!r}（注册表支持：{', '.join(PROTOCOL_NAMES)}）")

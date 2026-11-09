@@ -54,6 +54,8 @@ STEPS = {
     10: ("download-video", "video", "轮询出片并下载到本地"),
     11: ("delete-asset-isolated", "delete", "DeleteAsset：仅在临时素材上验证"),
     12: ("delete-asset-group-isolated", "delete", "DeleteAssetGroup：仅在临时素材组上验证"),
+    13: ("create-face-asset", "asset", "CreateAsset：上传虚拟人脸测试图（可选段，需配置 face_image_url）"),
+    14: ("face-render-download", "video", "虚拟人脸参考出片：轮询 Active → asset:// 提交 → 出片下载（可选段）"),
 }
 
 # 句柄族 lite 模板（asset_family=handle_rest，如 seedance-max）：素材面只有
@@ -64,6 +66,8 @@ STEPS_LITE = {
     2: ("get-asset-active", "asset", "GetAsset：轮询句柄至 Active 后核验属性"),
     3: ("submit-video", "video", "以 asset://<handle_id> 提交视频生成"),
     4: ("download-video", "video", "轮询出片并下载到本地"),
+    5: ("upload-face-asset", "asset", "UploadAsset：上传虚拟人脸测试图（可选段，需配置 face_image_url）"),
+    6: ("face-render-download", "video", "虚拟人脸参考出片：Active → asset:// 提交 → 出片下载（可选段）"),
 }
 
 # 直出族 lite 模板（asset_family=direct，火山官方直连）：无素材面——官方素材库
@@ -89,6 +93,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
                          "ark=火山方舟官方直连（直出 lite 模板，无素材面，API Key 鉴权）；"
                          "未显式给 base_url/model 时跟随协议取默认值")
     ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材面（Action 族 10 步 / 句柄族 2 步）")
+    ap.add_argument("--ark-access-key", help="火山 IAM Access Key（ark-assets 素材面签名鉴权用；也可用环境变量 ARK_ACCESS_KEY）")
+    ap.add_argument("--ark-secret-key", help="火山 IAM Secret Access Key（也可用环境变量 ARK_SECRET_KEY）")
+    ap.add_argument("--face-image-url", help="虚拟人脸测试图 URL（可选段：配置后各模板追加虚拟人脸参考出片验证；未配置时人脸段 SKIP）")
+    ap.add_argument("--asset-base-url", help="覆盖素材面独立域名（ark-assets 的素材库在 volcesengineapi.com，与视频域名不同）")
     return ap.parse_args(argv)
 
 
@@ -112,7 +120,12 @@ def run_smoke(args: argparse.Namespace) -> int:
     settings = Settings(config_path=args.config)
     settings.apply_overrides(api_key=args.api_key, base_url=args.base_url,
                              task_tag=args.task_tag, model=args.model,
-                             protocol=getattr(args, "protocol", None))
+                             protocol=getattr(args, "protocol", None),
+                             ark_access_key=getattr(args, "ark_access_key", None),
+                             ark_secret_key=getattr(args, "ark_secret_key", None),
+                             face_image_url=getattr(args, "face_image_url", None))
+    # 素材面独立域名覆盖（ark-assets：素材库与视频域名不同；测试用 mock 双端口）
+    settings.asset_base_url = (getattr(args, "asset_base_url", None) or "").strip().rstrip("/") or None
 
     if settings.protocol not in PROTOCOL_NAMES:
         print(f"❌ 未知接口协议: {settings.protocol}", file=sys.stderr)
@@ -173,9 +186,14 @@ def run_smoke(args: argparse.Namespace) -> int:
     print(f"🌐 服务端点: {settings.base_url}")
     print("=" * 85 + "\n")
 
-    asset_client = AssetClient(base_url=settings.base_url, api_key=settings.api_key,
+    spec = get_protocol(settings.protocol) or {}
+    relaxed = bool(spec.get("asset_review_relaxed"))
+    asset_base = settings.asset_base_url or settings.base_url
+    asset_client = AssetClient(base_url=asset_base, api_key=settings.api_key,
                                timeout=settings.request_timeout, recorder=recorder,
-                               protocol=settings.protocol)
+                               protocol=settings.protocol,
+                               ark_access_key=settings.ark_access_key,
+                               ark_secret_key=settings.ark_secret_key)
     video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
                                timeout=settings.request_timeout, recorder=recorder,
                                protocol=settings.protocol)
@@ -343,9 +361,16 @@ def run_smoke(args: argparse.Namespace) -> int:
                 reporter.retained["asset_source_url"] = res6.get("URL")
                 logger.success(f"GetAsset 成功 | 详情核验通过 ({s6.duration}s)")
             except Exception as e:
-                s6.finish(False, error_message=str(e))
-                _close_step(reporter, s6)
-                logger.error(f"GetAsset 失败（含轮询至 Active）: {e}")
+                if relaxed:
+                    # 官方素材库为虚拟人像 preview 库（A1b 宽松口径）：合规审核
+                    # 排队不可控，未 Active 按观察记录（SKIP），出片步连带 SKIP。
+                    s6.skip(f"素材未 Active，按观察记录（宽松口径）：{e}")
+                    _close_step(reporter, s6)
+                    logger.warn(f"⏭️ 步骤 6 记录不判定（宽松口径）：{e}")
+                else:
+                    s6.finish(False, error_message=str(e))
+                    _close_step(reporter, s6)
+                    logger.error(f"GetAsset 失败（含轮询至 Active）: {e}")
 
         s7 = _new_step(reporter, 7)
         if _gate(s7, retained_asset_id, "前置 CreateAsset 失败，无法执行"):
@@ -549,6 +574,99 @@ def run_smoke(args: argparse.Namespace) -> int:
             s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
             _close_step(reporter, s12)
             logger.error(f"DeleteAssetGroup 失败: {e}")
+
+        # ========== 虚拟人脸段（可选段 13/14：需配置 face_image_url） ==========
+        # 官方口径：参考图含真人人脸会被 2.5/2.0 拒绝，人脸路径需虚拟人像/已授权
+        # 素材——主模板默认用通用测试图，本段提供虚拟人脸路径的专项验证。宽松
+        # 口径（ark-assets）下素材未 Active 也按观察记录，不把审核排队当失败。
+        face_skip_reason = "" if settings.face_image_url else "未配置 face_image_url（虚拟人脸测试图），人脸段跳过"
+        face_asset_id = None
+
+        s13 = _new_step(reporter, 13)
+        if face_skip_reason:
+            s13.skip(face_skip_reason)
+            _close_step(reporter, s13)
+            logger.warn(f"⏭️ 步骤 13 跳过：{face_skip_reason}")
+        elif _gate(s13, retained_group_id, "前置 CreateAssetGroup 失败，无法执行"):
+            face_name = f"smoke_face_asset_{int(time.time())}"
+            logger.step(f"[人脸段 1/2] CreateAsset | URL: {settings.face_image_url} | 名称: {face_name}")
+            try:
+                resf, reqf = asset_client.create_asset(group_id=retained_group_id,
+                                                       url=settings.face_image_url,
+                                                       asset_type="Image", name=face_name)
+                face_asset_id = resf.get("Id")
+                if not face_asset_id or not face_asset_id.startswith("asset-"):
+                    raise AssertionError(f"返回 AssetId 格式异常: {face_asset_id}")
+                face_note = ""
+                try:
+                    asset_client.wait_for_asset_active(
+                        asset_id=face_asset_id, timeout=settings.asset_poll_timeout,
+                        interval=settings.asset_poll_interval,
+                        callback=lambda st, el: logger.wait(f"  --> 素材状态: {st} (已耗时 {el}s)"))
+                except Exception as wait_err:
+                    if relaxed:
+                        face_note = f"未确认 Active（宽松口径记录：{wait_err}）"
+                        logger.warn(f"⏭️ 人脸素材未确认 Active（宽松口径记录）: {wait_err}")
+                    else:
+                        raise
+                s13.finish(True, details=f"AssetId: {face_asset_id}" + (f" | {face_note}" if face_note else " | Status=Active"),
+                           request_id=reqf)
+                s13.resources = {"face_asset_id": face_asset_id, "group_id": retained_group_id,
+                                 "source_url": settings.face_image_url,
+                                 "asset_uri": f"asset://{face_asset_id}"}
+                _close_step(reporter, s13)
+                reporter.retained["face_asset_id"] = face_asset_id
+                logger.success(f"人脸素材已创建 ({s13.duration}s)")
+            except Exception as e:
+                s13.finish(False, error_message=str(e))
+                _close_step(reporter, s13)
+                logger.error(f"人脸素材上传失败: {e}")
+                face_skip_reason = "前置人脸素材上传失败，无法执行"
+
+        s14 = _new_step(reporter, 14)
+        if face_skip_reason:
+            s14.skip(face_skip_reason)
+            _close_step(reporter, s14)
+            logger.warn(f"⏭️ 步骤 14 跳过：{face_skip_reason}")
+        elif args.skip_video:
+            s14.skip("按 --skip-video 跳过")
+            _close_step(reporter, s14)
+            logger.warn("⏭️ 指定 --skip-video，虚拟人脸出片步跳过")
+        elif _gate(s14, face_asset_id, "前置人脸素材上传失败，无法执行"):
+            face_video_path = settings.video_output_path.parent / "generated_video_face.mp4"
+            logger.step(f"[人脸段 2/2] asset://{face_asset_id} 提交并轮询出片...")
+            try:
+                sub_res, req_fv = video_client.submit_video_generation(
+                    model=settings.video_model, prompt=settings.video_prompt,
+                    asset_id=face_asset_id, duration=settings.video_duration,
+                    resolution=settings.video_resolution, ratio=settings.video_ratio)
+                face_task_id = sub_res.get("task_id") or sub_res.get("id")
+                if not face_task_id:
+                    raise AssertionError(f"提交视频未返回 task_id: {sub_res}")
+                task_data, video_url, req_fd = video_client.wait_for_video_completed(
+                    task_id=face_task_id,
+                    timeout=settings.video_poll_timeout,
+                    interval=settings.video_poll_interval,
+                    callback=lambda st, prog, el: logger.wait(
+                        f"  --> 人脸参考视频生成中: Status={st} (已等待 {el}s)"))
+                size = video_client.download_video(video_url, face_video_path)
+                if size <= 0:
+                    raise AssertionError("下载的人脸参考视频大小为 0 字节")
+                s14.finish(True, details=f"人脸参考出片成功: {face_task_id} | "
+                           f"{round(size / 1024 / 1024, 2)} MB", request_id=req_fd)
+                s14.resources = {"face_asset_id": face_asset_id, "task_id": face_task_id,
+                                 "face_video": face_video_path.name}
+                s14.videos = [{"file": face_video_path.name, "bytes": size, "previewable": True,
+                               "format": face_video_path.suffix.lstrip(".") or "mp4",
+                               "sha256": file_sha256(face_video_path)}]
+                s14.saved_files = [face_video_path.name]
+                _close_step(reporter, s14)
+                reporter.retained["face_video_task_id"] = face_task_id
+                logger.success(f"虚拟人脸参考出片成功 ({s14.duration}s)")
+            except Exception as e:
+                s14.finish(False, error_message=str(e))
+                _close_step(reporter, s14)
+                logger.error(f"虚拟人脸参考出片失败: {e}")
 
     except AssetApiError as e:
         reporter.error = str(e)
@@ -1024,6 +1142,84 @@ def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:
                     _close_step(reporter, dv)
                     logger.error(f"视频轮询或下载失败: {e}")
 
+        # ========== 虚拟人脸段（可选段 5/6：需配置 face_image_url） ==========
+        face_skip_reason = "" if settings.face_image_url else "未配置 face_image_url（虚拟人脸测试图），人脸段跳过"
+        face_handle_id = None
+
+        s5f = _new_lite_step(reporter, 5)
+        if face_skip_reason:
+            s5f.skip(face_skip_reason)
+            _close_step(reporter, s5f)
+            logger.warn(f"⏭️ 步骤 5 跳过：{face_skip_reason}")
+        else:
+            face_name = f"smoke_face_handle_{int(time.time())}"[:60]
+            logger.step(f"[人脸段 1/2] UploadAsset | URL: {settings.face_image_url} | 名称: {face_name}")
+            try:
+                resf, reqf = handle_client.upload_asset(url=settings.face_image_url,
+                                                        asset_type="Image", name=face_name)
+                face_handle_id = resf.get("Id")
+                if not face_handle_id or not face_handle_id.startswith("mva-"):
+                    raise AssertionError(f"返回句柄 Id 格式异常（应为 mva- 前缀）: {face_handle_id}")
+                handle_client.wait_for_active(
+                    handle_id=face_handle_id, timeout=settings.asset_poll_timeout,
+                    interval=settings.asset_poll_interval,
+                    callback=lambda st, el: logger.wait(f"  --> 句柄状态: {st} (已耗时 {el}s)"))
+                s5f.finish(True, details=f"HandleId: {face_handle_id} | Status=Active", request_id=reqf)
+                s5f.resources = {"face_handle_id": face_handle_id, "source_url": settings.face_image_url}
+                _close_step(reporter, s5f)
+                reporter.retained["face_handle_id"] = face_handle_id
+                logger.success(f"人脸素材句柄已就绪 ({s5f.duration}s)")
+            except Exception as e:
+                s5f.finish(False, error_message=str(e))
+                _close_step(reporter, s5f)
+                logger.error(f"人脸素材上传失败: {e}")
+                face_skip_reason = "前置人脸素材上传失败，无法执行"
+
+        s6f = _new_lite_step(reporter, 6)
+        if face_skip_reason:
+            s6f.skip(face_skip_reason)
+            _close_step(reporter, s6f)
+            logger.warn(f"⏭️ 步骤 6 跳过：{face_skip_reason}")
+        elif args.skip_video:
+            s6f.skip("按 --skip-video 跳过")
+            _close_step(reporter, s6f)
+            logger.warn("⏭️ 指定 --skip-video，虚拟人脸出片步跳过")
+        elif _gate(s6f, face_handle_id, "前置人脸素材上传失败，无法执行"):
+            face_video_path = settings.video_output_path.parent / "generated_video_face.mp4"
+            logger.step(f"[人脸段 2/2] asset://{face_handle_id} 提交并轮询出片...")
+            try:
+                sub_res, req_fv = video_client.submit_video_generation(
+                    model=settings.video_model, prompt=settings.video_prompt,
+                    asset_id=face_handle_id, duration=settings.video_duration,
+                    resolution=settings.video_resolution, ratio=settings.video_ratio)
+                face_task_id = sub_res.get("task_id") or sub_res.get("id")
+                if not face_task_id:
+                    raise AssertionError(f"提交视频未返回 task_id: {sub_res}")
+                task_data, video_url, req_fd = video_client.wait_for_video_completed(
+                    task_id=face_task_id,
+                    timeout=settings.video_poll_timeout,
+                    interval=settings.video_poll_interval,
+                    callback=lambda st, prog, el: logger.wait(
+                        f"  --> 人脸参考视频生成中: Status={st} (已等待 {el}s)"))
+                size = video_client.download_video(video_url, face_video_path)
+                if size <= 0:
+                    raise AssertionError("下载的人脸参考视频大小为 0 字节")
+                s6f.finish(True, details=f"人脸参考出片成功: {face_task_id} | "
+                           f"{round(size / 1024 / 1024, 2)} MB", request_id=req_fd)
+                s6f.resources = {"face_handle_id": face_handle_id, "task_id": face_task_id,
+                                 "face_video": face_video_path.name}
+                s6f.videos = [{"file": face_video_path.name, "bytes": size, "previewable": True,
+                               "format": face_video_path.suffix.lstrip(".") or "mp4",
+                               "sha256": file_sha256(face_video_path)}]
+                s6f.saved_files = [face_video_path.name]
+                _close_step(reporter, s6f)
+                reporter.retained["face_video_task_id"] = face_task_id
+                logger.success(f"虚拟人脸参考出片成功 ({s6f.duration}s)")
+            except Exception as e:
+                s6f.finish(False, error_message=str(e))
+                _close_step(reporter, s6f)
+                logger.error(f"虚拟人脸参考出片失败: {e}")
+
     except AssetApiError as e:
         reporter.error = str(e)
         logger.error(str(e))
@@ -1045,7 +1241,6 @@ def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:
                 "api_protocol": settings.protocol,
                 "task_tag": settings.task_tag,
             },
-            video=video_metrics or None,
             methodology=METHODOLOGY_HANDLE,
         )
         reporter.generate_markdown_report(settings.report_path)

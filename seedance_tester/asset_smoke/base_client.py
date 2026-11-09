@@ -105,11 +105,17 @@ def extract_request_id(resp: requests.Response,
 
 class BaseClient:
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
-                 recorder: Optional[ExchangeRecorder] = None):
+                 recorder: Optional[ExchangeRecorder] = None,
+                 request_signer=None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key.strip()
         self.timeout = timeout
         self.recorder = recorder or ExchangeRecorder()
+        # 请求签名钩子（火山官方素材库 AK/SK 签名等）：callable(method, url,
+        # params, body_str) -> 头字典。签名请求把 params 就地编进 URL、body 用
+        # 签名同一份序列化串发送（签名覆盖的就是发出的字节），签名头覆盖
+        # session 里的 Bearer。
+        self.request_signer = request_signer
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {self.api_key}",
@@ -130,14 +136,32 @@ class BaseClient:
         body = data if (data is not None and method.upper() in ("POST", "PUT", "PATCH", "DELETE")) else None
         started = time.time()
         try:
-            resp = self.session.request(
-                method=method,
-                url=url,
-                params=params,
-                json=body,
-                stream=stream,
-                timeout=timeout or self.timeout,
-            )
+            if self.request_signer is not None:
+                # 签名路径：params 就地编码进 URL、body 用签名同一份串以 data 发送
+                #（json= 的序列化口径与签名串不一致会导致验签必败）。签名头覆盖
+                # session 的 Bearer。
+                from urllib.parse import urlencode
+                body_str = json.dumps(body, ensure_ascii=False) if body is not None else ""
+                query = urlencode(params or {}, doseq=False)
+                signed_url = url + ("?" + query if query else "")
+                signed_headers = self.request_signer(method.upper(), signed_url, params or {}, body_str)
+                resp = self.session.request(
+                    method=method,
+                    url=signed_url,
+                    data=body_str.encode("utf-8") if body_str else None,
+                    headers=signed_headers,
+                    stream=stream,
+                    timeout=timeout or self.timeout,
+                )
+            else:
+                resp = self.session.request(
+                    method=method,
+                    url=url,
+                    params=params,
+                    json=body,
+                    stream=stream,
+                    timeout=timeout or self.timeout,
+                )
         except requests.exceptions.RequestException as e:
             self.recorder.record({
                 "method": method.upper(),

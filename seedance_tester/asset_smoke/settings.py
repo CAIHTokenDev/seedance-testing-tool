@@ -97,6 +97,19 @@ class Settings:
         self.test_image_url = (
             os.getenv("TEST_IMAGE_URL") or asset_cfg.get("test_image_url") or DEFAULT_TEST_IMAGE
         )
+        # 虚拟人脸测试图（可选段）：配置了才执行各模板的人脸段（未配置时人脸段
+        # SKIP 并注明）。火山官方语义：参考图含人脸需用虚拟人像/已授权素材。
+        self.face_image_url = (
+            os.getenv("FACE_IMAGE_URL") or asset_cfg.get("face_image_url") or ""
+        ).strip()
+        # 火山 IAM AK/SK（账户级部署凭据，只服务 ark-assets 素材面签名；视频面
+        # 仍走 API Key Bearer）。官方素材库 Action 系仅支持 Access Key 鉴权。
+        self.ark_access_key = (
+            os.getenv("ARK_ACCESS_KEY") or self.raw_data.get("ark_access_key") or ""
+        ).strip()
+        self.ark_secret_key = (
+            os.getenv("ARK_SECRET_KEY") or self.raw_data.get("ark_secret_key") or ""
+        ).strip()
 
         timeouts = self.raw_data.get("timeouts") or {}
         self.request_timeout = int(timeouts.get("request", 30))
@@ -124,7 +137,10 @@ class Settings:
 
     def apply_overrides(self, *, api_key: str | None = None, base_url: str | None = None,
                         task_tag: str | None = None, model: str | None = None,
-                        protocol: str | None = None) -> None:
+                        protocol: str | None = None,
+                        ark_access_key: str | None = None,
+                        ark_secret_key: str | None = None,
+                        face_image_url: str | None = None) -> None:
         if api_key:
             self.api_key = api_key.strip()
         if protocol:
@@ -138,6 +154,12 @@ class Settings:
                         DEFAULT_BASE_URLS.get(self.protocol, self.base_url))
         if base_url:
             self.base_url = normalize_base_url(base_url)
+        if ark_access_key:
+            self.ark_access_key = ark_access_key.strip()
+        if ark_secret_key:
+            self.ark_secret_key = ark_secret_key.strip()
+        if face_image_url:
+            self.face_image_url = face_image_url.strip()
         if task_tag:
             self.task_tag = _sanitize_tag(task_tag)
             self.output_dir = self.output_root / f"{self.task_tag}_{self.task_timestamp}"

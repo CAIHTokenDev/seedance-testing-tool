@@ -33,6 +33,12 @@
                                             （小写状态，content.video_url，官方同族）
                             gateway_shell — metadata 包装提交、{code, data:{status(大写), result_url}}
                                             壳轮询（caih 网关门面）
+  asset_base_url        — （可选）素材面独立域名：官方素材库在
+                          ark.cn-beijing.volcesengineapi.com，与视频域名
+                          （ark.cn-beijing.volces.com）不同；缺省随 base_url
+  asset_review_relaxed  — （可选）True 时 GetAsset 轮询至 Active 改为记录不判定
+                          （官方素材库为虚拟人像 preview 库，合规审核排队不可控，
+                          素材未 Active 时 asset:// 出片步 SKIP）
   video_submit_endpoint / video_status_endpoint — 视频提交与查单路径（{task_id} 占位）
 """
 from __future__ import annotations
@@ -109,6 +115,25 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         # （Bearer）是两套鉴权，直出 lite 冒烟不触素材面（asset_family=direct，
         # 纯文本 content 提交）。旗舰能力开关见质检侧 VALID_API_TYPES=ark。
         "asset_family": "direct",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+        "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+        "base_url": "https://ark.cn-beijing.volces.com",
+        "video_model": "doubao-seedance-2-5-260628",
+    },
+    "ark-assets": {
+        # 火山方舟官方素材库（A1b，12 步完整模板 + 宽松判定）：素材库 Action 系
+        # 仅支持 Access Key（HMAC-SHA256 签名，volc_signer.py，域名
+        # ark.cn-beijing.volcesengineapi.com 多一段 engine）；视频面继续 API Key
+        # Bearer（ark.cn-beijing.volces.com）。判定放宽（asset_review_relaxed）：
+        # 官方素材库为虚拟人像 preview 库（GroupType 仅 AIGC、合规审核排队不可控），
+        # GetAsset 未 Active 记 SKIP 而非 FAIL，素材未 Active 时出片步连带 SKIP。
+        # 前置：IAM AK/SK + 控制台签署授权函；测试素材需为合规虚拟人像图。
+        "asset_family": "ark_action",
+        "asset_action_endpoint": "/",
+        "asset_list_style": "filter_wrapped",
+        "asset_base_url": "https://ark.cn-beijing.volcesengineapi.com",
+        "asset_review_relaxed": True,
         "video_style": "ark_native",
         "video_submit_endpoint": "/api/v3/contents/generations/tasks",
         "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",

@@ -3,7 +3,7 @@
 运行：python -X utf8 _test/test_asset_smoke.py
 
 覆盖：
-  1) 完整 12 步：报告 12 条 PASS、留存清单齐全、mp4 落盘
+  1) 完整 12+2 步：12 步 PASS + 人脸段 2 步 SKIP（未配置 face_image_url）、mp4 落盘
   2) --skip-video：跳过视频两步，删除两步仍执行
   3) 缺 key：退出码 2
   4) 跨域媒体下载不带 Authorization
@@ -126,7 +126,7 @@ def main():
         check("产物目录已创建", run_dir is not None)
         if run_dir:
             report = (run_dir / "smoke_report.md").read_text(encoding="utf-8")
-            check("报告 12 条 PASS", report.count("✅ PASS") == 12, report)
+            check("报告 12 条 PASS + 人脸段 2 条 SKIP", report.count("✅ PASS") == 12, report)
             check("报告无 FAIL", "❌ FAIL" not in report)
             retained = json.loads((run_dir / "retained_assets.json").read_text(encoding="utf-8"))
             res = retained["metrics"]["retained"]
@@ -136,13 +136,17 @@ def main():
             check("留存清单记录 video_url", str(res.get("video_url", "")).startswith("http"))
             check("顶层 verdict=pass", retained.get("verdict") == "pass")
             check("顶层 status=succeeded", retained.get("status") == "succeeded")
-            check("details 12 条且全 PASS",
-                  len(retained["details"]) == 12
-                  and all(d["verdict"] == "PASS" for d in retained["details"]))
-            check("每步保留 request_id",
-                  len(retained["details"]) == 12
+            face = {d["case_id"]: d["verdict"] for d in retained["details"]
+                    if d["case_id"] in ("create-face-asset", "face-render-download")}
+            check("details 14 条：12 步 PASS + 人脸段 2 步 SKIP（未配置 face_image_url）",
+                  len(retained["details"]) == 14
+                  and face == {"create-face-asset": "SKIP", "face-render-download": "SKIP"}
+                  and all(d["verdict"] == "PASS" for d in retained["details"]
+                          if d["case_id"] not in face))
+            check("每步保留 request_id（PASS 步；SKIP 步无请求豁免）",
+                  len(retained["details"]) == 14
                   and all(d.get("request_id") or d.get("upstream_request_id")
-                          for d in retained["details"]))
+                          for d in retained["details"] if d["verdict"] != "SKIP"))
             first = retained["details"][0]
             check("details 关键字段齐全",
                   all(k in first for k in ("artifact", "request_id", "case_id", "group",
@@ -233,7 +237,7 @@ def main():
             if run_dirf:
                 retained_f = json.loads((run_dirf / "retained_assets.json").read_text(encoding="utf-8"))
                 by_id = {d["case_id"]: d["verdict"] for d in retained_f["details"]}
-                check("失败步不中止，details 仍 12 条", len(retained_f["details"]) == 12, str(sorted(by_id)))
+                check("失败步不中止，details 仍 14 条", len(retained_f["details"]) == 14, str(sorted(by_id)))
                 check("素材组 4 步 PASS", all(by_id.get(x) == "PASS" for x in
                       ("create-asset-group", "list-asset-groups", "get-asset-group", "update-asset-group")), str(by_id))
                 check("CreateAsset FAIL", by_id.get("create-asset") == "FAIL")
@@ -245,8 +249,8 @@ def main():
                     d["detail"] for d in retained_f["details"] if d["case_id"] == "get-asset"))
                 check("顶层 verdict=fail", retained_f.get("verdict") == "fail")
                 counts = retained_f["metrics"]["verdict_counts"]
-                check("计数 PASS=6 FAIL=1 SKIP=5",
-                      counts.get("PASS") == 6 and counts.get("FAIL") == 1 and counts.get("SKIP") == 5, str(counts))
+                check("计数 PASS=6 FAIL=1 SKIP=7",
+                      counts.get("PASS") == 6 and counts.get("FAIL") == 1 and counts.get("SKIP") == 7, str(counts))
         finally:
             proc_fail.terminate()
             try:
@@ -276,9 +280,10 @@ def main():
             if run_dirz:
                 retained_z = json.loads((run_dirz / "retained_assets.json").read_text(encoding="utf-8"))
                 by_idz = {d["case_id"]: d for d in retained_z["details"]}
-                check("ztuo details 12 条全 PASS",
-                      len(retained_z["details"]) == 12
-                      and all(d["verdict"] == "PASS" for d in retained_z["details"]))
+                check("ztuo details 14 条：12 PASS + 人脸段 2 SKIP",
+                      len(retained_z["details"]) == 14
+                      and all(d["verdict"] == "PASS" for d in retained_z["details"]
+                              if d["case_id"] not in ("create-face-asset", "face-render-download")))
                 check("effective_params 记录协议", retained_z["effective_params"].get("protocol") == "ztuo")
                 check("job_meta.target 记录协议",
                       retained_z["job_meta"].get("target", {}).get("api_protocol") == "ztuo")
@@ -388,9 +393,10 @@ def main():
             if run_dirx:
                 retained_x = json.loads((run_dirx / "retained_assets.json").read_text(encoding="utf-8"))
                 by_idx = {d["case_id"]: d for d in retained_x["details"]}
-                check("xinlingxi details 12 条全 PASS",
-                      len(retained_x["details"]) == 12
-                      and all(d["verdict"] == "PASS" for d in retained_x["details"]))
+                check("xinlingxi details 14 条：12 PASS + 人脸段 2 SKIP",
+                      len(retained_x["details"]) == 14
+                      and all(d["verdict"] == "PASS" for d in retained_x["details"]
+                              if d["case_id"] not in ("create-face-asset", "face-render-download")))
                 check("effective_params 记录协议", retained_x["effective_params"].get("protocol") == "xinlingxi")
                 d1x = by_idx.get("create-asset-group", {})
                 check("素材走 /api/v3/assets?Action=", "/api/v3/assets?Action=CreateAssetGroup" in d1x.get("request_url", ""),
@@ -508,9 +514,13 @@ def main():
             if run_dirs_:
                 retained_s = json.loads((run_dirs_ / "retained_assets.json").read_text(encoding="utf-8"))
                 by_ids_ = {d["case_id"]: d for d in retained_s["details"]}
-                check("lite details 4 条全 PASS",
-                      len(retained_s["details"]) == 4
-                      and all(d["verdict"] == "PASS" for d in retained_s["details"]),
+                lite_face = {d["case_id"]: d["verdict"] for d in retained_s["details"]
+                             if d["case_id"] in ("upload-face-asset", "face-render-download")}
+                check("lite details 6 条：4 PASS + 人脸段 2 SKIP（未配置）",
+                      len(retained_s["details"]) == 6
+                      and lite_face == {"upload-face-asset": "SKIP", "face-render-download": "SKIP"}
+                      and all(d["verdict"] == "PASS" for d in retained_s["details"]
+                              if d["case_id"] not in lite_face),
                       str({d["case_id"]: d["verdict"] for d in retained_s["details"]}))
                 check("lite 无删除步骤", all("delete" not in d["case_id"] for d in retained_s["details"]))
                 check("lite 方法版本 handle-rest-asset-v1",
@@ -566,8 +576,8 @@ def main():
             if run_dir_s2:
                 retained_s2 = json.loads((run_dir_s2 / "retained_assets.json").read_text(encoding="utf-8"))
                 counts_s2 = retained_s2["metrics"]["verdict_counts"]
-                check("lite skip_video 2 PASS + 2 SKIP",
-                      counts_s2.get("PASS") == 2 and counts_s2.get("SKIP") == 2
+                check("lite skip_video 2 PASS + 4 SKIP（视频步 3/4 + 人脸段 5/6 未配置跳过）",
+                      counts_s2.get("PASS") == 2 and counts_s2.get("SKIP") == 4
                       and counts_s2.get("FAIL") == 0, str(counts_s2))
                 check("lite skip_video 无 mp4", not (run_dir_s2 / "generated_video.mp4").exists())
 
@@ -580,9 +590,13 @@ def main():
             if run_dir_s3:
                 retained_s3 = json.loads((run_dir_s3 / "retained_assets.json").read_text(encoding="utf-8"))
                 by_id_s3 = {d["case_id"]: d for d in retained_s3["details"]}
-                check("doubao-seedance-max 4 条全 PASS",
-                      len(retained_s3["details"]) == 4
-                      and all(d["verdict"] == "PASS" for d in retained_s3["details"]),
+                s3_face = {d["case_id"]: d["verdict"] for d in retained_s3["details"]
+                           if d["case_id"] in ("upload-face-asset", "face-render-download")}
+                check("doubao-seedance-max 6 条：4 PASS + 人脸段 2 SKIP（未配置）",
+                      len(retained_s3["details"]) == 6
+                      and s3_face == {"upload-face-asset": "SKIP", "face-render-download": "SKIP"}
+                      and all(d["verdict"] == "PASS" for d in retained_s3["details"]
+                              if d["case_id"] not in s3_face),
                       str({d["case_id"]: d["verdict"] for d in retained_s3["details"]}))
                 d1s3 = by_id_s3.get("upload-asset", {})
                 check("doubao 句柄走 /v2/db-sd-max/assets",
@@ -638,9 +652,9 @@ def main():
                       and "前置视频提交失败" in str(by_idf.get("download-video", {}).get("detail", "")),
                       str({d["case_id"]: (d["verdict"], d.get("detail")) for d in retained_f2["details"]}))
                 counts_f2 = retained_f2["metrics"]["verdict_counts"]
-                check("计数 PASS=0 FAIL=1 SKIP=3",
+                check("计数 PASS=0 FAIL=1 SKIP=5",
                       counts_f2.get("PASS") == 0 and counts_f2.get("FAIL") == 1
-                      and counts_f2.get("SKIP") == 3, str(counts_f2))
+                      and counts_f2.get("SKIP") == 5, str(counts_f2))
                 check("顶层 verdict=fail", retained_f2.get("verdict") == "fail")
         finally:
             proc_sdmf.terminate()
