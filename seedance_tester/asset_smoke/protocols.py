@@ -124,10 +124,12 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "ark-assets": {
         # 火山方舟官方素材库（A1b，12 步完整模板 + 宽松判定）：素材库 Action 系
         # 仅支持 Access Key（HMAC-SHA256 签名，volc_signer.py，域名
-        # ark.cn-beijing.volcengineapi.com 多一段 engine）；视频面继续 API Key
-        # Bearer（ark.cn-beijing.volces.com）。判定放宽（asset_review_relaxed）：
-        # 官方素材库为虚拟人像 preview 库（GroupType 仅 AIGC、合规审核排队不可控），
-        # GetAsset 未 Active 记 SKIP 而非 FAIL，素材未 Active 时出片步连带 SKIP。
+        # ark.cn-beijing.volcengineapi.com）。视频面走智能视觉 Lumi（2026-11-10
+        # 真机测定：该通道 AK/SK 即可出片、支持 asset:// 引用素材库素材——假 ID
+        # 同步报 asset not found 证明引用被解析；ark 数据面 API Key 对账户不可用
+        # 时这是唯一视频通路）。判定放宽（asset_review_relaxed）：官方素材库为
+        # 虚拟人像 preview 库（GroupType 仅 AIGC、合规审核排队不可控），GetAsset
+        # 未 Active 记 SKIP 而非 FAIL，素材未 Active 时出片步连带 SKIP。
         # 前置：IAM AK/SK + 控制台签署授权函；测试素材需为合规虚拟人像图。
         "asset_family": "ark_action",
         "asset_action_endpoint": "/",
@@ -135,10 +137,27 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "asset_base_url": "https://ark.cn-beijing.volcengineapi.com",
         "asset_review_relaxed": True,
         "video_style": "ark_native",
-        "video_submit_endpoint": "/api/v3/contents/generations/tasks",
-        "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
-        "base_url": "https://ark.cn-beijing.volces.com",
-        "video_model": "doubao-seedance-2-5-260628",
+        "video_client_style": "lumi",
+        "lumi_base_url": "https://visual.volcengineapi.com",
+        "video_submit_endpoint": "/",
+        "video_status_endpoint": "/",
+        "base_url": "https://ark.cn-beijing.volcengineapi.com",
+        "video_model": "Seedance-2.0-fast",
+    },
+    "lumi": {
+        # 火山智能视觉 Lumi 视频生成（visual.volcengineapi.com，服务 cv、区域
+        # cn-north-1、AK/SK 签名，Version 2025-06-01）：直出 2 步（纯文本提交 →
+        # 轮询出片）。任务语义与 ark 原生族同构（status succeeded/failed、
+        # content.video_url 出片、asset:// 引用），全程不需要 API Key。模型别名
+        # Seedance-2.0-fast（真机映射到 doubao-seedance-2-0-fast-260128）。
+        "asset_family": "direct",
+        "video_style": "ark_native",
+        "video_client_style": "lumi",
+        "lumi_base_url": "https://visual.volcengineapi.com",
+        "video_submit_endpoint": "/",
+        "video_status_endpoint": "/",
+        "base_url": "https://visual.volcengineapi.com",
+        "video_model": "Seedance-2.0-fast",
     },
     # 新增协议照此格式追加；乖协议无需改任何客户端代码。
 }

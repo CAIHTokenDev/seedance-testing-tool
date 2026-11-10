@@ -61,8 +61,9 @@ def _origin(url: str) -> Tuple[str, str, int]:
 
 class VideoClient(BaseClient):
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
-                 recorder=None, protocol: str = "gateway"):
-        super().__init__(base_url, api_key, timeout=timeout, recorder=recorder)
+                 recorder=None, protocol: str = "gateway", request_signer=None):
+        super().__init__(base_url, api_key, timeout=timeout, recorder=recorder,
+                         request_signer=request_signer)
         spec = get_protocol(protocol)
         if spec is None:
             raise ValueError(f"未知接口协议: {protocol!r}（注册表支持：{', '.join(PROTOCOL_NAMES)}）")
@@ -338,3 +339,141 @@ class VideoClient(BaseClient):
             )
         finally:
             anonymous.close()
+
+
+# ---------------- 火山智能视觉对外通道（Lumi，cv/cn-north-1） ----------------
+# 2026-11-10 真机逐项验证：单域名 visual.volcengineapi.com 承载视频生成与素材库，
+# 纯 AK/SK HMAC 签名（无 API Key 概念），Version 2025-06-01。任务语义与 ark
+# 原生族同构（status queued/running/succeeded/failed、content.video_url 出片、
+# asset:// 素材引用——假 ID 同步报 asset not found 证明引用被解析），差别只在
+# 传输层：Action 系 query 参数 + 签名头。等待出片/下载逻辑直接继承 VideoClient
+# （video_style 仍按 ark_native 走 payload/轮询分支）。
+LUMI_VERSION = "2025-06-01"
+LUMI_REGION = "cn-north-1"
+LUMI_SERVICE = "cv"
+
+
+class LumiVideoClient(VideoClient):
+    def __init__(self, base_url: str, api_key: str = "", timeout: int = 30,
+                 recorder=None, ark_access_key: str = "", ark_secret_key: str = ""):
+        signer = None
+        if ark_access_key and ark_secret_key:
+            from .volc_signer import sign_request
+
+            def _signer(method, url, params, body_str,
+                        _ak=ark_access_key, _sk=ark_secret_key):
+                from urllib.parse import urlsplit as _urlsplit
+                parts = _urlsplit(url)
+                return sign_request(
+                    method=method, host=parts.hostname or "",
+                    path=parts.path or "/", query_params=params, body=body_str,
+                    access_key=_ak, secret_key=_sk,
+                    region=LUMI_REGION, service=LUMI_SERVICE)
+
+            signer = _signer
+        # protocol="ark" → video_style=ark_native：报文形状（content[] 顶层、
+        # asset:// 引用）与轮询终态判定全部复用。
+        super().__init__(base_url, api_key, timeout=timeout, recorder=recorder,
+                         protocol="ark", request_signer=signer)
+
+    def build_payload(self, model: str, prompt: str, asset_id: str = "",
+                      duration: int = 5, resolution: str = "720p",
+                      ratio: str = "16:9") -> Dict[str, Any]:
+        payload = super().build_payload(model, prompt, asset_id, duration,
+                                        resolution, ratio)
+        payload["generate_audio"] = False
+        return payload
+
+    def submit_video_generation(
+        self,
+        model: str,
+        prompt: str,
+        asset_id: str = "",
+        duration: int = 5,
+        resolution: str = "720p",
+        ratio: str = "16:9",
+    ) -> Tuple[Dict[str, Any], str]:
+        payload = self.build_payload(model, prompt, asset_id, duration, resolution, ratio)
+        # Lumi 端点恒为根路径 + Action query（cv 按 query 里的 Action 路由、对
+        # 路径不敏感）；继承自 ark spec 的 submit_endpoint 是 REST 路径模板，
+        # 不可用——必须用字面 "/"。
+        resp = self.request("POST", "/",
+                            params={"Action": "CreateLumiVideoTask",
+                                    "Version": LUMI_VERSION},
+                            data=payload)
+        header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
+        try:
+            data = resp.json()
+        except Exception:
+            raise AssetApiError(
+                message=f"提交视频生成返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                status_code=resp.status_code,
+                request_id=header_req_id,
+                action="SubmitVideoGeneration",
+            )
+        req_id = self.extract_request_id(resp, data) or header_req_id
+        # 双错误形态（真机实测）：HTTP 非 200 走 openai 风格 {"error":{...}}；
+        # HTTP 200 业务错走 cv 风格 {"code":2004xx,"message":...}（asset not
+        # found=200441、任务态不可删=200464）。
+        code = data.get("code") if isinstance(data, dict) else None
+        if resp.status_code != 200 or (code is not None and code not in (0, 200, "success")):
+            err = data.get("error") if isinstance(data, dict) else None
+            err_msg = err.get("message") if isinstance(err, dict) else (
+                data.get("message") if isinstance(data, dict) else resp.text)
+            raise AssetApiError(
+                message=f"视频生成任务提交失败: {err_msg}",
+                status_code=resp.status_code,
+                request_id=req_id,
+                action="SubmitVideoGeneration",
+                response_body=data,
+            )
+        return data, req_id
+
+    def get_video_generation_status(self, task_id: str) -> Tuple[Dict[str, Any], str]:
+        # 同提交侧：字面 "/"（status_template 继承自 ark spec 是带 {task_id} 的
+        # REST 模板，未替换的花括号会被转义进 URL 导致签名/路由混乱）。
+        resp = self.request("GET", "/",
+                            params={"Action": "QueryLumiVideoTask",
+                                    "Version": LUMI_VERSION,
+                                    "id": task_id})
+        header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
+        try:
+            data = resp.json()
+        except Exception:
+            raise AssetApiError(
+                message=f"查询视频状态返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                status_code=resp.status_code,
+                request_id=header_req_id,
+                action="GetVideoGenerationStatus",
+            )
+        req_id = self.extract_request_id(resp, data) or header_req_id
+        code = data.get("code") if isinstance(data, dict) else None
+        # 任务不存在等业务错以 HTTP 200 + {"code":2004xx,"message"} 返回
+        if resp.status_code != 200 or (code is not None and code not in (0, 200, "success")):
+            err_msg = (data.get("message") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
+            raise AssetApiError(
+                message=f"查询视频生成状态失败: {err_msg}",
+                status_code=resp.status_code,
+                request_id=req_id,
+                action="GetVideoGenerationStatus",
+                response_body=data,
+            )
+        return data, req_id
+
+
+def make_video_client(settings, recorder=None) -> VideoClient:
+    """按注册表 video_client_style 构造视频客户端：lumi = 火山智能视觉对外通道
+    （AK/SK 签名、无需 API Key，域名取注册表 lumi_base_url），其余 = 传统
+    VideoClient（渠道 API Key Bearer，域名跟随 settings.base_url）。"""
+    spec = get_protocol(settings.protocol) or {}
+    if spec.get("video_client_style") == "lumi":
+        return LumiVideoClient(
+            base_url=spec.get("lumi_base_url") or settings.base_url,
+            api_key=settings.api_key,
+            timeout=settings.request_timeout,
+            recorder=recorder,
+            ark_access_key=settings.ark_access_key,
+            ark_secret_key=settings.ark_secret_key)
+    return VideoClient(base_url=settings.base_url, api_key=settings.api_key,
+                       timeout=settings.request_timeout, recorder=recorder,
+                       protocol=settings.protocol)

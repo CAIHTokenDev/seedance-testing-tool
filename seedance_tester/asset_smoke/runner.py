@@ -28,7 +28,7 @@ from .reporter import SmokeReporter, file_sha256
 from .protocols import PROTOCOL_NAMES, get_protocol, is_direct_family, is_handle_family
 from .video_client import upstream_task_id
 from .settings import Settings
-from .video_client import VideoClient
+from .video_client import VideoClient, make_video_client
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -138,7 +138,12 @@ def run_smoke(args: argparse.Namespace) -> int:
         print(f"   注册表可选值：{' / '.join(PROTOCOL_NAMES)}（见 seedance_tester/asset_smoke/protocols.py；配置 protocol 或 --protocol）", file=sys.stderr)
         return EXIT_CONFIG
 
-    if not settings.has_valid_key():
+    # 全 AK/SK 通道（视频面 lumi + 素材面签名，如 ark-assets/lumi）不使用
+    # API Key：AK/SK 齐备时跳过密钥门控（平台侧任务仍会带渠道 Key，不受影响）。
+    _spec_pre = get_protocol(settings.protocol) or {}
+    _aksk_only = (_spec_pre.get("video_client_style") == "lumi"
+                  and settings.ark_access_key and settings.ark_secret_key)
+    if not _aksk_only and not settings.has_valid_key():
         print("❌ 未检测到有效的 API Key", file=sys.stderr)
         print("   请在 configs/asset-smoke/asset-smoke.yaml 配置 api_key，"
               "或设置环境变量 SEEDANCE_API_KEY，或传 --api-key。", file=sys.stderr)
@@ -201,9 +206,7 @@ def run_smoke(args: argparse.Namespace) -> int:
                                ark_access_key=settings.ark_access_key,
                                ark_secret_key=settings.ark_secret_key,
                                project_name=settings.project_name)
-    video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
-                               timeout=settings.request_timeout, recorder=recorder,
-                               protocol=settings.protocol)
+    video_client = make_video_client(settings, recorder)
 
     retained_group_id = None
     retained_asset_id = None
@@ -775,9 +778,7 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
     print(f"🌐 服务端点: {settings.base_url}")
     print("=" * 85 + "\n")
 
-    video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
-                               timeout=settings.request_timeout, recorder=recorder,
-                               protocol=settings.protocol)
+    video_client = make_video_client(settings, recorder)
 
     video_task_id = None
 
@@ -976,9 +977,7 @@ def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:
     handle_client = HandleClient(base_url=settings.base_url, api_key=settings.api_key,
                                  timeout=settings.request_timeout, recorder=recorder,
                                  endpoint=spec.get("handle_endpoint", "/v2/sd-max/assets"))
-    video_client = VideoClient(base_url=settings.base_url, api_key=settings.api_key,
-                               timeout=settings.request_timeout, recorder=recorder,
-                               protocol=settings.protocol)
+    video_client = make_video_client(settings, recorder)
 
     retained_handle_id = None
     video_task_id = None

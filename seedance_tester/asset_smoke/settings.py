@@ -154,11 +154,13 @@ class Settings:
             new_protocol = normalize_protocol(protocol)
             if new_protocol != self.protocol:
                 self.protocol = new_protocol
-                # base_url 是按旧协议自动推导的（当前值还是某协议的默认目标，用户没显式给）
-                # 时跟随新协议切换；显式配置过的地址不动。
+                # base_url / 默认模型是按旧协议自动推导的（当前值还是某协议的默认
+                # 目标，用户没显式给）时跟随新协议切换；显式配置过的地址/模型不动。
                 if not base_url and self.base_url in set(DEFAULT_BASE_URLS.values()):
                     self.base_url = normalize_base_url(
                         DEFAULT_BASE_URLS.get(self.protocol, self.base_url))
+                if not model and self.video_model in set(DEFAULT_VIDEO_MODELS.values()):
+                    self.video_model = DEFAULT_VIDEO_MODELS.get(self.protocol, self.video_model)
         if base_url:
             self.base_url = normalize_base_url(base_url)
         if ark_access_key:
