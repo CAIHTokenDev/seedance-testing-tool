@@ -80,6 +80,26 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://lxrouter.xinlx.com",
         "video_model": "seedance-2.0",
     },
+    "tokenlio": {
+        # TokenLio 网关（api.tokenlio.ai，API Key Bearer）：素材面 ark Action 家族
+        # （Version 2024-01-01、ResponseMetadata 信封、asset:// 句柄、
+        # Pending/Processing/Active/Failed 状态机；/api/v3/assets?Action= 与
+        # /?Action= 双路径等价，取前者）。视频面 ark_native 同构：
+        # /api/v3/contents/generations/tasks + /{id}，content[] 顶层、role 与
+        # 媒体对象同级、status queued/running/succeeded/failed/cancelled/expired、
+        # 出片 content.video_url；模型目录别名 seedance-2.0 / seedance-2.5 /
+        # seedance-2.0-mini（非 doubao-seedance-* 原名）。怪癖：删组级联删组内
+        # 素材；DELETE 不接受 running 态；删除不退款不撤任务；写操作幂等头
+        # X-Tokenlio-Operation-Id（冒烟不依赖）。
+        "asset_family": "ark_action",
+        "asset_action_endpoint": "/api/v3/assets",
+        "asset_list_style": "filter_wrapped",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+        "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+        "base_url": "https://api.tokenlio.ai",
+        "video_model": "seedance-2.0",
+    },
     "seedance-max": {
         # dreamina Seedance 全能参考（model.service-inference.ai）：素材为 REST 句柄族
         # （POST /v2/sd-max/assets 上传拿 mva- 句柄、GET 同路径/{id} 轮询 Active；
