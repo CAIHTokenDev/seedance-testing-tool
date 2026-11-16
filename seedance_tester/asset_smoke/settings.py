@@ -116,6 +116,10 @@ class Settings:
         self.project_name = (
             os.getenv("ARK_PROJECT_NAME") or self.raw_data.get("project_name") or ""
         ).strip()
+        # 自定义协议档案（custom 协议 / 命名协议微调）：yaml protocol_profile 段；
+        # CLI --protocol-profile（内联 JSON）在 apply_overrides 里覆盖。
+        self.protocol_profile = self.raw_data.get("protocol_profile") or {}
+        self.effective_spec: dict = {}
 
         timeouts = self.raw_data.get("timeouts") or {}
         self.request_timeout = int(timeouts.get("request", 30))
@@ -147,7 +151,8 @@ class Settings:
                         ark_access_key: str | None = None,
                         ark_secret_key: str | None = None,
                         face_image_url: str | None = None,
-                        project_name: str | None = None) -> None:
+                        project_name: str | None = None,
+                        protocol_profile: dict | None = None) -> None:
         if api_key:
             self.api_key = api_key.strip()
         if protocol:
@@ -157,10 +162,13 @@ class Settings:
                 # base_url / 默认模型是按旧协议自动推导的（当前值还是某协议的默认
                 # 目标，用户没显式给）时跟随新协议切换；显式配置过的地址/模型不动。
                 if not base_url and self.base_url in set(DEFAULT_BASE_URLS.values()):
-                    self.base_url = normalize_base_url(
-                        DEFAULT_BASE_URLS.get(self.protocol, self.base_url))
+                    default_url = DEFAULT_BASE_URLS.get(self.protocol, "")
+                    if default_url:
+                        self.base_url = normalize_base_url(default_url)
                 if not model and self.video_model in set(DEFAULT_VIDEO_MODELS.values()):
-                    self.video_model = DEFAULT_VIDEO_MODELS.get(self.protocol, self.video_model)
+                    default_model = DEFAULT_VIDEO_MODELS.get(self.protocol, "")
+                    if default_model:
+                        self.video_model = default_model
         if base_url:
             self.base_url = normalize_base_url(base_url)
         if ark_access_key:
@@ -171,6 +179,8 @@ class Settings:
             self.face_image_url = face_image_url.strip()
         if project_name is not None and project_name.strip():
             self.project_name = project_name.strip()
+        if protocol_profile is not None:
+            self.protocol_profile = protocol_profile or {}
         if task_tag:
             self.task_tag = _sanitize_tag(task_tag)
             self.output_dir = self.output_root / f"{self.task_tag}_{self.task_timestamp}"

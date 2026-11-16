@@ -43,7 +43,8 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, List, Optional
 
 PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "gateway": {
@@ -179,8 +180,78 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://visual.volcengineapi.com",
         "video_model": "Seedance-2.0-fast",
     },
+    "custom": {
+        # 自定义协议档案（前端探测/填表生成 protocol_profile，CLI --protocol-profile
+        # 内联 JSON 传入）：全部维度由档案提供/覆盖，此处仅是无害兜底（平台提交时
+        # 仍会按白名单校验档案，custom 须显式给 base_url 与素材路径）。字段校验见
+        # validate_profile；未知字段拒绝。
+        "asset_family": "direct",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+        "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+        "base_url": "",
+        "video_model": "",
+    },
     # 新增协议照此格式追加；乖协议无需改任何客户端代码。
 }
+
+# protocol_profile 允许覆盖的字段白名单（前端探测/填表与 CLI 档案共用）。
+PROFILE_FIELDS = (
+    "asset_family", "asset_action_endpoint", "handle_endpoint", "asset_list_style",
+    "video_style", "video_client_style", "video_submit_endpoint",
+    "video_status_endpoint", "asset_base_url", "lumi_base_url",
+    "video_model", "asset_review_relaxed",
+)
+_PROFILE_PATH_RE = re.compile(r"^/[A-Za-z0-9/_.{}\-]*$")
+
+
+def validate_profile(profile: Any) -> List[str]:
+    """protocol_profile 白名单校验，返回错误列表（空 = 通过）。与注册表同源：
+    枚举取值与客户端分支一一对应，路径字段须以 / 开头（工具按 base_url + path 拼）。"""
+    if not isinstance(profile, dict):
+        return ["protocol_profile 须为 JSON 对象"]
+    errs: List[str] = []
+    unknown = sorted(set(map(str, profile)) - set(PROFILE_FIELDS))
+    if unknown:
+        errs.append(f"含未知字段: {', '.join(unknown)}（允许: {', '.join(PROFILE_FIELDS)}）")
+    fam = profile.get("asset_family")
+    if fam is not None and fam not in ("ark_action", "handle_rest", "direct"):
+        errs.append("asset_family 仅限 ark_action / handle_rest / direct")
+    ls = profile.get("asset_list_style")
+    if ls is not None and ls not in ("filter_wrapped", "top_level"):
+        errs.append("asset_list_style 仅限 filter_wrapped / top_level")
+    vs = profile.get("video_style")
+    if vs is not None and vs not in ("ark_native", "gateway_shell"):
+        errs.append("video_style 仅限 ark_native / gateway_shell")
+    vcs = profile.get("video_client_style")
+    if vcs is not None and vcs != "lumi":
+        errs.append("video_client_style 仅限 lumi（留空走传统 API Key 客户端）")
+    arr = profile.get("asset_review_relaxed")
+    if arr is not None and not isinstance(arr, bool):
+        errs.append("asset_review_relaxed 须为布尔")
+    for key in ("asset_action_endpoint", "handle_endpoint", "video_submit_endpoint",
+                "video_status_endpoint", "asset_base_url", "lumi_base_url"):
+        v = profile.get(key)
+        if v is None:
+            continue
+        if not isinstance(v, str) or not _PROFILE_PATH_RE.match(v):
+            errs.append(f"{key} 须为以 / 开头的路径（允许字母数字与 / _ . {{ }} -）")
+        elif len(v) > 256:
+            errs.append(f"{key} 长度不得超过 256")
+    vm = profile.get("video_model")
+    if vm is not None and (not isinstance(vm, str) or not 1 <= len(vm) <= 128):
+        errs.append("video_model 须为 1~128 字符字符串")
+    return errs
+
+
+def effective_protocol(name: str, profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """注册表 spec 与 protocol_profile 合并（档案字段优先）。custom 协议的全部
+    维度来自档案；命名协议也可用档案微调路径/风格而不改注册表。调用方先经
+    validate_profile 校验。"""
+    base = dict(get_protocol(name) or {})
+    if profile:
+        base.update({k: v for k, v in profile.items() if k in PROFILE_FIELDS})
+    return base
 
 DEFAULT_PROTOCOL = "gateway"
 PROTOCOL_NAMES = tuple(PROTOCOL_REGISTRY)

@@ -61,10 +61,11 @@ def _origin(url: str) -> Tuple[str, str, int]:
 
 class VideoClient(BaseClient):
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
-                 recorder=None, protocol: str = "gateway", request_signer=None):
+                 recorder=None, protocol: str = "gateway", request_signer=None,
+                 spec: Optional[Dict[str, Any]] = None):
         super().__init__(base_url, api_key, timeout=timeout, recorder=recorder,
                          request_signer=request_signer)
-        spec = get_protocol(protocol)
+        spec = spec if spec is not None else get_protocol(protocol)
         if spec is None:
             raise ValueError(f"未知接口协议: {protocol!r}（注册表支持：{', '.join(PROTOCOL_NAMES)}）")
         self.protocol = protocol
@@ -465,7 +466,7 @@ def make_video_client(settings, recorder=None) -> VideoClient:
     """按注册表 video_client_style 构造视频客户端：lumi = 火山智能视觉对外通道
     （AK/SK 签名、无需 API Key，域名取注册表 lumi_base_url），其余 = 传统
     VideoClient（渠道 API Key Bearer，域名跟随 settings.base_url）。"""
-    spec = get_protocol(settings.protocol) or {}
+    spec = getattr(settings, "effective_spec", None) or get_protocol(settings.protocol) or {}
     if spec.get("video_client_style") == "lumi":
         return LumiVideoClient(
             base_url=spec.get("lumi_base_url") or settings.base_url,
@@ -476,4 +477,4 @@ def make_video_client(settings, recorder=None) -> VideoClient:
             ark_secret_key=settings.ark_secret_key)
     return VideoClient(base_url=settings.base_url, api_key=settings.api_key,
                        timeout=settings.request_timeout, recorder=recorder,
-                       protocol=settings.protocol)
+                       protocol=settings.protocol, spec=spec)

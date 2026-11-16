@@ -25,7 +25,8 @@ from .base_client import AssetApiError, ExchangeRecorder
 from .handle_client import HandleClient
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
-from .protocols import PROTOCOL_NAMES, get_protocol, is_direct_family, is_handle_family
+from .protocols import (PROTOCOL_NAMES, effective_protocol, get_protocol,
+                        validate_profile)
 from .video_client import upstream_task_id
 from .settings import Settings
 from .video_client import VideoClient, make_video_client
@@ -97,6 +98,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--ark-secret-key", help="火山 IAM Secret Access Key（也可用环境变量 ARK_SECRET_KEY）")
     ap.add_argument("--face-image-url", help="虚拟人脸测试图 URL（可选段：配置后各模板追加虚拟人脸参考出片验证；未配置时人脸段 SKIP）")
     ap.add_argument("--project-name", help="火山项目名（可选：注入素材库 Action 的 ProjectName；子账号项目级授权时须与授权项目一致，默认走官方 default）")
+    ap.add_argument("--protocol-profile", help="自定义协议档案（内联 JSON；字段白名单与校验见 protocols.validate_profile。custom 协议必填 base_url/素材路径，命名协议可微调路径与风格）")
     ap.add_argument("--asset-base-url", help="覆盖素材面独立域名（ark-assets 的素材库在 volcengineapi.com，与视频域名不同）")
     return ap.parse_args(argv)
 
@@ -126,11 +128,39 @@ def run_smoke(args: argparse.Namespace) -> int:
                              ark_secret_key=getattr(args, "ark_secret_key", None),
                              face_image_url=getattr(args, "face_image_url", None),
                              project_name=getattr(args, "project_name", None))
+    # 自定义协议档案：CLI 内联 JSON 优先于 yaml protocol_profile 段；校验失败
+    # 即配置错误退出（与未知协议同级）。
+    profile = settings.protocol_profile if isinstance(settings.protocol_profile, dict) else {}
+    _pp_raw = (getattr(args, "protocol_profile", None) or "").strip()
+    if _pp_raw:
+        import json as _json
+        try:
+            parsed = _json.loads(_pp_raw)
+        except ValueError as e:
+            print(f"❌ --protocol-profile 不是合法 JSON: {e}", file=sys.stderr)
+            return EXIT_CONFIG
+        if not isinstance(parsed, dict):
+            print("❌ --protocol-profile 须为 JSON 对象", file=sys.stderr)
+            return EXIT_CONFIG
+        profile = parsed
+    if profile:
+        perrs = validate_profile(profile)
+        if perrs:
+            print("❌ protocol_profile 校验失败：", file=sys.stderr)
+            for e in perrs:
+                print(f"   - {e}", file=sys.stderr)
+            return EXIT_CONFIG
+    settings.protocol_profile = profile
+    settings.effective_spec = effective_protocol(settings.protocol, profile)
+    # 档案显式给出 video_model 时直接生效（custom 无注册表默认模型可跟随，
+    # 命名协议亦可用档案覆盖默认——与 --model 同级，档案优先于 yaml 默认）。
+    if profile.get("video_model"):
+        settings.video_model = profile["video_model"]
     # 素材面独立域名（ark-assets：素材库在 volcengineapi.com，与视频域名不同；
     # mock 双端口测试显式传 --asset-base-url）。优先级：显式 CLI > 协议注册表
     # asset_base_url > 回落 base_url（旧协议素材与视频同域）。
     settings.asset_base_url = (getattr(args, "asset_base_url", None) or "").strip().rstrip("/") \
-        or (get_protocol(settings.protocol) or {}).get("asset_base_url") \
+        or settings.effective_spec.get("asset_base_url") \
         or None
 
     if settings.protocol not in PROTOCOL_NAMES:
@@ -140,8 +170,7 @@ def run_smoke(args: argparse.Namespace) -> int:
 
     # 全 AK/SK 通道（视频面 lumi + 素材面签名，如 ark-assets/lumi）不使用
     # API Key：AK/SK 齐备时跳过密钥门控（平台侧任务仍会带渠道 Key，不受影响）。
-    _spec_pre = get_protocol(settings.protocol) or {}
-    _aksk_only = (_spec_pre.get("video_client_style") == "lumi"
+    _aksk_only = (settings.effective_spec.get("video_client_style") == "lumi"
                   and settings.ark_access_key and settings.ark_secret_key)
     if not _aksk_only and not settings.has_valid_key():
         print("❌ 未检测到有效的 API Key", file=sys.stderr)
@@ -150,13 +179,28 @@ def run_smoke(args: argparse.Namespace) -> int:
         print(f"   当前读取的配置: {settings.config_path}", file=sys.stderr)
         return EXIT_CONFIG
 
-    # 步骤模板按素材协议族分流（注册表 asset_family 维度）：Ark Action 族走
-    # 完整 12 步，句柄族（仅上传+查询、无删除端点）走 lite 4 步，直出族
-    # （无素材面，火山官方直连）走直出 lite 2 步。
-    if is_direct_family(settings.protocol):
+    # custom 协议的必需档案字段：base_url 与（按素材族）素材路径缺失即退出——
+    # 注册表 custom 兜底只有视频直出路径，素材面维度必须显式给。
+    if settings.protocol == "custom":
+        missing = []
+        if not settings.base_url:
+            missing.append("Base URL（--base-url 或 yaml base_url）")
+        fam = settings.effective_spec.get("asset_family")
+        if fam == "ark_action" and not settings.effective_spec.get("asset_action_endpoint"):
+            missing.append("protocol_profile.asset_action_endpoint（素材 Action 路径）")
+        if fam == "handle_rest" and not settings.effective_spec.get("handle_endpoint"):
+            missing.append("protocol_profile.handle_endpoint（句柄路径）")
+        if missing:
+            print("❌ custom 协议缺少必需字段：" + "；".join(missing), file=sys.stderr)
+            return EXIT_CONFIG
+
+    # 步骤模板按素材协议族分流（effective_spec 的 asset_family 维度：注册表 ∪
+    # 档案覆盖）：Ark Action 族走完整 12 步，句柄族（仅上传+查询、无删除端点）
+    # 走 lite 4 步，直出族（无素材面）走直出 lite 2 步。
+    if settings.effective_spec.get("asset_family") == "direct":
         return _run_smoke_direct(args, settings)
 
-    if is_handle_family(settings.protocol):
+    if settings.effective_spec.get("asset_family") == "handle_rest":
         return _run_smoke_handle(args, settings)
 
     settings.prepare_output_dir()
@@ -197,12 +241,12 @@ def run_smoke(args: argparse.Namespace) -> int:
     print(f"🌐 服务端点: {settings.base_url}")
     print("=" * 85 + "\n")
 
-    spec = get_protocol(settings.protocol) or {}
+    spec = settings.effective_spec
     relaxed = bool(spec.get("asset_review_relaxed"))
     asset_base = settings.asset_base_url or settings.base_url
     asset_client = AssetClient(base_url=asset_base, api_key=settings.api_key,
                                timeout=settings.request_timeout, recorder=recorder,
-                               protocol=settings.protocol,
+                               protocol=settings.protocol, spec=spec,
                                ark_access_key=settings.ark_access_key,
                                ark_secret_key=settings.ark_secret_key,
                                project_name=settings.project_name)
@@ -965,7 +1009,7 @@ def _run_smoke_handle(args: argparse.Namespace, settings: Settings) -> int:
         "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",
     ]
 
-    spec = get_protocol(settings.protocol) or {}
+    spec = settings.effective_spec
     print("\n" + "=" * 85)
     print("🚀 句柄族素材与视频生成冒烟测试（lite 4 步）")
     print(f"📁 专属输出目录: {settings.output_dir}")

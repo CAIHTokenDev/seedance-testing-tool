@@ -22,7 +22,7 @@ class AssetClient(BaseClient):
     def __init__(self, base_url: str, api_key: str, timeout: int = 30,
                  recorder=None, protocol: str = "gateway",
                  ark_access_key: str = "", ark_secret_key: str = "",
-                 project_name: str = ""):
+                 project_name: str = "", spec: Optional[Dict[str, Any]] = None):
         # AK/SK 齐备时启用火山 V4 请求签名（官方素材库 Action 系仅支持 Access Key
         # 鉴权）；签名头覆盖 session 的 Bearer。二者任缺其一按 Bearer 走（在官方
         # 端点上会以验签失败暴露）。
@@ -43,7 +43,7 @@ class AssetClient(BaseClient):
             signer = _signer
         super().__init__(base_url, api_key, timeout=timeout, recorder=recorder,
                          request_signer=signer)
-        spec = get_protocol(protocol)
+        spec = spec if spec is not None else get_protocol(protocol)
         if spec is None:
             raise ValueError(f"未知接口协议: {protocol!r}（注册表支持：{', '.join(PROTOCOL_NAMES)}）")
         self.protocol = protocol
