@@ -214,8 +214,11 @@ class VideoClient(BaseClient):
                     if isinstance(outputs, list):
                         video_url = next((u for u in outputs
                                           if isinstance(u, str) and u.startswith("http")), None)
+                    # video_url 兼容回退：content.video_url（官方系）→ 顶层
+                    # video_url（部分中转把出片直链挂在任务对象顶层）
                     video_url = video_url or (content or {}).get("video_url") \
-                        or (content or {}).get("original_video_url")
+                        or (content or {}).get("original_video_url") \
+                        or (data.get("video_url") if isinstance(data, dict) else None)
                     if not video_url:
                         raise AssetApiError(
                             message=f"视频任务状态为 {status}，但未找到 outputs/content.video_url: {data}",
