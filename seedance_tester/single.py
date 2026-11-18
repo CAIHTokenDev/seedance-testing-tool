@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 from . import analyzer, authenticity, billing, ensure_utf8_stdio, scorer
 from .analyzer import ProbeError
 from .client import ApiError, BaseClient, make_client, upstream_task_id_from_raw
-from .config import ApiConf, BaselineConf, RESOLUTIONS, VALID_API_TYPES, Target, VlmConf
+from .config import ApiConf, BaselineConf, RESOLUTIONS, VALID_API_TYPES, Target, VlmConf, _parse_aspect_ratio, ratio_dims
 
 # 与 run.py 的 resolution_wh 同口径：分辨率只按目标配置，没有全局设置
 _EXIT_OK, _EXIT_RUN, _EXIT_CONF, _EXIT_DEP = 0, 1, 2, 3
@@ -127,6 +127,7 @@ def target_from_json(raw: str) -> Target:
         ),
         mock=d.get("mock") or {},
         resolution=res,
+        aspect_ratio=_parse_aspect_ratio(d.get("aspect_ratio"), "target aspect_ratio"),
     )
 
 
@@ -157,19 +158,32 @@ def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
     name = case.get("name", f"case{case_index}")
     # 分辨率覆盖口径与 run.py 一致：目标级 > 用例默认。覆盖时请求与兑现下限
     # （min_width/min_height）同步改写，时长/帧率下限不变。
+    # 画幅比：目标级显式下发（平台默认 16:9）；非 16:9 时请求宽高与兑现下限
+    # 同步换算（9:16 互换/1:1 取短边/4:3、21:9 保高度档缩放），审核口径才成立。
+    ar = target.aspect_ratio or "16:9"
     if target.resolution:
         ow, oh = RESOLUTIONS[target.resolution]
+        ow, oh = ratio_dims(ow, oh, ar)
         case = dict(case, resolution=target.resolution, min_width=ow, min_height=oh)
+    elif ar != "16:9":
+        case = dict(case, ratio=ar,
+                    min_width=ratio_dims(case.get("min_width", 1920),
+                                         case.get("min_height", 1080), ar)[0],
+                    min_height=ratio_dims(case.get("min_width", 1920),
+                                          case.get("min_height", 1080), ar)[1])
 
-    req_w, req_h = RESOLUTIONS.get(str(case.get("resolution", "1080p")).lower(), (1920, 1080))
+    req_w, req_h = ratio_dims(
+        RESOLUTIONS.get(str(case.get("resolution", "1080p")).lower(), (1920, 1080))[0],
+        RESOLUTIONS.get(str(case.get("resolution", "1080p")).lower(), (1920, 1080))[1], ar)
     req = {
         "resolution": case.get("resolution", "1080p"),
+        "aspect_ratio": ar,
         "width": req_w, "height": req_h,
         "duration_s": case.get("duration_s", 10),
         "fps": case.get("fps", 24),
     }
     params = {"resolution": req["resolution"], "duration_s": req["duration_s"],
-              "fps": req["fps"]}
+              "fps": req["fps"], "aspect_ratio": ar}
 
     out: Dict[str, Any] = {
         "ok": False, "case": name, "index": case_index, "round": round_no,

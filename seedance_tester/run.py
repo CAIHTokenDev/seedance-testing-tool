@@ -28,7 +28,7 @@ from . import __version__, ensure_utf8_stdio
 from . import billing
 from .analyzer import analyze_video, ProbeError, require_ffprobe
 from .client import BaseClient, make_client, ApiError
-from .config import Config, Target, load_config, RESOLUTIONS
+from .config import Config, Target, load_config, RESOLUTIONS, ratio_dims
 from .report import render_report, html_to_pdf, collect_resolutions
 from . import scorer
 from .capabilities import (plan_capabilities, prepare_capabilities, run_capabilities,
@@ -123,11 +123,23 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
     # 适配有上限的渠道（如锁 720p 的网关）；覆盖时请求与兑现下限（min_width/height）同步改写，
     # 时长/帧率下限不变。
     res_override = target.resolution
+    # 画幅比：目标级显式下发（平台默认 16:9）。非 16:9 时请求宽高与兑现下限
+    # （min_width/min_height）同步换算——用例阈值本身以 16:9 为前提，渠道默认
+    # 画幅偏离时 1080p 档位即使足额兑现也会挂在 1920 宽下（系统性误判）。
+    ar_eff = getattr(target, "aspect_ratio", "") or "16:9"
     if res_override:
         ow, oh = resolution_wh(res_override)
+        ow, oh = ratio_dims(ow, oh, ar_eff)
         cases = [dict(c, resolution=res_override, min_width=ow, min_height=oh)
                  for c in cases]
         log(f"分辨率覆盖: {res_override}（config 设定，请求与兑现下限同步改为 {ow}×{oh}）")
+    if ar_eff != "16:9":
+        cases = [dict(c, ratio=ar_eff,
+                      min_width=ratio_dims(c.get("min_width", 1920),
+                                           c.get("min_height", 1080), ar_eff)[0],
+                      min_height=ratio_dims(c.get("min_width", 1920),
+                                            c.get("min_height", 1080), ar_eff)[1]) for c in cases]
+        log(f"画幅覆盖: {ar_eff}（请求与兑现下限同步换算）")
 
     if save_baseline:
         log(f"固化轮：每用例只跑 1 次（跳过混池重复），共 {len(tasks)} 次生成")
@@ -145,15 +157,18 @@ def run_target(cfg: Config, target: Target, cases: List[Dict[str, Any]],
             done += 1
             name = case.get("name", f"case{ci}")
             log(f"({done}/{total_runs}) {name} 第{rnd}轮 提交…")
+            ar = case.get("ratio") or getattr(target, "aspect_ratio", "") or "16:9"
             req_w, req_h = resolution_wh(case.get("resolution", "1080p"))
+            req_w, req_h = ratio_dims(req_w, req_h, ar)
             req = {
                 "resolution": case.get("resolution", "1080p"),
+                "aspect_ratio": ar,
                 "width": req_w, "height": req_h,
                 "duration_s": case.get("duration_s", 10),
                 "fps": case.get("fps", 24),
             }
             params = {"resolution": req["resolution"], "duration_s": req["duration_s"],
-                      "fps": req["fps"]}
+                      "fps": req["fps"], "aspect_ratio": ar}
             rec: Dict[str, Any] = {
                 "case": name, "round": rnd, "request": req, "ok": False,
             }

@@ -438,6 +438,10 @@ class ArkClient(BaseClient):
             body["duration"] = int(params["duration_s"])
         if params.get("fps"):
             body["fps"] = int(params["fps"])
+        if params.get("aspect_ratio"):
+            # JSON 顶层 ratio：官方/tokenlio/Lumi 通行字段；标准 ark 忽略未知
+            # 字段，双路携参（prompt 后缀 --ratio 同步由 _param_suffix 生成）。
+            body["ratio"] = params["aspect_ratio"]
         return body
 
     def image_input_support(self, transport: str) -> bool:

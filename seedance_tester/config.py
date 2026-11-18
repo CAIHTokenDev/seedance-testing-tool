@@ -26,6 +26,32 @@ RESOLUTIONS = {
 }
 
 
+_ASPECT_RE = re.compile(r"^\d{1,2}:\d{1,2}$")
+
+
+def _parse_aspect_ratio(v: Any, where: str) -> str:
+    if v in (None, ""):
+        return "16:9"
+    s = str(v).strip()
+    if s == "adaptive" or _ASPECT_RE.match(s):
+        return s
+    raise ValueError(f"{where} 的 aspect_ratio 无效: {v!r}（须为 N:M 或 adaptive）")
+
+
+def ratio_dims(w: int, h: int, ar: str):
+    """按画幅比调整 16:9 基准宽高：9:16 互换、1:1 取短边、4:3/21:9 保高度档缩放。
+    供请求宽高与用例兑现下限（min_width/min_height）共用。"""
+    if ar == "9:16":
+        return h, w
+    if ar == "1:1":
+        return h, h
+    if ar == "4:3":
+        return int(h * 4 / 3), h
+    if ar == "21:9":
+        return int(h * 21 / 9), h
+    return w, h
+
+
 def _parse_resolution(v: Any, where: str) -> Optional[str]:
     """校验分辨率写法（不填返回 None=用 prompts.json 用例各自的分辨率）。"""
     if v in (None, ""):
@@ -100,6 +126,9 @@ class Target:
     vlm: VlmConf = field(default_factory=VlmConf)
     mock: Dict[str, Any] = field(default_factory=dict)  # demo 用：本地合成参数
     resolution: Optional[str] = None  # 该目标的测试分辨率覆盖（> run.resolution > 用例默认）
+    # 画幅比（16:9 默认；9:16/1:1/4:3/21:9/adaptive）：显式发送以稳定尺寸核对与
+    # 计费审计基线——不发时渠道用自家默认画幅，同档位出片宽高不可比。
+    aspect_ratio: str = "16:9"
 
     @property
     def slug(self) -> str:
@@ -278,6 +307,8 @@ def load_config(path: str) -> Config:
             mock=m.get("mock", {}) or {},
             resolution=_parse_resolution(m.get("resolution"),
                                          f"models[{i}] ({channel}) resolution"),
+            aspect_ratio=_parse_aspect_ratio(m.get("aspect_ratio"),
+                                             f"models[{i}] ({channel}) aspect_ratio"),
         ))
 
     # 注意：baselines/baselines.yaml 是固化轮的输出记录，运行时不读——
