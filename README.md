@@ -8,8 +8,8 @@
 压测独立使用（不经平台）：
 
 ```powershell
-# 独立 CLI：YAML 模板在 configs/quality-check/stress_*.yaml（standard_t2v/ark/ark-lytokens/openai_video/minimax/wan2.1/qwen2_vl）
-python -m seedance_tester.videostress_cli -f configs\quality-check\stress_openai_video_benchmark.yaml
+# 独立 CLI：YAML 模板在 configs/stress_*.yaml（已迁移到 configs 根，共 6 份；standard_t2v/ark/ark-lytokens/openai_video/minimax/wan2.1/qwen2_vl）
+python -m seedance_tester.videostress_cli -f configs\stress_openai_video_benchmark.yaml
 
 # 平台逐档入口（平台内部调用；也可手动验证）：
 python -m seedance_tester.videostress_single --config-json "<完整配置JSON>" --phase-index 0 --out-dir <目录>
@@ -63,6 +63,8 @@ models:
 ```
 
 冒烟/全量的实际请求分辨率优先级：**CLI `--resolution`（仅冒烟）> 目标级 `resolution` > 用例默认 1080p**。分辨率只按目标配置（models[].resolution），没有全局设置——不同渠道上限不同，逐目标指定最直观。
+
+画幅比例：视频生成默认**显式发送 `aspect_ratio=16:9`**（与评估使用的分辨率宽高表一致）；指定非 16:9 的画幅时，请求宽高与全量质检的兑现下限均按画幅换算。
 
 设置 key 环境变量（推荐）：
 
@@ -145,15 +147,22 @@ python -X utf8 _test/test_asset_smoke.py
 
 失败语义（2026-10-20 起）：**失败不中止**。某步失败只记该步 FAIL，依赖它的后续步骤记 SKIP（`detail` 注明前置原因，不计失败），自包含步骤（11/12 隔离删除）照常执行——一次运行暴露所有独立问题。退出码 `1` 表示有步骤失败。
 
-**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，三选一：
+**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，注册表共 10 档：
 
 | 协议 | 素材库 | 视频生成 | 默认 base_url | 默认模型 |
 |---|---|---|---|---|
-| `gateway`（默认） | `POST /openapi/v1/asset-api?Action=` | `POST /v1/video/generations`（参数包在 `metadata` 里，响应壳 `{code, data}`） | `https://token.caih.com` | `doubao-seedance-2-0-260128` |
-| `ztuo`（正拓智能） | `POST /api/v3/?Action=` | `POST /api/v3/contents/generations/tasks`（参数在顶层 `content[]`，裸任务对象响应，终态含 `cancelled`/`expired`） | `https://www.ztuo.com` | `doubao-seedance-2.0` |
+| `gateway`（默认，caih 网关门面） | `POST /openapi/v1/asset-api?Action=` | `POST /v1/video/generations`（参数包在 `metadata` 里，响应壳 `{code, data}`） | `https://token.caih.com` | `doubao-seedance-2-0-260128` |
+| `ztuo`（正拓原生） | `POST /api/v3/?Action=` | `POST /api/v3/contents/generations/tasks`（参数在顶层 `content[]`，裸任务对象响应，终态含 `cancelled`/`expired`） | `https://www.ztuo.com` | `doubao-seedance-2.0` |
 | `xinlingxi`（新灵犀） | `POST /api/v3/assets?Action=`（列表 Action 无 `Filter` 包装层） | 同 `ztuo`（Ark 兼容，同路径同报文） | `https://lxrouter.xinlx.com` | `seedance-2.0` |
+| `tokenlio`（TokenLio 网关） | `POST /api/v3/assets?Action=`（与 `/?Action=` 双路径等价；删组级联删组内素材） | 同 `ztuo` 形态（`/api/v3/contents/generations/tasks`，模型目录用 `seedance-2.0` 等别名） | `https://api.tokenlio.ai` | `seedance-2.0` |
+| `seedance-max`（dreamina 全能参考） | REST 句柄族 `POST /v2/sd-max/assets`（`mva-` 句柄、7 天自过期、无组/列表/删改端点） | `POST /v2/video/generate`（任务对象包在 `{"task": ...}` 壳，多 `preparing` 态，出片在 `task.outputs[]`） | `https://model.service-inference.ai` | `dreamina-seedance-2-0-fast-260128-max` |
+| `doubao-seedance-max`（doubao 全能参考） | 同 `seedance-max`，句柄路径多 `db` 前缀（`/v2/db-sd-max/assets`） | 同 `seedance-max`（`/v2` 统一格式） | `https://model.service-inference.ai` | `doubao-seedance-2-0-fast-260128-max` |
+| `ark`（方舟直连） | 直出（`asset_family=direct` 纯文本提交，不触素材面；官方素材库为另一套 AK/SK 鉴权） | `/api/v3/contents/generations/tasks`（官方文档口径，`cgt-` 任务号） | `https://ark.cn-beijing.volces.com` | `doubao-seedance-2-5-260628` |
+| `ark-assets`（官方素材库 12 步） | 素材库 Action 系，AK/SK V4 签名（`volc_signer.py`，`ark.cn-beijing.volcengineapi.com`；宽松判定 `asset_review_relaxed`） | 视频走智能视觉 Lumi 通道（AK/SK） | `https://ark.cn-beijing.volcengineapi.com` | `Seedance-2.0-fast` |
+| `lumi`（火山智能视觉 cv 通道） | 直出 | Lumi `cv` 服务（AK/SK 签名，区域 `cn-north-1`，Version 2025-06-01），直出 2 步，不需要 API Key | `https://visual.volcengineapi.com` | `Seedance-2.0-fast` |
+| `custom`（自定义协议档案） | 由 `protocol_profile` 档案提供 | 由 `protocol_profile` 档案提供 | 档案必填 | 档案必填 |
 
-三套协议的素材库 Action 信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同。**协议清单与维度声明的唯一权威是 `seedance_tester/asset_smoke/protocols.py` 的注册表**：新增同族协议只需在该表追加一个条目（端点路径、列表过滤形态、视频报文族、默认 base_url/模型），客户端代码零改动；平台侧协议名只做格式校验、前端协议框支持手输，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
+素材库 Action 同族协议（gateway/ztuo/xinlingxi/tokenlio/ark-assets）的信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`seedance-max`/`doubao-seedance-max` 为 REST 句柄族，`ark`/`lumi` 直出不触素材面。`custom` 的全部维度来自 `protocol_profile`（平台只读探测 `POST /api/v1/asset-smoke/probe` 可回填档案，CLI 也可 `--protocol-profile` 传内联 JSON）。**协议清单与维度声明的唯一权威是 `seedance_tester/asset_smoke/protocols.py` 的注册表**：新增同族协议只需在该表追加一个条目（端点路径、列表过滤形态、视频报文族、默认 base_url/模型），客户端代码零改动；平台侧协议名只做格式校验、前端协议框支持手输，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
 
 默认测试图随仓库自带（`assets/test_image.png`，经 gitee raw 引用，1024x1024——素材库要求边长 300~6000px），可按需在配置中覆盖。旧默认（火山 TOS 对象）曾被上游删除，故改为自持文件。
 
@@ -311,6 +320,8 @@ baselines:
 
 **token 计费核对（必测项，不计入五维分数）**：每次生成自动核对网关上报的 token 用量与按实测视频推算的参考值（`⌈宽×高/1024⌉ × 帧率 × 时长`，Seedance 计费口径，经真实渠道校准偏差 <0.01%）。比值 ≥1.10 判「疑似虚增」、≥1.30 判「明显虚增」并进异常清单与报告独立板块；网关不上报用量则记「无法核对」留档。计费作弊与画质参水分开呈现——两者都是对质证据，但不互相掩盖。
 
+**掺水检测（authenticity.py，2026-11-04 起）**：单用例侧只产出信号——任务 ID 官方格式核对、音轨存在性（官方默认带音轨的协议无声即降级/转码嫌疑）、黑屏/冻结占比、实测 fps 对官方固定帧率（或请求参数）偏离、档位尺寸是否落在官方尺寸表、视频 dHash 指纹；这些信号记 **suspect** 进 anomalies，不扣分（各协议差异大，误报风险留给观察）。跨用例聚合在平台 Go 侧做：**复读硬信号**（同渠道不同用例返回相同任务 ID / 相同视频内容）与 **C2PA 冒充实锤**（视频嵌有 C2PA 清单但 `model_name` 与请求模型不符 = 低价模型冒充）一票否决判该用例失败；无 C2PA 只记录不判（网关转存会合法地丢它）。
+
 ## 七、目录结构
 
 ```
@@ -324,7 +335,7 @@ seedance_tester/          # 核心包
   report.py               # 自包含深色 HTML 报告
   run.py                  # 主程序（串行多目标 → 独立结果文件夹）
   asset_smoke/            # 素材库冒烟（10 个 Action + asset:// 视频生成）
-configs/                  # 配置分目录：quality-check/（质检模板+渠道实例）、asset-smoke/（素材库冒烟模板）
+configs/                  # 配置：根下 stress_*.yaml（压测模板，6 份）；quality-check/（质检模板+渠道实例）、asset-smoke/（素材库冒烟模板）分目录
 baselines/                # 固化值统一输出文件夹：baselines.yaml（--save-baseline 自动生成，键 渠道/模型/分辨率 区分；数值人工抄进 config 生效）
 prompts.json              # 指纹用例库（10 条，S2.0 能力升级后需更新）
 newapi_smoke.py           # 文生视频协议冒烟脚本
@@ -336,6 +347,7 @@ _test/                    # 离线回归测试（本地 mock 网关，可随时�
 
 - **额度**：每个目标 full 一轮文生约 14 次（10 用例 + 前 2 用例各重复 3 轮测混池），另自动做最多 1 次 Base64 参数提交，总计最多 15 次，均可能计费；固化轮（`--save-baseline`）不做 Base64 校验，自动跳过混池重复，仅 10 次。跑前确认余额与素材发送清单。
 - **协议差异**：new-api 各部署视频路径不统一。**冒烟自动适配**：`--base-url` 直连默认 `--api-type auto`，按候选顺序真实提交探测（`/v1/video/generations` → `/v1/videos` → ark `/api/v3/contents/generations/tasks`），404 换下一个不耗额度，命中后打印回填写法；用 `--config` 时若配置的 type 提交 404 也会自动回退（`ark-lytokens` 除外）。**全量质检要求 config 显式固化** `api.type`（`ark`｜`ark-lytokens`（专用协议，不参与 auto）｜`openai_video`（网关用 `/v1/videos` 时加 `submit_path: /videos`）｜`mock`），不支持 auto。实测案例（vshiai）：其 `/api/v3` ark 路由是残缺兼容层（文本后缀参数传不进去、又拒绝 JSON 字段），真实接口是 `/v1/video/generations`（`openai_video`）——ark 提交屡屡 400 时先用 auto/openai_video 试。
+- **接口风格适配**：客户端已内置 Minimax / Hailuo（海螺）、wan、qianfan 等接口风格适配——按模型名识别自动切换报文形态、路径规整与分辨率映射（如 Hailuo 分辨率档位转换、MiniMax 纯文本生成显式 `ratio`），无需改客户端代码。
 - **基线公信力**：`--save-baseline` 一次 full 固化轮（10 次生成）即固化，无分数门槛——固化的是渠道该轮实测均值，自己核对 `result.json` 和视频/抽帧确认这轮可信，再采用固化值；固化值写入统一文件 `baselines/baselines.yaml`（键 渠道/模型/分辨率），由人工抄进 config 的 `baseline:` 后生效，机制详见第五节；该文件不含 key，可单独留存或共享给同事。
 - **时延边界**：时延受网络与排队影响，单日时延异常不单独定参水，需结合参数与指纹维度。
 - **安全**：API key 只经环境变量或本地 config（`configs/` 已整体 gitignore，仅两份 `*.example.yaml` 模板入库）使用，绝不写入源码、报告或 result.json。素材库冒烟的配置文件请放到 `configs/asset-smoke/`，不要与质检配置混放。
