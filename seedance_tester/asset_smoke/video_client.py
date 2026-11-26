@@ -25,7 +25,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from .base_client import AssetApiError, BaseClient
+from .base_client import AssetApiError, BaseClient, describe_non_json_body
 from .protocols import PROTOCOL_NAMES, get_protocol
 
 SUCCESS_STATUSES = ("SUCCESS", "COMPLETED", "SUCCEEDED")
@@ -131,7 +131,7 @@ class VideoClient(BaseClient):
             data = resp.json()
         except Exception:
             raise AssetApiError(
-                message=f"提交视频生成返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                message=f"提交视频生成返回非合法 JSON (HTTP {resp.status_code}): {describe_non_json_body(resp)}",
                 status_code=resp.status_code,
                 request_id=header_req_id,
                 action="SubmitVideoGeneration",
@@ -163,7 +163,7 @@ class VideoClient(BaseClient):
             data = resp.json()
         except Exception:
             raise AssetApiError(
-                message=f"查询视频状态返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                message=f"查询视频状态返回非合法 JSON (HTTP {resp.status_code}): {describe_non_json_body(resp)}",
                 status_code=resp.status_code,
                 request_id=header_req_id,
                 action="GetVideoGenerationStatus",
@@ -410,7 +410,7 @@ class LumiVideoClient(VideoClient):
             data = resp.json()
         except Exception:
             raise AssetApiError(
-                message=f"提交视频生成返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                message=f"提交视频生成返回非合法 JSON (HTTP {resp.status_code}): {describe_non_json_body(resp)}",
                 status_code=resp.status_code,
                 request_id=header_req_id,
                 action="SubmitVideoGeneration",
@@ -445,7 +445,7 @@ class LumiVideoClient(VideoClient):
             data = resp.json()
         except Exception:
             raise AssetApiError(
-                message=f"查询视频状态返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                message=f"查询视频状态返回非合法 JSON (HTTP {resp.status_code}): {describe_non_json_body(resp)}",
                 status_code=resp.status_code,
                 request_id=header_req_id,
                 action="GetVideoGenerationStatus",

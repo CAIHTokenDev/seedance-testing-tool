@@ -164,6 +164,8 @@ python -X utf8 _test/test_asset_smoke.py
 
 素材库 Action 同族协议（gateway/ztuo/xinlingxi/tokenlio/ark-assets）的信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`seedance-max`/`doubao-seedance-max` 为 REST 句柄族，`ark`/`lumi` 直出不触素材面。`custom` 的全部维度来自 `protocol_profile`（平台只读探测 `POST /api/v1/asset-smoke/probe` 可回填档案，CLI 也可 `--protocol-profile` 传内联 JSON）。**协议清单与维度声明的唯一权威是 `seedance_tester/asset_smoke/protocols.py` 的注册表**：新增同族协议只需在该表追加一个条目（端点路径、列表过滤形态、视频报文族、默认 base_url/模型），客户端代码零改动；平台侧协议名只做格式校验、前端协议框支持手输，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
 
+`--skip-video`（跳过视频生成）只对有素材面的协议有意义（Action 族剩 10 步实测、句柄族剩 2 步）；直出协议（`ark`/`lumi` 及 custom direct 档案）模板仅剩出片两步，与该选项互斥——平台建任务校验直接拒收该组合，CLI 直跑则两步全 SKIP，整跑零实测判 **inconclusive**（不再给 pass）。
+
 默认测试图随仓库自带（`assets/test_image.png`，经 gitee raw 引用，1024x1024——素材库要求边长 300~6000px），可按需在配置中覆盖。旧默认（火山 TOS 对象）曾被上游删除，故改为自持文件。
 
 产物在 `output/asset_smoke/<task_tag>_<时间戳>/`：

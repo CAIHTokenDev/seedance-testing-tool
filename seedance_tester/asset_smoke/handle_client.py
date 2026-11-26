@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from .base_client import AssetApiError, BaseClient
+from .base_client import AssetApiError, BaseClient, describe_non_json_body
 
 # 聚合状态：Processing 上传中 / Active 已就绪可渲染 / Failed 上传失败
 HANDLE_WAITING = ("Processing",)
@@ -40,7 +40,7 @@ class HandleClient(BaseClient):
             data = resp.json()
         except Exception:
             raise AssetApiError(
-                message=f"{action} 返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                message=f"{action} 返回非合法 JSON (HTTP {resp.status_code}): {describe_non_json_body(resp)}",
                 status_code=resp.status_code,
                 request_id=header_req_id,
                 action=action,

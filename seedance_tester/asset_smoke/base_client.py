@@ -74,6 +74,33 @@ class AssetApiError(Exception):
         return " | ".join(parts)
 
 
+def describe_non_json_body(resp: requests.Response, limit: int = 300) -> str:
+    """非 JSON 响应的报错正文：HTML 兜底页附诊断提示。
+
+    第三方网关对不存在的 API 路径普遍回「HTTP 200 + 网页前端兜底页」（SPA
+    catch-all），裸贴 HTML 前缀让人摸不着头脑——2026-11-26 supertoken（base_url
+    带了 /ark 子路径，素材路径落到网页）即此坑。识别到 HTML 时直接告诉用户
+    最可能的两个原因与排查手法。
+    """
+    body = (resp.text or "")[:limit]
+    content_type = str(resp.headers.get("Content-Type") or "").lower()
+    lowered = body.lstrip().lower()
+    if content_type.startswith("text/html") or lowered.startswith(("<!doctype", "<html")):
+        title = ""
+        title_start = lowered.find("<title")
+        if title_start >= 0:
+            title_end = lowered.find("</title", title_start)
+            open_end = lowered.find(">", title_start)
+            if title_end > title_start and title_end > open_end >= 0:
+                title = body[open_end + 1:title_end].strip()[:120]
+        return (f"{body}\n提示：该路径返回的是网页（HTML{('，标题「' + title + '」') if title else ''}）"
+                "而非 API 响应——通常是 base_url 带了多余子路径导致拼出的端点不存在"
+                "（落到网关的网页兜底页），或该网关根本没有这个接口。"
+                "可剥掉子路径重试、用平台「自动探测」确认素材族，或对疑似路径先发假密钥 POST"
+                "（404/401 JSON=路由存在，200 HTML=不存在）。")
+    return body
+
+
 class ExchangeRecorder:
     """按步骤收集 HTTP 往返；``take()`` 取走当前步骤的全部记录。"""
 

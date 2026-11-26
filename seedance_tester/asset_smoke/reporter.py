@@ -165,7 +165,14 @@ class SmokeReporter:
 
     @property
     def verdict(self) -> str:
-        return "fail" if self.failed or self.error else "pass"
+        if self.failed or self.error:
+            return "fail"
+        if self.passed == 0:
+            # 无一实测（全部 SKIP，如直出模板勾 --skip-video 两步全跳）：
+            # fail 语义是"有步骤失败"，这里两者都不是，判 inconclusive——
+            # 零实测给 pass 会把"什么都没跑"伪装成"全部正常"（2026-11-26 j_3c406b）。
+            return "inconclusive"
+        return "pass"
 
     def finish(self) -> None:
         self.finished_time = datetime.now()
@@ -270,12 +277,23 @@ class SmokeReporter:
                 info += f" <br>🔑 ReqId: {s.request_id}"
             md.append(f"| {s.step_no} | {s.name} | `{s.action or '-'}` | {badge} | {s.duration} | {info} |")
 
+        # 回溯建议按实际保留的资源生成：直出模板没有素材库资源，全跳时也没有
+        # 视频产物——模板文案不该渲染不存在的指引（2026-11-26 j_3c406b）。
         md.append("\n## 3. 操作与回溯建议\n")
-        md.append("1. **本地视频文件**：可直接用播放器打开当前目录下的 `generated_video.mp4` 查看画质与动态效果；")
-        md.append("2. **线上素材库**：在 Token 平台「素材管理」中按上述 `group_id` / `asset_id` 复查；")
-        md.append("3. **完整证据链**：`retained_assets.json` 含每步请求/响应原文与 RequestId，"
-                  "单步明细在 `steps/` 目录，可逐条与网关对账。")
-        md.append("4. **临时测试资源**：用于 `DeleteAsset` / `DeleteAssetGroup` 的临时素材与素材组已在测试结束时清除。")
+        tips: List[str] = []
+        if "video_url" in self.retained or "local_video_path" in self.retained:
+            tips.append("**本地视频文件**：可直接用播放器打开产物目录下的视频文件，查看画质与动态效果")
+        if any(k in self.retained for k in ("group_id", "asset_id")):
+            tips.append("**线上素材库**：在 Token 平台「素材管理」中按上述 `group_id` / `asset_id` 复查")
+        if any(k in self.retained for k in ("handle_id",)):
+            tips.append("**线上素材句柄**：按上述 `handle_id` 在对方平台「素材管理」复查（7 天自过期）")
+        tips.append("**完整证据链**：`retained_assets.json` 含每步请求/响应原文与 RequestId，"
+                    "单步明细在 `steps/` 目录，可逐条与网关对账")
+        if any(s.case_id in ("delete-asset-isolated", "delete-asset-group-isolated")
+               and s.status == "PASS" for s in self.steps):
+            tips.append("**临时测试资源**：用于 `DeleteAsset` / `DeleteAssetGroup` 的临时素材与素材组已在测试结束时清除")
+        for i, tip in enumerate(tips, 1):
+            md.append(f"{i}. {tip}")
 
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(md))

@@ -791,6 +791,7 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
     recorder = ExchangeRecorder()
     reporter.recorder = recorder
     reporter.steps_section_title = "纯文本提交 + 轮询 + 出片下载"
+    reporter.retained_note = ("直出模板不触素材面：无线上保留资源；出片成功时视频已下载到本地产物目录。")
     job_id = _job_id()
     reporter.effective_params = {
         "job_id": job_id,
@@ -835,17 +836,13 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
         return False
 
     try:
-        # ========== --skip-video：直出模板没有素材面可单独验证，两步全跳 ==========
-        if args.skip_video:
-            for no in (1, 2):
-                step = _new_direct_step(reporter, no)
-                step.skip('按 --skip-video 跳过（直出模板无素材面，跳过即整跑无步骤）')
-                _close_step(reporter, step)
-            logger.warn('⏩ 指定 --skip-video，直出模板无素材面，两步全部跳过')
-
         # ========== 步骤 1：纯文本提交 ==========
+        # （--skip-video 时经下方 _gate 记 SKIP。直出模板没有素材面可单独验证，
+        # 两步全跳=零实测，报告按 inconclusive 呈现；此前这里另有一段预标 SKIP
+        # 的特判块，与 _gate 重复导致同一两步各记两条，已删——2026-11-26 j_3c406b。）
         sv = _new_direct_step(reporter, 1)
-        if _gate(sv, not args.skip_video, '按 --skip-video 跳过'):
+        if _gate(sv, not args.skip_video,
+                 '按 --skip-video 跳过（直出模板无素材面，跳过即整跑无步骤）'):
             submit_body = video_client.build_payload(
                 model=settings.video_model, prompt=settings.video_prompt,
                 duration=settings.video_duration,

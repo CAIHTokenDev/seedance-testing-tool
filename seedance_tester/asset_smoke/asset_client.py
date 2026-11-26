@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .base_client import AssetApiError, BaseClient
+from .base_client import AssetApiError, BaseClient, describe_non_json_body
 from .protocols import PROTOCOL_NAMES, get_protocol
 
 
@@ -72,7 +72,7 @@ class AssetClient(BaseClient):
             data = resp.json()
         except Exception:
             raise AssetApiError(
-                message=f"接口返回非合法 JSON (HTTP {resp.status_code}): {resp.text[:300]}",
+                message=f"接口返回非合法 JSON (HTTP {resp.status_code}): {describe_non_json_body(resp)}",
                 status_code=resp.status_code,
                 request_id=header_req_id,
                 action=action,
