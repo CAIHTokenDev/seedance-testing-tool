@@ -109,6 +109,13 @@ class Settings:
         self.face_image_url = (
             os.getenv("FACE_IMAGE_URL") or asset_cfg.get("face_image_url") or ""
         ).strip()
+        # 参考图测试图（可选段，仅直出族）：公网 HTTPS 直链，走
+        # content[].image_url + role=reference_image 提交，不经素材库。给"文档
+        # 只支持外链引用、没有上传端点"的渠道（如 magi-doubao）留一条可测的
+        # 报文层路径。未配置时该步 SKIP。
+        self.reference_image_url = (
+            os.getenv("REFERENCE_IMAGE_URL") or asset_cfg.get("reference_image_url") or ""
+        ).strip()
         # 火山 IAM AK/SK（账户级部署凭据，只服务 ark-assets 素材面签名；视频面
         # 仍走 API Key Bearer）。官方素材库 Action 系仅支持 Access Key 鉴权。
         self.ark_access_key = (
@@ -158,6 +165,7 @@ class Settings:
                         ark_access_key: str | None = None,
                         ark_secret_key: str | None = None,
                         face_image_url: str | None = None,
+                        reference_image_url: str | None = None,
                         project_name: str | None = None,
                         protocol_profile: dict | None = None) -> None:
         if api_key:
@@ -193,6 +201,8 @@ class Settings:
             self.ark_secret_key = ark_secret_key.strip()
         if face_image_url:
             self.face_image_url = face_image_url.strip()
+        if reference_image_url:
+            self.reference_image_url = reference_image_url.strip()
         if project_name is not None and project_name.strip():
             self.project_name = project_name.strip()
         if protocol_profile is not None:

@@ -85,10 +85,14 @@ class VideoClient(BaseClient):
 
     def build_payload(self, model: str, prompt: str, asset_id: str = "",
                       duration: int = 5, resolution: str = "720p",
-                      ratio: str = "16:9") -> Dict[str, Any]:
+                      ratio: str = "16:9", image_url: str = "",
+                      image_role: str = "reference_image") -> Dict[str, Any]:
         """构造提交体；runner 用它把请求报文原样写进证据链。
 
         asset_id 为空 = 直出（纯文本 content，官方直连族 ark 的直出 lite 用）。
+        image_url 是**公网直链**形态的参考图（与 asset_id 互斥；给"文档只支持
+        外链引用、没有素材上传端点"的渠道用）。image_role 按渠道语义取
+        reference_image（默认）/ first_frame / last_frame。
         """
         if asset_id:
             image_item = {
@@ -96,16 +100,28 @@ class VideoClient(BaseClient):
                 "type": "image_url",
                 "image_url": {"url": f"asset://{asset_id}"},
             }
+        elif image_url:
+            # 公网直链：role 由调用方指定——普通参考图必须显式 reference_image
+            # （magi-2 文档原文：即使只传一张也要填），首帧语义则是 first_frame。
+            image_item = {
+                "role": image_role,
+                "type": "image_url",
+                "image_url": {"url": image_url},
+            }
         else:
             image_item = None
         if self.video_style == "sandai_native":
             # Sand 原生 /v2：parts[] 里 type 与内容字段同级，**没有 role**；
-            # 参考素材用 image.assetId（官方示例形态，十进制字符串）。因此
-            # 上面构造的 ark 风格 image_item 在此不复用——少一处维度混用。
+            # 参考素材用 image.assetId（官方示例形态，十进制字符串），也接受
+            # image.url 的 asset:// 或公网直链。因此上面构造的 ark 风格
+            # image_item 在此不复用——少一处维度混用。
             parts = [{"type": "text", "text": prompt}]
             if asset_id:
                 parts.append({"type": "reference_image",
                               "image": {"assetId": str(asset_id)}})
+            elif image_url:
+                parts.append({"type": "reference_image",
+                              "image": {"url": image_url}})
             return {
                 "model": model,
                 "parts": parts,
@@ -146,9 +162,12 @@ class VideoClient(BaseClient):
         duration: int = 5,
         resolution: str = "720p",
         ratio: str = "16:9",
+        image_url: str = "",
+        image_role: str = "reference_image",
     ) -> Tuple[Dict[str, Any], str]:
-        """提交视频任务；素材引用统一写成 ``asset://<asset_id>``，空 = 直出。"""
-        payload = self.build_payload(model, prompt, asset_id, duration, resolution, ratio)
+        """提交视频任务；asset_id 写 ``asset://``、image_url 写公网直链，空 = 直出。"""
+        payload = self.build_payload(model, prompt, asset_id, duration, resolution,
+                                     ratio, image_url=image_url, image_role=image_role)
 
         resp = self.request("POST", self.submit_endpoint, data=payload)
         header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""

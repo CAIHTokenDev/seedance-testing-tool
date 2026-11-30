@@ -336,9 +336,13 @@ def main():
             if run_dira:
                 retained_a = json.loads((run_dira / "retained_assets.json").read_text(encoding="utf-8"))
                 by_ida = {d["case_id"]: d for d in retained_a["details"]}
-                check("ark details 2 条全 PASS",
-                      len(retained_a["details"]) == 2
-                      and all(d["verdict"] == "PASS" for d in retained_a["details"]),
+                # 直出族模板现为 3 条：前两步实测、第 3 步参考图（未配置 → SKIP）
+                check("ark details 3 条：2 PASS + 参考图 SKIP",
+                      len(retained_a["details"]) == 3
+                      and all(d["verdict"] == "PASS" for d in retained_a["details"]
+                              if d["case_id"] != "reference-image-render")
+                      and {d["case_id"]: d["verdict"] for d in retained_a["details"]}
+                          .get("reference-image-render") == "SKIP",
                       str([d["case_id"] + d["verdict"] for d in retained_a["details"]]))
                 check("ark methodology=direct-video-v1",
                       retained_a.get("job_meta", {}).get("methodology_version") == "direct-video-v1",
@@ -815,9 +819,10 @@ def main():
             if run_dir_mg:
                 retained_mg = json.loads((run_dir_mg / "retained_assets.json").read_text(encoding="utf-8"))
                 by_id_mg = {d["case_id"]: d for d in retained_mg["details"]}
-                check("magi-doubao 详情 2 条全 PASS（无素材面/人脸段）",
-                      len(retained_mg["details"]) == 2
-                      and all(d["verdict"] == "PASS" for d in retained_mg["details"]),
+                check("magi-doubao 详情 3 条：2 PASS + 参考图 SKIP",
+                      len(retained_mg["details"]) == 3
+                      and all(d["verdict"] == "PASS" for d in retained_mg["details"]
+                              if d["case_id"] != "reference-image-render"),
                       str({d["case_id"]: d["verdict"] for d in retained_mg["details"]}))
                 dm = by_id_mg.get("submit-video", {})
                 check("magi-doubao 提交走 /v2/llm/doubao/contents/generations/tasks",
@@ -836,12 +841,69 @@ def main():
                       str(by_id_mg.get("download-video", {}).get("error"))[:200])
                 check("magi-doubao 方法版本 direct-video-v1",
                       retained_mg["job_meta"]["methodology_version"] == "direct-video-v1")
+                check("magi-doubao 未配参考图时第 3 步 SKIP",
+                      by_id_mg.get("reference-image-render", {}).get("verdict") == "SKIP",
+                      str({d["case_id"]: d["verdict"] for d in retained_mg["details"]}))
         finally:
             proc_mgd.terminate()
             try:
                 proc_mgd.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc_mgd.kill()
+
+        # ---- 12e-2) magi-doubao 参考图段：配 reference_image_url 后第 3 步实测 ----
+        print("[magi-doubao 参考图段]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        mgr_port = port + 15
+        proc_mgr = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(mgr_port)],
+            env=dict(os.environ, MOCK_MODE="asset-magi-doubao"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(mgr_port), "magi-doubao ref mock not up"
+            rmg2 = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{mgr_port}/v2/llm",
+                 "--api-key", KEY,
+                 "--protocol", "magi-doubao",
+                 "--reference-image-url", "https://cdn.example.test/ref.png",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=240)
+            check("magi-doubao 参考图段 exit 0", rmg2.returncode == 0,
+                  rmg2.stdout[-1200:] + rmg2.stderr[-1200:])
+            run_dir_r = latest_run_dir(tmp)
+            if run_dir_r:
+                retained_r = json.loads((run_dir_r / "retained_assets.json").read_text(encoding="utf-8"))
+                by_id_r = {d["case_id"]: d for d in retained_r["details"]}
+                check("magi-doubao 参考图段 3 步全 PASS",
+                      len(retained_r["details"]) == 3
+                      and all(d["verdict"] == "PASS" for d in retained_r["details"]),
+                      str({d["case_id"]: d["verdict"] for d in retained_r["details"]}))
+                dr = by_id_r.get("reference-image-render", {})
+                # 该步把「提交→轮询→下载」收在同一步里，details[].request_body 落在
+                # 最后一次交换（下载 GET，无 body）上。报文实体看 resources.request_payload
+                # ——这是 build_payload 的原样输出，也正是要验证的东西。
+                body_r = json.dumps(dr.get("resources", {}).get("request_payload", {}),
+                                    ensure_ascii=False)
+                check("参考图段落盘为 generated_video_reference.mp4",
+                      (run_dir_r / "generated_video_reference.mp4").exists(),
+                      dr.get("verdict", ""))
+                check("参考图报文带 role=reference_image 与公网直链",
+                      '"role": "reference_image"' in body_r
+                      and "https://cdn.example.test/ref.png" in body_r,
+                      body_r[:300])
+                check("参考图段未走素材库（无 asset:// / assetId）",
+                      "asset://" not in body_r and "assetId" not in body_r, body_r[:300])
+                check("参考图段最后一次交换是媒体下载（GET 无 body）",
+                      str(dr.get("request_body", "")) in ("", "None"),
+                      str(dr.get("request_body", ""))[:100])
+        finally:
+            proc_mgr.terminate()
+            try:
+                proc_mgr.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_mgr.kill()
 
         # ---- 12f) magi-doubao 缺 Base URL / 误含端点路径 → 退出码 2 ----
         print("[magi-doubao Base URL 防呆]")

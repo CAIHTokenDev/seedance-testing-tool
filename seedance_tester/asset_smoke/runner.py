@@ -80,9 +80,18 @@ STEPS_LITE = {
 # API（ark.cn-beijing.volcengineapi.com 的 Action 系）仅支持 Access Key 签名
 # 鉴权，与视频生成的 API Key（Bearer）是两套，直出冒烟不触素材面，纯文本
 # content 提交；出片链路与句柄族同一套轮询/下载。
+#
+# 步骤 3 是**参考图可选段**（需配置 reference_image_url）：不依赖素材库，走
+# content[].image_url + role=reference_image 的公网直链形态。存在的理由：
+# 部分渠道（如 magi-doubao）文档只承诺外链与 asset:// 引用、不公开上传端点，
+# 素材库整条链路测不了，但"参考图是否被正确解析"这个报文层能力仍可验证——
+# 假 URL 应报错、合法 URL 应出片，能区分"报文里 role/字段摆错了"与"渠道不支
+# 持参考图"。未配置时该步 SKIP（与其他族的人脸段同款语义）。
 STEPS_DIRECT = {
     1: ("submit-video", "video", "纯文本 content 提交视频生成（直出，无素材引用）"),
     2: ("download-video", "video", "轮询出片并下载到本地"),
+    3: ("reference-image-render", "video",
+        "参考图出片：content[].image_url + role=reference_image 提交（可选段，需配置 reference_image_url）"),
 }
 
 # multipart 文件直传族 lite 模板（asset_family=multipart_file，Sand AI 一类）：
@@ -118,6 +127,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--ark-access-key", help="火山 IAM Access Key（ark-assets 素材面签名鉴权用；也可用环境变量 ARK_ACCESS_KEY）")
     ap.add_argument("--ark-secret-key", help="火山 IAM Secret Access Key（也可用环境变量 ARK_SECRET_KEY）")
     ap.add_argument("--face-image-url", help="虚拟人脸测试图 URL（可选段：配置后各模板追加虚拟人脸参考出片验证；未配置时人脸段 SKIP）")
+    ap.add_argument("--reference-image-url", help="参考图公网 HTTPS 直链（可选段，仅直出族）：以 content[].image_url + role=reference_image 提交验证参考图链路，不经素材库；未配置时该步 SKIP")
     ap.add_argument("--project-name", help="火山项目名（可选：注入素材库 Action 的 ProjectName；子账号项目级授权时须与授权项目一致，默认走官方 default）")
     ap.add_argument("--protocol-profile", help="自定义协议档案（内联 JSON；字段白名单与校验见 protocols.validate_profile。custom 协议必填 base_url/素材路径，命名协议可微调路径与风格）")
     ap.add_argument("--asset-base-url", help="覆盖素材面独立域名（ark-assets 的素材库在 volcengineapi.com，与视频域名不同）")
@@ -148,6 +158,7 @@ def run_smoke(args: argparse.Namespace) -> int:
                              ark_access_key=getattr(args, "ark_access_key", None),
                              ark_secret_key=getattr(args, "ark_secret_key", None),
                              face_image_url=getattr(args, "face_image_url", None),
+                             reference_image_url=getattr(args, "reference_image_url", None),
                              project_name=getattr(args, "project_name", None))
     # 自定义协议档案：CLI 内联 JSON 优先于 yaml protocol_profile 段；校验失败
     # 即配置错误退出（与未知协议同级）。
@@ -866,8 +877,10 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
     }
     reporter.notes = [
         "直出 lite 模板共 2 步：纯文本 content 提交 → 轮询出片并下载。",
-        "该协议无素材面：火山官方素材库 API 仅支持 AK/SK 签名鉴权（与视频生成的"
-        " API Key Bearer 是两套），素材全流程冒烟需另行开通签名鉴权后适配。",
+        "该协议无素材面：渠道未公开素材上传端点（或素材库仅支持另一套签名鉴权），"
+        "素材全流程冒烟暂不可测。",
+        "参考图段（步骤 3）用公网 HTTPS 直链 + role=reference_image 提交，"
+        "验证参考图是否被解析；不依赖素材库。未配置 reference_image_url 时 SKIP。",
         "失败不中止：依赖失败步骤的后续步骤记 SKIP（注明前置原因）。",
         "details[].request_id 为网关返回 ID；upstream_request_id 为上游透传 ID（无则为同一值）。",
         "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",
@@ -975,6 +988,63 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
                 dv.finish(False, error_message=str(e))
                 _close_step(reporter, dv)
                 logger.error(f"视频轮询或下载失败: {e}")
+
+        # ========== 步骤 3：参考图出片（可选段，需配置 reference_image_url） ==========
+        # 不依赖素材库：直接用公网 HTTPS 直链 + role=reference_image 提交，验证
+        # 渠道是否真的解析参考图。给"只承诺外链引用、未公开上传端点"的渠道
+        # （如 magi-doubao）留一条可测的报文层路径。
+        ri = _new_direct_step(reporter, 3)
+        ri_skip = "" if settings.reference_image_url else \
+            "未配置 reference_image_url（参考图公网直链），参考图段跳过"
+        if args.skip_video and not ri_skip:
+            ri_skip = "按 --skip-video 跳过"
+        if _gate(ri, not ri_skip, ri_skip):
+            ref_body = video_client.build_payload(
+                model=settings.video_model, prompt=settings.video_prompt,
+                duration=settings.video_duration, resolution=settings.video_resolution,
+                ratio=settings.video_ratio, image_url=settings.reference_image_url)
+            logger.step(f"[参考图] 提交任务 | URL: {settings.reference_image_url}")
+            try:
+                sub_ri, req_ri = video_client.submit_video_generation(
+                    model=settings.video_model, prompt=settings.video_prompt,
+                    duration=settings.video_duration, resolution=settings.video_resolution,
+                    ratio=settings.video_ratio, image_url=settings.reference_image_url)
+                ri_task_id = sub_ri.get("task_id") or sub_ri.get("id")
+                if not ri_task_id:
+                    raise AssertionError(f"参考图提交未返回 task_id: {sub_ri}")
+                reporter.retained["reference_task_id"] = ri_task_id
+                reporter.retained["reference_image_url"] = settings.reference_image_url
+
+                task_data_ri, url_ri, req_ri_wait = video_client.wait_for_video_completed(
+                    task_id=ri_task_id, timeout=settings.video_poll_timeout,
+                    interval=settings.video_poll_interval,
+                    callback=lambda st, prog, el: logger.wait(
+                        f"  --> 参考图出片中: Status={st}, 进度={prog or '-'} (已等待 {el}s)"))
+                ref_out = settings.output_dir / "generated_video_reference.mp4"
+                size_ri = video_client.download_video(url_ri, ref_out)
+                if size_ri <= 0:
+                    raise AssertionError("参考图出片下载为 0 字节")
+                size_ri_mb = round(size_ri / 1024 / 1024, 2)
+                # 只证明"参考图被接受并出片"，不做画质/相似度判定——那属满血质检。
+                ri.finish(True, details=f"参考图出片成功: {size_ri_mb} MB | TaskId: {ri_task_id}",
+                          request_id=req_ri_wait)
+                ri.resources = {"task_id": ri_task_id,
+                                "image_url": settings.reference_image_url,
+                                "image_role": "reference_image",
+                                "request_payload": ref_body,
+                                "task_status": str(task_data_ri.get("status", ""))}
+                ri.videos = [{
+                    "sha256": file_sha256(ref_out), "file": ref_out.name,
+                    "previewable": True, "format": "mp4", "bytes": size_ri,
+                }]
+                ri.saved_files = [ref_out.name]
+                _close_step(reporter, ri)
+                reporter.retained["reference_local_video_path"] = str(ref_out)
+                logger.success(f"参考图出片成功 | {size_ri_mb} MB")
+            except Exception as e:
+                ri.finish(False, error_message=str(e))
+                _close_step(reporter, ri)
+                logger.error(f"参考图出片失败: {e}")
 
     except AssetApiError as e:
         reporter.error = str(e)

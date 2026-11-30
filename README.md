@@ -171,6 +171,8 @@ python -X utf8 _test/test_asset_smoke.py
 
 `video_style` 现有三族：`ark_native`（`content[]` + `content.video_url`，终态 `cancelled`）、`gateway_shell`（`metadata` 包装 + `{code, data}` 壳）、`sandai_native`（`parts[]` + `aspectRatio`、创建回 202、出片 `output.videoUrl`、取消态 **`canceled` 单 L**）。拼写差异不是笔误：照抄 `ark_native` 的失败态清单会让 Sand 原生版的取消任务一路空转到轮询超时，回归用例 `_test/test_asset_smoke.py` 的「canceled 判失败且原因是取消」专门守这条。
 
+直出族（`ark`/`lumi`/`magi-doubao` 及 custom direct 档案）模板为 **3 步**：纯文本提交 → 轮询下载 → **参考图出片（可选段）**。第 3 步用 `content[].image_url` + `role=reference_image` 的**公网 HTTPS 直链**提交，不经素材库、不需要上传接口——给"文档只承诺外链引用、没有素材端点"的渠道（如 magi-doubao）留一条可测的报文层路径。通过 `--reference-image-url` / 环境变量 `REFERENCE_IMAGE_URL` / yaml `asset.reference_image_url` 配置，未配置时该步 SKIP。平台侧仅直出族可填（其他族配了会静默无效，故建任务直接拒）。
+
 `--skip-video`（跳过视频生成）只对有素材面的协议有意义（Action 族剩 10 步实测、句柄族剩 2 步、multipart 族剩 1 步）；直出协议（`ark`/`lumi` 及 custom direct 档案）模板仅剩出片两步，与该选项互斥——平台建任务校验直接拒收该组合，CLI 直跑则两步全 SKIP，整跑零实测判 **inconclusive**（不再给 pass）。
 
 默认测试图随仓库自带（`assets/test_image.png`，经 gitee raw 引用，1024x1024——素材库要求边长 300~6000px），可按需在配置中覆盖。旧默认（火山 TOS 对象）曾被上游删除，故改为自持文件。

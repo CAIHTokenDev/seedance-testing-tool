@@ -660,6 +660,23 @@ class H(BaseHTTPRequestHandler):
                     "code": "MissingParameter",
                     "message": "model/duration/ratio are required"}}).encode())
                 return
+            # 参考图：普通参考图必须显式 role=reference_image（文档原文：即使只传
+            # 一张也要填）。其余 image_url 项若 role 缺失则按首帧语义解释——mock
+            # 在这里严格要求，确保客户端参考图段真的带上了 role。
+            for c in content:
+                if not isinstance(c, dict) or c.get("type") != "image_url":
+                    continue
+                url = ((c.get("image_url") or {}).get("url") or "")
+                if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                    self._send(400, json.dumps({"error": {
+                        "code": "InvalidParameter",
+                        "message": "image_url.url must be a public http(s) link"}}).encode())
+                    return
+                if c.get("role") != "reference_image":
+                    self._send(400, json.dumps({"error": {
+                        "code": "InvalidParameter",
+                        "message": "image item requires role=reference_image"}}).encode())
+                    return
             tid = f"vid_{987670000 + len(TASKS) + 1}"
             TASKS[tid] = {"polls": 0}
             self._send(200, json.dumps({"id": tid}).encode())
