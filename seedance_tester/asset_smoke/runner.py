@@ -90,10 +90,12 @@ STEPS_DIRECT = {
 # → 下载；可选人脸段 +2 步。
 STEPS_MULTIPART = {
     1: ("upload-asset", "asset", "UploadAsset：multipart 上传本地测试图并返回素材 id"),
-    2: ("submit-video", "video", "以 asset://<asset_id> 提交视频生成"),
+    # 引用形态按报文族走：sandai（方舟兼容）用 content[].image_url.url=asset://id，
+    # sandai-native 用 parts[].image.assetId=<十进制 id>——故此处不写死 asset://。
+    2: ("submit-video", "video", "引用已上传素材提交视频生成"),
     3: ("download-video", "video", "轮询出片并下载到本地"),
     4: ("upload-face-asset", "asset", "UploadAsset：multipart 上传虚拟人脸测试图（可选段，需配置 face_image_url）"),
-    5: ("face-render-download", "video", "虚拟人脸参考出片：上传 → asset:// 提交 → 出片下载（可选段）"),
+    5: ("face-render-download", "video", "虚拟人脸参考出片：上传 → 引用提交 → 出片下载（可选段）"),
 }
 
 
@@ -107,7 +109,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--protocol", choices=list(PROTOCOL_NAMES),
                     help="接口协议：gateway=Token 网关门面（默认），ztuo=正拓智能原生 /api/v3，xinlingxi=新灵犀 LXRouter /api/v3/assets，"
                          "seedance-max / doubao-seedance-max=全能参考（句柄族 lite 模板，句柄路径 /v2/sd-max 或 /v2/db-sd-max），"
-                         "ark=火山方舟官方直连（直出 lite 模板，无素材面，API Key 鉴权）；"
+                         "ark=火山方舟官方直连（直出 lite 模板，无素材面，API Key 鉴权），"
+                         "sandai=Sand AI 方舟兼容版（multipart 素材族 + /compatible/ark 视频），"
+                         "sandai-native=Sand AI 原生版（同一素材族，/v2/generations 报文不同）；"
                          "未显式给 base_url/model 时跟随协议取默认值")
     ap.add_argument("--skip-video", action="store_true", help="跳过视频生成，仅验证素材面（Action 族 10 步 / 句柄族 2 步）")
     ap.add_argument("--ark-access-key", help="火山 IAM Access Key（ark-assets 素材面签名鉴权用；也可用环境变量 ARK_ACCESS_KEY）")
@@ -1067,9 +1071,11 @@ def _run_smoke_multipart(args: argparse.Namespace, settings: Settings) -> int:
         "video_poll_interval_s": settings.video_poll_interval,
     }
     reporter.notes = [
-        "multipart 族 lite 模板共 3 步：上传本地测试图 → asset:// 引用出片 → 下载。",
+        "multipart 族 lite 模板共 3 步：上传本地测试图 → 引用出片 → 下载。",
         "该族素材面无状态机：上传成功即可引用，没有 Processing/Active 轮询；"
         "也无组/列表/更新/删除端点。",
+        "素材引用形态随视频报文族：方舟兼容版写 content[].image_url.url=asset://<id>，"
+        "原生版写 parts[].image.assetId=<id>（十进制字符串）。",
         "失败不中止：依赖失败步骤的后续步骤记 SKIP（注明前置原因）。",
         "details[].request_id 为网关返回 ID；upstream_request_id 为上游透传 ID（无则为同一值）。",
         "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",

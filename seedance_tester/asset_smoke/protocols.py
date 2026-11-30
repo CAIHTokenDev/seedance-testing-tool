@@ -41,6 +41,10 @@
                                             （小写状态，content.video_url，官方同族）
                             gateway_shell — metadata 包装提交、{code, data:{status(大写), result_url}}
                                             壳轮询（caih 网关门面）
+                            sandai_native — parts[] 提交 + aspectRatio（无 ratio/content）、
+                                            提交回 202、轮询 {status, output.videoUrl}
+                                            （queued/processing/succeeded/failed/canceled，
+                                            取消态单 L，与 ark 族 cancelled 不同拼写）
   asset_base_url        — （可选）素材面独立域名：官方素材库在
                           ark.cn-beijing.volcengineapi.com，与视频域名
                           （ark.cn-beijing.volces.com）不同；缺省随 base_url
@@ -221,6 +225,33 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "magi-2",
         # 该通道只接受 1080p（官方文档：resolution 仅支持 1080p，省略时默认它）；
         # 冒烟默认 720p 会被 InvalidParameter 拒绝，故在此声明默认档。
+        "video_resolution": "1080p",
+    },
+    "sandai-native": {
+        # Sand AI 开放平台**原生版**（platform.sandai.cn/docs/create-generation）：
+        # 与 sandai（方舟兼容版）共用同一套素材面（POST /v1/assets multipart 直传、
+        # GET /v1/assets/{id} 只回签名 URL），差异全在视频面：
+        #   提交  POST /v2/generations → **HTTP 202** + {"id":"987654321"}
+        #        （兼容版是 200；202 若按非 200 判失败会误报，见 video_client）
+        #   报文  {model, parts:[{type:"text",text}, {type:"reference_image",
+        #         image:{assetId:"<十进制 id>"}}], duration, aspectRatio}
+        #        —— 无 content[]/ratio/role，参考素材放 parts[].image.assetId
+        #   轮询  GET /v2/generations/{id} → {status, output:{videoUrl}, error}
+        #        状态 queued/processing/succeeded/failed/**canceled**（单 L）；
+        #        没有 progress 字段
+        # 选原生版而非兼容版的理由：这是供应商的一等接口，兼容层只覆盖方舟报文
+        # 子集（如 --generate_audio/watermark 等原生参数），两条链路的限流额度
+        # 也各自计数。冒烟两版都测才能区分"兼容层坏了"还是"视频面坏了"。
+        "asset_family": "multipart_file",
+        "asset_upload_endpoint": "/v1/assets",
+        "asset_query_endpoint": "/v1/assets/{asset_id}",
+        "video_style": "sandai_native",
+        "video_submit_endpoint": "/v2/generations",
+        "video_status_endpoint": "/v2/generations/{task_id}",
+        "asset_base_url": "https://api.sandai.cn",
+        "base_url": "https://api.sandai.cn",
+        "video_model": "magi-2",
+        # 原生版同兼容版：resolution 仅接受 1080p（省略时默认它）。
         "video_resolution": "1080p",
     },
     "custom": {

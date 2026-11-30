@@ -26,6 +26,12 @@
     Action 挂在 /api/v3/assets?Action=（信封同族），视频与 asset-ztuo 完全同形；
     列表类 Action 收到 Filter 包装层直接 422——mock 按规范严格校验，
     用于证明客户端确实把 GroupIds 等过滤字段提升到了顶层。
+  - 环境变量 MOCK_MODE=asset-sandai：Sand AI 方舟兼容版（multipart 素材族 +
+    /compatible/ark/api/v3 视频；素材 multipart 直传 /v1/assets、返回数字 id）
+  - 环境变量 MOCK_MODE=asset-sandai-native：Sand AI 原生版（素材面与上者同，
+    视频走 /v2/generations：parts[]+aspectRatio 提交、**202** 创建、
+    queued→processing→succeeded、出片 output.videoUrl、取消态单 L canceled）。
+    mock 严格校验 parts[] 形状并拒绝 content[]/ratio/role，确保客户端没走错报文族。
 """
 import json
 import math
@@ -39,10 +45,13 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
-ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark", "asset-sandai")  # 素材/直出冒烟各协议 mock，共享审计
+ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark", "asset-sandai", "asset-sandai-native")  # 素材/直出冒烟各协议 mock，共享审计
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 # 句柄族（asset-sdmax）失败注入：前 N 次 UploadAsset 返回 400（模拟素材拉取失败）
 _FAIL_UPLOAD_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_UPLOAD", "0"))
+# sandai 原生版失败注入：ASSET_MOCK_SANDAI_CANCEL=1 时每次查询直接回 canceled
+# （单 L）——覆盖"取消态必须立即判失败"的分支（照抄 ark 的 cancelled 会空转）。
+SANDAI_NATIVE_CANCEL = __import__("os").environ.get("ASSET_MOCK_SANDAI_CANCEL", "0") == "1"
 # 渠道怪癖注入（回归 runner 的容错分支）：
 #   ASSET_MOCK_DEDUP_CREATE_URL=1 — CreateAsset 对同组同 URL 幂等去重（LXRouter 实测行为），
 #                                   直接返回已存在素材的 Id/Status
@@ -314,7 +323,44 @@ class H(BaseHTTPRequestHandler):
                 data["resolution"] = "1080p"
                 data["ratio"] = "16:9"
             self._send(200, json.dumps(data).encode())
+        elif MODE == "asset-sandai-native" and p.startswith("/v2/generations/"):
+            # 原生版查询：{id, status, output, error, createdAt}，没有 progress
+            # 字段；非终态是 queued→processing（注意与兼容版 running 不同），
+            # 出片在 output.videoUrl。
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid)
+            if t is None:
+                self._send(404, json.dumps({"code": "generation_not_found",
+                                            "message": "generation not found"}).encode())
+                return
+            t["polls"] += 1
+            n = t["polls"]
+            data = {"id": tid, "output": None, "error": None,
+                    "createdAt": "2026-11-30T01:55:00.000Z"}
+            if SANDAI_NATIVE_CANCEL:
+                # 失败注入：首次查询即回 canceled（单 L，原生拼写）。用于证明
+                # 客户端把取消态当终态立即判失败，而不是当进行中空转到超时。
+                data["status"] = "canceled"
+                data["error"] = {"code": "canceled", "message": "task was canceled"}
+                self._send(200, json.dumps(data).encode())
+                return
+            if n == 1:
+                data["status"] = "queued"
+            elif n == 2:
+                data["status"] = "processing"
+            else:
+                data["status"] = "succeeded"
+                data["output"] = {
+                    "videoUrl": f"http://127.0.0.1:{self.server.server_port}/media.mp4",
+                    "urlExpiresAt": "2026-11-30T03:00:00.000Z",
+                }
+            self._send(200, json.dumps(data).encode())
         elif MODE == "asset-sandai" and p.startswith("/v1/assets/"):
+            aid = p.rsplit("/", 1)[-1]
+            self._send(200, json.dumps({
+                "id": int(aid), "url": f"http://127.0.0.1:{self.server.server_port}/media.mp4"}).encode())
+        elif MODE == "asset-sandai-native" and p.startswith("/v1/assets/"):
+            # 原生版素材查询与兼容版同形（同一素材面）
             aid = p.rsplit("/", 1)[-1]
             self._send(200, json.dumps({
                 "id": int(aid), "url": f"http://127.0.0.1:{self.server.server_port}/media.mp4"}).encode())
@@ -554,7 +600,7 @@ class H(BaseHTTPRequestHandler):
                 "id": tid, "task_id": tid, "object": "video", "model": body.get("model", ""),
                 "status": "queued", "progress": 0,
             }).encode())
-        elif MODE == "asset-sandai" and p == "/v1/assets":
+        elif MODE in ("asset-sandai", "asset-sandai-native") and p == "/v1/assets":
             # multipart 上传：只校验是 multipart、含 file 字段；真实端点按文件类型决定
             # id，这里统一发号。返回 {"id": <int>}（Sand 的 id 是 int64 数字）。
             ctype = self.headers.get("Content-Type", "")
@@ -563,6 +609,41 @@ class H(BaseHTTPRequestHandler):
                 return
             ASSET_SEQ["asset"] += 1
             self._send(200, json.dumps({"id": 100000 + ASSET_SEQ["asset"]}).encode())
+        elif MODE == "asset-sandai-native" and p == "/v2/generations":
+            # 原生版提交：parts[]（type 与内容字段同级、无 role）、aspectRatio；
+            # 出现 content[]/ratio/role 即 400——mock 严格按文档校验，确保客户端
+            # 没有把方舟兼容族的报文发到原生端点。成功回 **202** + Location。
+            body = json.loads(raw or b"{}")
+            parts = body.get("parts") or []
+            texts = [x for x in parts if isinstance(x, dict) and x.get("type") == "text"]
+            refs = [x for x in parts if isinstance(x, dict) and x.get("type") == "reference_image"]
+            bad = []
+            if "content" in body:
+                bad.append("content[] is ark-compat only")
+            if "ratio" in body:
+                bad.append("ratio is ark-compat only, native uses aspectRatio")
+            if not body.get("model") or not body.get("duration") \
+                    or not body.get("aspectRatio"):
+                bad.append("model/parts/duration/aspectRatio are required")
+            if len(texts) != 1 or not texts[0].get("text"):
+                bad.append("exactly one non-blank text part is required")
+            for r in refs:
+                asset_id = ((r.get("image") or {}).get("assetId"))
+                if asset_id is not None and (not isinstance(asset_id, str) or not asset_id.isdigit()):
+                    bad.append("image.assetId must be a decimal string")
+                if "role" in r:
+                    bad.append("role is not accepted by the native API")
+                if not asset_id and not (r.get("image") or {}).get("url"):
+                    bad.append("reference_image needs image.assetId or image.url")
+            if bad:
+                self._send(400, json.dumps({
+                    "code": "invalid_parameter", "message": "; ".join(bad)}).encode())
+                return
+            tid = str(987660000 + len(TASKS) + 1)
+            TASKS[tid] = {"polls": 0}
+            self._send(202, json.dumps({"id": tid}).encode())
+            # Location 头由 _send 之前的 send_header 无法追加，故 202 不带 Location；
+            # 客户端按 body.id 取任务号（官方示例同样以 body 为准）。
         elif MODE == "asset-sandai" and p == "/compatible/ark/api/v3/contents/generations/tasks":
             body = json.loads(raw or b"{}")
             content = body.get("content") or []

@@ -11,7 +11,10 @@
             ``content[{type, text|image_url, role}]``，响应是裸任务对象
             ``{id, status(小写), content:{video_url}}``，终态含 cancelled/expired。
   xinlingxi — 新灵犀 LXRouter：视频部分与 ztuo 完全同路径同报文（Ark 兼容），
-            仅素材 Action 路径不同（见 asset_client）。
+            仅素材 Action 路径不同（见 asset_client）；
+  sandai-native — Sand AI 原生 /v2：提交 ``parts[]`` + ``aspectRatio``（无 content[]、
+            无 role），创建回 **202**，轮询 ``{status, output.videoUrl}``，
+            取消态拼写为单 L 的 ``canceled``。
 
 端点路径与报文族按 ``protocols.py`` 注册表的 ``video_style`` 等维度分发，
 新增同族协议不改本文件。
@@ -36,6 +39,13 @@ FAILED_STATUSES = ("FAILURE", "FAILED")
 # 进行中空转到轮询超时。
 ARK_SUCCESS = ("succeeded", "completed")
 ARK_FAILED = ("failed", "cancelled", "expired")
+# Sand AI 原生族（video_style=sandai_native，/v2/generations）：状态
+# queued/processing/succeeded/failed/**canceled**。取消态是单 L 的 canceled，
+# 与 ark 族双 L 的 cancelled 不是同一拼写——照抄 ark 分支会把这个终态当"仍在
+# 生成"一路空转到轮询超时（2026-11-30 接入时按官方文档逐字核对）。原生接口
+# 没有 progress 字段，也没有 cancelled/expired 之外的终态。
+SANDAI_SUCCESS = ("succeeded",)
+SANDAI_FAILED = ("failed", "canceled")
 
 
 def upstream_task_id(task_data: Any) -> Optional[str]:
@@ -88,6 +98,21 @@ class VideoClient(BaseClient):
             }
         else:
             image_item = None
+        if self.video_style == "sandai_native":
+            # Sand 原生 /v2：parts[] 里 type 与内容字段同级，**没有 role**；
+            # 参考素材用 image.assetId（官方示例形态，十进制字符串）。因此
+            # 上面构造的 ark 风格 image_item 在此不复用——少一处维度混用。
+            parts = [{"type": "text", "text": prompt}]
+            if asset_id:
+                parts.append({"type": "reference_image",
+                              "image": {"assetId": str(asset_id)}})
+            return {
+                "model": model,
+                "parts": parts,
+                "duration": duration,
+                "aspectRatio": ratio,
+                "resolution": resolution,
+            }
         if self.video_style == "ark_native":
             content = [{"type": "text", "text": prompt}]
             if image_item is not None:
@@ -138,7 +163,9 @@ class VideoClient(BaseClient):
             )
 
         req_id = self.extract_request_id(resp, data) or header_req_id
-        if resp.status_code != 200:
+        # 202 Accepted 也是成功：Sand 原生 /v2 创建任务回 202 + Location 头
+        # （方舟兼容族回 200）。只认 200 会把刚刚入队的正常提交判成失败。
+        if resp.status_code not in (200, 202):
             err = data.get("error") if isinstance(data, dict) else None
             err_msg = err.get("message") if isinstance(err, dict) else (
                 data.get("message", resp.text) if isinstance(data, dict) else resp.text
@@ -201,6 +228,39 @@ class VideoClient(BaseClient):
             progress = data.get("progress", "")
             if callback:
                 callback(status, progress, round(time.time() - start, 1))
+
+            if self.video_style == "sandai_native":
+                # 原生 /v2：{status, output:{videoUrl, urlExpiresAt}, error}。
+                # 出片只在 output.videoUrl（没有 content.video_url 兼容位），
+                # 取消态是单 L 的 canceled——单独一支而不是复用 ark_native。
+                verdict = status.lower()
+                if verdict in SANDAI_SUCCESS:
+                    output = data.get("output") if isinstance(data, dict) else None
+                    video_url = (output or {}).get("videoUrl")
+                    if not video_url:
+                        # 官方文档明说：任务 succeeded 时 output 两个字段仍可能
+                        # 为 null（产物不可用）。这是终态失败，不是"等一会儿就有"。
+                        raise AssetApiError(
+                            message=f"视频任务状态为 {status}，但 output.videoUrl 为空（产物不可用）: {data}",
+                            request_id=req_id,
+                            action="GetVideoGenerationStatus",
+                            response_body=data,
+                        )
+                    return data, video_url, req_id
+                if verdict in SANDAI_FAILED:
+                    err = data.get("error") if isinstance(data, dict) else None
+                    if isinstance(err, dict):
+                        fail_reason = err.get("message") or err.get("code") or "未知错误"
+                    else:
+                        fail_reason = str(err or "未知错误")
+                    raise AssetApiError(
+                        message=f"视频任务生成失败 (status={verdict}): {fail_reason}",
+                        request_id=req_id,
+                        action="GetVideoGenerationStatus",
+                        response_body=data,
+                    )
+                time.sleep(interval)
+                continue
 
             if self.video_style == "ark_native":
                 verdict = status.lower()

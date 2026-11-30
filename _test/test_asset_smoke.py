@@ -680,6 +680,116 @@ def main():
             except subprocess.TimeoutExpired:
                 proc_sdp.kill()
 
+        # ---- 12c) sandai-native 原生 /v2 族：同素材面，视频报文族不同 ----
+        print("[sandai-native 原生 /v2 族]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        sdn_port = port + 12
+        proc_sdn = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(sdn_port)],
+            env=dict(os.environ, MOCK_MODE="asset-sandai-native"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(sdn_port), "sandai-native mock gateway not up"
+            rsn = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{sdn_port}",
+                 # 注册表把素材面钉在 https://api.sandai.cn（与视频同域），mock
+                 # 端口必须显式覆盖，否则素材步会打到真实端点（漏这一行实测
+                 # 会拿到真实 API 的 401 Unauthorized）。
+                 "--asset-base-url", f"http://127.0.0.1:{sdn_port}",
+                 "--api-key", KEY,
+                 "--protocol", "sandai-native",
+                 "--task-tag", "离线自检"],
+                env=dict(os.environ, TEST_IMAGE_URL=str(Path("assets/test_image.png").resolve())),
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("sandai-native lite exit 0", rsn.returncode == 0,
+                  rsn.stdout[-1500:] + rsn.stderr[-1500:])
+            run_dir_n = latest_run_dir(tmp)
+            if run_dir_n:
+                retained_n = json.loads((run_dir_n / "retained_assets.json").read_text(encoding="utf-8"))
+                by_id_n = {d["case_id"]: d for d in retained_n["details"]}
+                dsn = by_id_n.get("submit-video", {})
+                check("sandai-native 详情 5 条：3 PASS + 人脸段 2 SKIP",
+                      len(retained_n["details"]) == 5
+                      and all(d["verdict"] == "PASS" for d in retained_n["details"]
+                              if d["case_id"] not in ("upload-face-asset", "face-render-download")),
+                      str({d["case_id"]: d["verdict"] for d in retained_n["details"]}))
+                check("sandai-native 提交走 /v2/generations（202 亦判成功）",
+                      dsn.get("verdict") == "PASS"
+                      and dsn.get("request_url", "").endswith("/v2/generations"),
+                      f"{dsn.get('request_url')} / {str(dsn.get('error'))[:200]}")
+                body_n = str(dsn.get("request_body", ""))
+                # 报文族断言：parts[]/aspectRatio 且不带方舟族的 content[]/ratio
+                check("sandai-native 报文为 parts[] + aspectRatio（无 content[]/ratio）",
+                      '"parts"' in body_n and '"aspectRatio"' in body_n
+                      and '"content"' not in body_n and '"ratio"' not in body_n,
+                      body_n[:300])
+                check("sandai-native 素材引用用 parts[].image.assetId",
+                      '"assetId"' in body_n and "asset://" not in body_n,
+                      body_n[:300])
+                check("sandai-native 出片已下载（output.videoUrl）",
+                      by_id_n.get("download-video", {}).get("verdict") == "PASS"
+                      and (run_dir_n / "generated_video.mp4").exists(),
+                      str(by_id_n.get("download-video", {}).get("error"))[:200])
+                check("sandai-native 方法版本 multipart-asset-v1",
+                      retained_n["job_meta"]["methodology_version"] == "multipart-asset-v1")
+        finally:
+            proc_sdn.terminate()
+            try:
+                proc_sdn.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_sdn.kill()
+
+        # ---- 12d) sandai-native 取消态：canceled（单 L）必须立即判失败 ----
+        # 若照抄 ark 族只认 cancelled（双 L），这里会一路轮询到超时（默认 600s）。
+        # 用 --protocol-profile 把轮询超时压到 12s + 间隔 1s，超时判失败的话断言
+        # 里的 error 会是"等待视频生成超时"而不是 canceled——两者可区分。
+        print("[sandai-native 取消态]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        sdc_port = port + 13
+        proc_sdc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(sdc_port)],
+            env=dict(os.environ, MOCK_MODE="asset-sandai-native",
+                     ASSET_MOCK_SANDAI_CANCEL="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(sdc_port), "sandai-native cancel mock not up"
+            cfg_c = tmp / "asset-smoke-cancel.yaml"
+            # 必须自己带 output_root：自定义 cfg 不会继承主 cfg 的产物根目录，
+            # 漏了就会把产物写进仓库默认 output/asset_smoke，latest_run_dir(tmp)
+            # 找不到目录、断言被整段静默跳过（本用例第一版就这么漏了）。
+            cfg_c.write_text(
+                f"output_root: \"{Path(tmp).as_posix()}/out\"\n"
+                "video:\n  duration: 5\n"
+                "timeouts:\n  video_poll_timeout: 12\n  video_poll_interval: 1\n",
+                encoding="utf-8")
+            rsc = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg_c),
+                 "--base-url", f"http://127.0.0.1:{sdc_port}",
+                 "--asset-base-url", f"http://127.0.0.1:{sdc_port}",
+                 "--api-key", KEY,
+                 "--protocol", "sandai-native",
+                 "--task-tag", "离线自检"],
+                env=dict(os.environ, TEST_IMAGE_URL=str(Path("assets/test_image.png").resolve())),
+                capture_output=True, text=True, encoding="utf-8", timeout=120)
+            run_dir_c = latest_run_dir(tmp)
+            if run_dir_c:
+                retained_c = json.loads((run_dir_c / "retained_assets.json").read_text(encoding="utf-8"))
+                by_id_c = {d["case_id"]: d for d in retained_c["details"]}
+                err_c = str(by_id_c.get("download-video", {}).get("error", ""))
+                check("canceled 判失败且原因是取消（非轮询超时）",
+                      by_id_c.get("download-video", {}).get("verdict") == "FAIL"
+                      and "canceled" in err_c and "超时" not in err_c,
+                      err_c[:300])
+        finally:
+            proc_sdc.terminate()
+            try:
+                proc_sdc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_sdc.kill()
+
         # ---- 13) 句柄上传失败：失败不中止，后续三步 SKIP ----
         print("[句柄上传失败]")
         shutil.rmtree(tmp / "out", ignore_errors=True)
