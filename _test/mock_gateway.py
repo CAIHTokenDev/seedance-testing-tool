@@ -39,7 +39,7 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
-ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark")  # 素材/直出冒烟各协议 mock，共享审计
+ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark", "asset-sandai")  # 素材/直出冒烟各协议 mock，共享审计
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 # 句柄族（asset-sdmax）失败注入：前 N 次 UploadAsset 返回 400（模拟素材拉取失败）
 _FAIL_UPLOAD_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_UPLOAD", "0"))
@@ -291,6 +291,33 @@ class H(BaseHTTPRequestHandler):
             else:
                 status = "running" if t["polls"] == 1 else "queued"
                 self._send(200, json.dumps({"id": tid, "task_id": tid, "status": status}).encode())
+        elif MODE == "asset-sandai" and p.startswith("/compatible/ark/api/v3/contents/generations/tasks/"):
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid)
+            if t is None:
+                self._send(404, json.dumps({"error": {
+                    "code": "ResourceNotFound", "type": "NotFound",
+                    "message": "task not found"}}).encode())
+                return
+            t["polls"] += 1
+            n = t["polls"]
+            data = {"id": tid, "model": "magi-2", "created_at": 1794614400}
+            if n == 1:
+                data["status"] = "queued"
+            elif n == 2:
+                data["status"] = "running"
+            else:
+                data["status"] = "succeeded"
+                data["content"] = {
+                    "video_url": f"http://127.0.0.1:{self.server.server_port}/media.mp4"}
+                data["duration"] = 5
+                data["resolution"] = "1080p"
+                data["ratio"] = "16:9"
+            self._send(200, json.dumps(data).encode())
+        elif MODE == "asset-sandai" and p.startswith("/v1/assets/"):
+            aid = p.rsplit("/", 1)[-1]
+            self._send(200, json.dumps({
+                "id": int(aid), "url": f"http://127.0.0.1:{self.server.server_port}/media.mp4"}).encode())
         elif MODE == "asset-sdmax" and (p.startswith("/v2/sd-max/assets/") or p.startswith("/v2/db-sd-max/assets/")):
             # 句柄族查询：首次 Processing、之后转 Active（覆盖轮询分支）；
             # {"success": true, "data": {...}} 信封。dreamina 与 doubao 两协议句柄
@@ -527,6 +554,40 @@ class H(BaseHTTPRequestHandler):
                 "id": tid, "task_id": tid, "object": "video", "model": body.get("model", ""),
                 "status": "queued", "progress": 0,
             }).encode())
+        elif MODE == "asset-sandai" and p == "/v1/assets":
+            # multipart 上传：只校验是 multipart、含 file 字段；真实端点按文件类型决定
+            # id，这里统一发号。返回 {"id": <int>}（Sand 的 id 是 int64 数字）。
+            ctype = self.headers.get("Content-Type", "")
+            if not ctype.startswith("multipart/form-data") or b'name="file"' not in raw:
+                self._send(400, json.dumps({"code": "00003", "message": "file is required"}).encode())
+                return
+            ASSET_SEQ["asset"] += 1
+            self._send(200, json.dumps({"id": 100000 + ASSET_SEQ["asset"]}).encode())
+        elif MODE == "asset-sandai" and p == "/compatible/ark/api/v3/contents/generations/tasks":
+            body = json.loads(raw or b"{}")
+            content = body.get("content") or []
+            # 与真实文档一致：必须 1 个 text；asset:// 引用须为 reference_image
+            texts = [c for c in content if c.get("type") == "text"]
+            refs = [c for c in content if c.get("type") == "image_url"]
+            if len(texts) != 1 or not body.get("model") or not body.get("duration") \
+                    or not body.get("ratio"):
+                self._send(400, json.dumps({"error": {
+                    "code": "MissingParameter", "type": "BadRequest",
+                    "message": "model/content/duration/ratio are required"}}).encode())
+                return
+            if refs and refs[0].get("role") != "reference_image":
+                self._send(400, json.dumps({"error": {
+                    "code": "InvalidParameter", "type": "BadRequest",
+                    "message": "role must be reference_image"}}).encode())
+                return
+            if body.get("resolution") not in (None, "1080p"):
+                self._send(400, json.dumps({"error": {
+                    "code": "InvalidParameter", "type": "BadRequest",
+                    "message": "resolution only supports 1080p"}}).encode())
+                return
+            tid = str(987650000 + len(TASKS) + 1)
+            TASKS[tid] = {"polls": 0}
+            self._send(200, json.dumps({"id": tid}).encode())
         elif MODE == "asset-sdmax" and p in ("/v2/sd-max/assets", "/v2/db-sd-max/assets"):
             # 句柄族上传：URL 须公网 http(s)，AssetType 枚举校验；失败注入模拟素材拉取
             # 失败。双路径兼容：/v2/sd-max/assets（dreamina）与 /v2/db-sd-max/assets（doubao）

@@ -17,12 +17,14 @@ import random
 import string
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict
 
 from .. import ensure_utf8_stdio
 from .asset_client import AssetClient
 from .base_client import AssetApiError, ExchangeRecorder
 from .handle_client import HandleClient
+from .multipart_client import MultipartAssetClient
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
 from .protocols import (PROTOCOL_NAMES, effective_protocol, get_protocol,
@@ -40,6 +42,8 @@ METHODOLOGY_VERSION = "asset-library-action-v1"
 METHODOLOGY_HANDLE = "handle-rest-asset-v1"
 # 直出族（direct）lite 模板的方法版本：无素材面，纯文本提交直出（火山官方直连）
 METHODOLOGY_DIRECT = "direct-video-v1"
+# multipart 文件直传族（multipart_file，Sand AI）lite 模板：传文件拿 id → 引用出片
+METHODOLOGY_MULTIPART = "multipart-asset-v1"
 
 # 步骤元数据：case_id / group / note 与 ``retained_assets.json`` 的 details 对应
 STEPS = {
@@ -78,6 +82,18 @@ STEPS_LITE = {
 STEPS_DIRECT = {
     1: ("submit-video", "video", "纯文本 content 提交视频生成（直出，无素材引用）"),
     2: ("download-video", "video", "轮询出片并下载到本地"),
+}
+
+# multipart 文件直传族 lite 模板（asset_family=multipart_file，Sand AI 一类）：
+# 素材面只有 multipart 上传（拿数字 id），没有组/列表/更新/删除端点，也没有
+# Processing→Active 状态机（上传即可引用）。故模板 3 步：上传 → asset:// 出片
+# → 下载；可选人脸段 +2 步。
+STEPS_MULTIPART = {
+    1: ("upload-asset", "asset", "UploadAsset：multipart 上传本地测试图并返回素材 id"),
+    2: ("submit-video", "video", "以 asset://<asset_id> 提交视频生成"),
+    3: ("download-video", "video", "轮询出片并下载到本地"),
+    4: ("upload-face-asset", "asset", "UploadAsset：multipart 上传虚拟人脸测试图（可选段，需配置 face_image_url）"),
+    5: ("face-render-download", "video", "虚拟人脸参考出片：上传 → asset:// 提交 → 出片下载（可选段）"),
 }
 
 
@@ -190,6 +206,8 @@ def run_smoke(args: argparse.Namespace) -> int:
             missing.append("protocol_profile.asset_action_endpoint（素材 Action 路径）")
         if fam == "handle_rest" and not settings.effective_spec.get("handle_endpoint"):
             missing.append("protocol_profile.handle_endpoint（句柄路径）")
+        if fam == "multipart_file" and not settings.effective_spec.get("asset_upload_endpoint"):
+            missing.append("protocol_profile.asset_upload_endpoint（multipart 上传路径）")
         if missing:
             print("❌ custom 协议缺少必需字段：" + "；".join(missing), file=sys.stderr)
             return EXIT_CONFIG
@@ -202,6 +220,9 @@ def run_smoke(args: argparse.Namespace) -> int:
 
     if settings.effective_spec.get("asset_family") == "handle_rest":
         return _run_smoke_handle(args, settings)
+
+    if settings.effective_spec.get("asset_family") == "multipart_file":
+        return _run_smoke_multipart(args, settings)
 
     settings.prepare_output_dir()
     logger = SmokeLogger(log_file=settings.log_path)
@@ -772,6 +793,11 @@ def _new_lite_step(reporter: SmokeReporter, no: int):
     return reporter.new_step(no, note.split("：")[0], case_id=case_id, group=group, note=note)
 
 
+def _new_multipart_step(reporter: SmokeReporter, no: int):
+    case_id, group, note = STEPS_MULTIPART[no]
+    return reporter.new_step(no, note.split("：")[0], case_id=case_id, group=group, note=note)
+
+
 def _new_direct_step(reporter: SmokeReporter, no: int):
     case_id, group, note = STEPS_DIRECT[no]
     return reporter.new_step(no, note.split("：")[0], case_id=case_id, group=group, note=note)
@@ -946,6 +972,331 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
                 "local_file": settings.video_output_path.name,
             } if reporter.retained.get("video_url") else None),
             methodology=METHODOLOGY_DIRECT,
+        )
+        reporter.generate_markdown_report(settings.report_path)
+
+        total = len(reporter.steps)
+        print("\n" + "=" * 85)
+        print(f"📊 冒烟测试执行完毕！ 步骤总数: {total} | 通过: {reporter.passed} | 失败: {reporter.failed}"
+              f" | 跳过: {reporter.skipped}")
+        print("=" * 85)
+        print(f"📁 产物归档目录:\n   {settings.output_dir.resolve()}")
+        print(f"📄 测试报告: {settings.report_path.name}")
+        print(f"📦 证据链: {settings.retained_assets_path.name}")
+        if settings.video_output_path.exists():
+            print(f"🎬 视频产物: {settings.video_output_path.name} "
+                  f"({round(settings.video_output_path.stat().st_size / 1024 / 1024, 2)} MB)")
+        print("=" * 85 + "\n")
+
+    return EXIT_FAILED if (reporter.failed or reporter.error) else EXIT_OK
+
+
+def _fetch_test_image(settings: Settings, logger, *, url: str, dest_name: str):
+    """multipart 族需要本地文件：把图片拿到产物目录。
+
+    支持三种来源：http(s) URL 下载、``file://`` 与裸本地路径直接复制。后两种是
+    为离线/内网准备的——multipart 族上传的文件本来就在本机，公网图床不可达时
+    没必要绕一圈网络（gitee 图床偶发 TLS 失败会直接卡住整跑）。
+    """
+    import shutil
+    from urllib.parse import unquote, urlparse
+
+    dest = settings.output_dir / dest_name
+    raw = (url or "").strip()
+    if raw.startswith("file://"):
+        parsed = urlparse(raw)
+        # Windows 的 file:///C:/x 解析出 /C:/x，去掉前导斜杠；POSIX 保留。
+        p_ = unquote(parsed.path)
+        src = Path(p_[1:] if len(p_) > 2 and p_[0] == "/" and p_[2] == ":" else p_)
+        logger.step(f"[取图] 本地文件: {src}")
+        if not src.is_file():
+            raise AssetApiError(message=f"本地测试图不存在: {src}", action="FetchTestImage")
+        shutil.copyfile(src, dest)
+    elif raw and "://" not in raw:
+        src = Path(raw)
+        logger.step(f"[取图] 本地路径: {src}")
+        if not src.is_file():
+            raise AssetApiError(message=f"本地测试图不存在: {src}", action="FetchTestImage")
+        shutil.copyfile(src, dest)
+    else:
+        import requests as _rq
+        logger.step(f"[下载] 取图到本地: {raw}")
+        resp = _rq.get(raw, timeout=settings.request_timeout)
+        if resp.status_code != 200 or not resp.content:
+            raise AssetApiError(
+                message=f"下载测试图失败 HTTP {resp.status_code}: {raw}（multipart 族需本地文件）",
+                status_code=resp.status_code,
+                action="DownloadTestImage",
+            )
+        dest.write_bytes(resp.content)
+    logger.success(f"已就绪 {dest.name}（{dest.stat().st_size} 字节）")
+    return dest
+
+
+def _run_smoke_multipart(args: argparse.Namespace, settings: Settings) -> int:
+    """multipart 文件直传族 lite 冒烟：上传本地测试图 → asset:// 引用出片 → 下载。
+
+    与另外两族的差异：上传是 multipart/form-data 直传文件（不是按 URL 拉取），
+    返回 {"id": <int64>} 且**没有就绪状态机**（上传即可引用）；也没有组/列表/
+    更新/删除端点。证据链格式、失败不中止、skip_video 语义与其他模板同一套。
+    """
+    settings.prepare_output_dir()
+    logger = SmokeLogger(log_file=settings.log_path)
+    reporter = SmokeReporter(task_tag=settings.task_tag, output_dir=settings.output_dir)
+    recorder = ExchangeRecorder()
+    reporter.recorder = recorder
+    reporter.retained_note = ("multipart 族素材接口不提供公开的删除契约：上述素材由"
+                              "供应商侧自过期回收，未执行删除。")
+    reporter.steps_section_title = "上传素材 + 引用出片 + 下载"
+    job_id = _job_id()
+    spec = settings.effective_spec
+    asset_base = settings.asset_base_url or settings.base_url
+    reporter.effective_params = {
+        "job_id": job_id,
+        "base_url": settings.base_url,
+        "asset_base_url": asset_base,
+        "protocol": settings.protocol,
+        "task_tag": settings.task_tag,
+        "model": settings.video_model,
+        "duration_s": settings.video_duration,
+        "resolution": settings.video_resolution,
+        "ratio": settings.video_ratio,
+        "test_image_url": settings.test_image_url,
+        "skip_video": bool(args.skip_video),
+        "video_poll_timeout_s": settings.video_poll_timeout,
+        "video_poll_interval_s": settings.video_poll_interval,
+    }
+    reporter.notes = [
+        "multipart 族 lite 模板共 3 步：上传本地测试图 → asset:// 引用出片 → 下载。",
+        "该族素材面无状态机：上传成功即可引用，没有 Processing/Active 轮询；"
+        "也无组/列表/更新/删除端点。",
+        "失败不中止：依赖失败步骤的后续步骤记 SKIP（注明前置原因）。",
+        "details[].request_id 为网关返回 ID；upstream_request_id 为上游透传 ID（无则为同一值）。",
+        "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",
+    ]
+
+    asset_client = MultipartAssetClient(
+        asset_base, settings.api_key, timeout=settings.request_timeout,
+        recorder=recorder,
+        upload_endpoint=spec.get("asset_upload_endpoint") or "/v1/assets",
+        query_endpoint=spec.get("asset_query_endpoint") or "/v1/assets/{asset_id}",
+    )
+    video_client = make_video_client(settings, recorder)
+
+    print("\n" + "=" * 85)
+    print("🚀 素材 multipart 直传冒烟测试（lite 3 步）")
+    print(f"📁 专属输出目录: {settings.output_dir}")
+    print(f"🏷️  任务标识: {settings.task_tag}")
+    print(f"🔌 接口协议: {settings.protocol}（asset_family=multipart_file）")
+    print(f"🌐 视频端点: {settings.base_url}")
+    print(f"🌐 素材端点: {asset_base}")
+    print("=" * 85 + "\n")
+
+    asset_id = ""
+    video_task_id = None
+
+    def _gate(step, ok: bool, reason: str) -> bool:
+        if ok:
+            return True
+        step.skip(reason)
+        _close_step(reporter, step)
+        logger.warn(f"⏭️ 步骤 {step.step_no} 跳过：{reason}")
+        return False
+
+    try:
+        # ========== 步骤 1：multipart 上传本地测试图 ==========
+        up = _new_multipart_step(reporter, 1)
+        if _gate(up, True, ""):
+            try:
+                local = _fetch_test_image(settings, logger, url=settings.test_image_url,
+                                          dest_name="test_image_source.png")
+                logger.step(f"[上传] multipart 上传 {local.name}")
+                res, req_up = asset_client.upload_file(str(local), name="smoke_test_image")
+                asset_id = str(res.get("id") or "")
+                if not asset_id:
+                    raise AssertionError(f"上传素材未返回 id: {res}")
+                up.finish(True, details=f"AssetId: {asset_id}（已就绪，可直接引用）",
+                          request_id=req_up)
+                up.resources = {"asset_id": asset_id,
+                                "source_url": settings.test_image_url,
+                                "uploaded_file": local.name,
+                                "bytes": res.get("bytes")}
+                _close_step(reporter, up)
+                reporter.retained["asset_id"] = asset_id
+                reporter.retained["asset_uri"] = f"asset://{asset_id}"
+                reporter.retained["asset_source_url"] = settings.test_image_url
+                logger.success(f"素材上传成功 | AssetId: {asset_id}")
+            except Exception as e:
+                up.finish(False, error_message=str(e))
+                _close_step(reporter, up)
+                logger.error(f"素材上传失败: {e}")
+
+        # ========== 步骤 2：asset:// 引用出片 ==========
+        sv = _new_multipart_step(reporter, 2)
+        if _gate(sv, not args.skip_video and bool(asset_id),
+                 "按 --skip-video 跳过" if args.skip_video else "前置素材上传失败，无法引用出片"):
+            submit_body = video_client.build_payload(
+                model=settings.video_model, prompt=settings.video_prompt,
+                asset_id=asset_id, duration=settings.video_duration,
+                resolution=settings.video_resolution, ratio=settings.video_ratio)
+            logger.step(f"[出片] 提交任务 | Model={settings.video_model} | asset://{asset_id}")
+            try:
+                sub_res, req_v = video_client.submit_video_generation(
+                    model=settings.video_model, prompt=settings.video_prompt,
+                    asset_id=asset_id, duration=settings.video_duration,
+                    resolution=settings.video_resolution, ratio=settings.video_ratio)
+                video_task_id = sub_res.get("task_id") or sub_res.get("id")
+                if not video_task_id:
+                    raise AssertionError(f"提交视频未返回 task_id: {sub_res}")
+                sv.finish(True, details=f"TaskId: {video_task_id} (已进入队列)", request_id=req_v)
+                sv.resources = {"task_id": video_task_id, "asset_id": asset_id,
+                                "request_payload": submit_body}
+                _close_step(reporter, sv)
+                reporter.retained["video_task_id"] = video_task_id
+                logger.success(f"视频任务已提交入队 | TaskId: {video_task_id} ({sv.duration}s)")
+            except Exception as e:
+                sv.finish(False, error_message=str(e))
+                _close_step(reporter, sv)
+                logger.error(f"视频任务提交失败: {e}")
+
+        # ========== 步骤 3：轮询出片并下载 ==========
+        dv = _new_multipart_step(reporter, 3)
+        if _gate(dv, bool(video_task_id),
+                 "按 --skip-video 跳过" if args.skip_video else "前置视频提交失败，无法轮询"):
+            logger.step(f"[出片] 轮询渲染状态（最长等待 {settings.video_poll_timeout}s）...")
+            try:
+                task_data, video_url, req_dv = video_client.wait_for_video_completed(
+                    task_id=video_task_id,
+                    timeout=settings.video_poll_timeout,
+                    interval=settings.video_poll_interval,
+                    callback=lambda st, prog, el: logger.wait(
+                        f"  --> 视频生成中: Status={st}, 进度={prog or '-'} (已等待 {el}s)"))
+                logger.success(f"视频渲染完成 | URL: {video_url}")
+                reporter.retained["video_url"] = video_url
+                up_id = upstream_task_id(task_data)
+                if up_id:
+                    reporter.retained["upstream_task_id"] = up_id
+
+                logger.step(f"下载视频到: {settings.video_output_path}")
+                started = time.time()
+                size = video_client.download_video(video_url, settings.video_output_path)
+                download_s = round(time.time() - started, 2)
+                if size <= 0:
+                    raise AssertionError("下载的视频文件大小为 0 字节")
+                size_mb = round(size / 1024 / 1024, 2)
+                sha256 = file_sha256(settings.video_output_path)
+                tail = f"视频下载成功: {size_mb} MB | TaskId: {video_task_id}"
+                if up_id:
+                    tail += f" | 上游任务号: {up_id}"
+                dv.finish(True, details=tail, request_id=req_dv)
+                dv.resources = {"task_id": video_task_id, "upstream_task_id": up_id,
+                                "task_status": str(task_data.get("status", "")),
+                                "asset_id": asset_id}
+                dv.videos = [{
+                    "sha256": sha256,
+                    "file": settings.video_output_path.name,
+                    "previewable": True,
+                    "format": settings.video_output_path.suffix.lstrip(".") or "mp4",
+                    "bytes": size,
+                }]
+                dv.saved_files = [settings.video_output_path.name]
+                dv.speed = {"download_ms": round(download_s * 1000)}
+                _close_step(reporter, dv)
+                reporter.retained["local_video_path"] = str(settings.video_output_path)
+                reporter.retained["video_size_mb"] = size_mb
+                logger.success(f"视频下载成功 | {size_mb} MB ({dv.duration}s)")
+            except Exception as e:
+                dv.finish(False, error_message=str(e))
+                _close_step(reporter, dv)
+                logger.error(f"视频轮询或下载失败: {e}")
+
+        # ========== 虚拟人脸可选段（需配置 face_image_url） ==========
+        face_skip = "" if settings.face_image_url else "未配置 face_image_url（虚拟人脸测试图），人脸段跳过"
+        fup = _new_multipart_step(reporter, 4)
+        face_asset_id = ""
+        if _gate(fup, bool(settings.face_image_url), face_skip):
+            try:
+                dest = _fetch_test_image(settings, logger, url=settings.face_image_url,
+                                         dest_name="face_image_source.png")
+                resf, reqf = asset_client.upload_file(str(dest), name="smoke_face_image")
+                face_asset_id = str(resf.get("id") or "")
+                if not face_asset_id:
+                    raise AssertionError(f"人脸素材上传未返回 id: {resf}")
+                fup.finish(True, details=f"FaceAssetId: {face_asset_id}", request_id=reqf)
+                fup.resources = {"face_asset_id": face_asset_id,
+                                 "source_url": settings.face_image_url}
+                _close_step(reporter, fup)
+                reporter.retained["face_asset_id"] = face_asset_id
+                logger.success(f"人脸素材上传成功 | AssetId: {face_asset_id}")
+            except Exception as e:
+                fup.finish(False, error_message=str(e))
+                _close_step(reporter, fup)
+                logger.error(f"人脸素材上传失败: {e}")
+
+        fdv = _new_multipart_step(reporter, 5)
+        if _gate(fdv, bool(face_asset_id) and not args.skip_video,
+                 "按 --skip-video 跳过" if args.skip_video else "前置人脸素材上传失败，无法出片"):
+            logger.step("[人脸段] 提交人脸参考出片")
+            try:
+                sub, _ = video_client.submit_video_generation(
+                    model=settings.video_model, prompt=settings.video_prompt,
+                    asset_id=face_asset_id, duration=settings.video_duration,
+                    resolution=settings.video_resolution, ratio=settings.video_ratio)
+                fid = sub.get("task_id") or sub.get("id")
+                if not fid:
+                    raise AssertionError(f"提交未返回 task_id: {sub}")
+                reporter.retained["face_video_task_id"] = fid
+                task_data, video_url, req_dv = video_client.wait_for_video_completed(
+                    task_id=fid, timeout=settings.video_poll_timeout,
+                    interval=settings.video_poll_interval)
+                face_out = settings.output_dir / "generated_video_face.mp4"
+                size = video_client.download_video(video_url, face_out)
+                if size <= 0:
+                    raise AssertionError("人脸出片下载为 0 字节")
+                size_mb = round(size / 1024 / 1024, 2)
+                fdv.finish(True, details=f"人脸参考出片成功: {size_mb} MB | TaskId: {fid}",
+                           request_id=req_dv)
+                fdv.resources = {"task_id": fid, "face_asset_id": face_asset_id}
+                fdv.videos = [{
+                    "sha256": file_sha256(face_out), "file": face_out.name,
+                    "previewable": True, "format": "mp4", "bytes": size,
+                }]
+                fdv.saved_files = [face_out.name]
+                _close_step(reporter, fdv)
+                reporter.retained["face_local_video_path"] = str(face_out)
+                logger.success(f"人脸参考出片成功 | {size_mb} MB")
+            except Exception as e:
+                fdv.finish(False, error_message=str(e))
+                _close_step(reporter, fdv)
+                logger.error(f"人脸参考出片失败: {e}")
+
+    except AssetApiError as e:
+        reporter.error = str(e)
+        logger.error(str(e))
+        return EXIT_FAILED
+    except Exception as e:
+        reporter.error = f"冒烟测试中断: {e}"
+        logger.error(reporter.error)
+        return EXIT_FAILED
+    finally:
+        reporter.finish()
+        reporter.save_retained_assets_json(
+            settings.retained_assets_path,
+            job_id=job_id,
+            target={
+                "base_url": settings.base_url,
+                "api_key_masked": _mask_key(settings.api_key),
+                "model": settings.video_model,
+                "protocol": settings.protocol,
+                "task_tag": settings.task_tag,
+            },
+            video=({
+                "task_id": video_task_id,
+                "url": reporter.retained.get("video_url"),
+                "status": "succeeded",
+                "local_file": settings.video_output_path.name,
+            } if reporter.retained.get("video_url") else None),
+            methodology=METHODOLOGY_MULTIPART,
         )
         reporter.generate_markdown_report(settings.report_path)
 

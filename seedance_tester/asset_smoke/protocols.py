@@ -19,10 +19,18 @@
                                           AK/SK 签名鉴权，与视频生成的 API Key
                                           Bearer 是两套），3 步直出 lite 模板：
                                           纯文本提交 → 轮询 → 出片下载
+                           multipart_file — multipart 文件直传族（Sand AI）：
+                                          POST {asset_base}<path> 传本地文件拿
+                                          数字 id，无状态机、无 URL 拉取形态，
+                                          2 步模板：上传 → asset:// 引用出片
   asset_action_endpoint — （仅 ark_action）素材 Action 统一入口路径，
                           ``POST {base}<path>?Action=<Action>&Version=``
   handle_endpoint       — （仅 handle_rest）句柄统一路径，
                           ``POST {base}<path>`` 上传 / ``GET {base}<path>/{id}`` 查询
+  asset_upload_endpoint — （仅 multipart_file）文件上传路径（multipart/form-data，
+                          字段名 file），返回 {"id": <数字>}
+  asset_query_endpoint  — （仅 multipart_file）素材查询路径（{asset_id} 占位），
+                          只回签名 URL，没有 Processing/Active 状态机
   asset_list_style      — （仅 ark_action）列表类 Action 的过滤字段形态：
                             filter_wrapped — 过滤字段包在 ``body["Filter"]``（caih / ztuo），
                                              另支持 SortBy/SortOrder
@@ -180,6 +188,41 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "base_url": "https://visual.volcengineapi.com",
         "video_model": "Seedance-2.0-fast",
     },
+    "sandai": {
+        # Sand AI 开放平台（platform.sandai.cn，模型 magi-2）：官方提供两套 API，
+        # 这里接**方舟兼容版**——视频面与 ark_native 完全同构（顶层 content[]、
+        # duration/ratio/resolution、queued/running/succeeded/failed/cancelled/
+        # expired 状态、content.video_url 出片），只用换 base_url：
+        #   https://api.sandai.cn/compatible/ark/api/v3
+        # 不选原生 /v2 版（报文为 parts[] + aspectRatio、出片在 output.videoUrl、
+        # 状态叫 processing，需另写报文族与轮询分支）。
+        #
+        # 素材面是本协议唯一需要代码适配的地方：上传为 **multipart 文件直传**
+        # （POST /v1/assets，字段名 file），返回 {"id": <int64>}，没有状态机也
+        # 没有 URL 拉取形态——现有 Ark Action 族（信封 + URL）与句柄族（URL +
+        # Processing→Active）都套不上，故新增 asset_family=multipart_file 族：
+        # 上传 → 引用出片两步（无组/列表/更新/删除端点；查询 GET /v1/assets/{id}
+        # 只回签名 URL，不用于 Active 轮询）。删除端点文档存在但未公开契约，
+        # 冒烟不触。
+        "asset_family": "multipart_file",
+        "asset_upload_endpoint": "/v1/assets",
+        "asset_query_endpoint": "/v1/assets/{asset_id}",
+        "video_style": "ark_native",
+        # 版本段 /api/v3 必须写进端点路径而不是 base_url：settings.normalize_base_url
+        # 会剥掉末尾的 /api/v3（ztuo 等协议的填法），若 base_url 写成
+        # .../compatible/ark/api/v3 会被剥成 .../compatible/ark，端点又只有
+        # /contents/...，最终 URL 丢版本段（2026-11-30 实测踩过）。
+        "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+        "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+        # 素材在域名根 /v1/assets，视频在 /compatible/ark/api/v3，故素材面需
+        # 独立域名（asset_base_url）；缺省回落 base_url 会拼出错误路径。
+        "asset_base_url": "https://api.sandai.cn",
+        "base_url": "https://api.sandai.cn/compatible/ark",
+        "video_model": "magi-2",
+        # 该通道只接受 1080p（官方文档：resolution 仅支持 1080p，省略时默认它）；
+        # 冒烟默认 720p 会被 InvalidParameter 拒绝，故在此声明默认档。
+        "video_resolution": "1080p",
+    },
     "custom": {
         # 自定义协议档案（前端探测/填表生成 protocol_profile，CLI --protocol-profile
         # 内联 JSON 传入）：全部维度由档案提供/覆盖，此处仅是无害兜底（平台提交时
@@ -198,6 +241,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
 # protocol_profile 允许覆盖的字段白名单（前端探测/填表与 CLI 档案共用）。
 PROFILE_FIELDS = (
     "asset_family", "asset_action_endpoint", "handle_endpoint", "asset_list_style",
+    "asset_upload_endpoint", "asset_query_endpoint",
     "video_style", "video_client_style", "video_submit_endpoint",
     "video_status_endpoint", "asset_base_url", "lumi_base_url",
     "video_model", "asset_review_relaxed",
@@ -215,8 +259,8 @@ def validate_profile(profile: Any) -> List[str]:
     if unknown:
         errs.append(f"含未知字段: {', '.join(unknown)}（允许: {', '.join(PROFILE_FIELDS)}）")
     fam = profile.get("asset_family")
-    if fam is not None and fam not in ("ark_action", "handle_rest", "direct"):
-        errs.append("asset_family 仅限 ark_action / handle_rest / direct")
+    if fam is not None and fam not in ("ark_action", "handle_rest", "direct", "multipart_file"):
+        errs.append("asset_family 仅限 ark_action / handle_rest / direct / multipart_file")
     ls = profile.get("asset_list_style")
     if ls is not None and ls not in ("filter_wrapped", "top_level"):
         errs.append("asset_list_style 仅限 filter_wrapped / top_level")
@@ -229,7 +273,8 @@ def validate_profile(profile: Any) -> List[str]:
     arr = profile.get("asset_review_relaxed")
     if arr is not None and not isinstance(arr, bool):
         errs.append("asset_review_relaxed 须为布尔")
-    for key in ("asset_action_endpoint", "handle_endpoint", "video_submit_endpoint",
+    for key in ("asset_action_endpoint", "handle_endpoint", "asset_upload_endpoint",
+                "asset_query_endpoint", "video_submit_endpoint",
                 "video_status_endpoint", "asset_base_url", "lumi_base_url"):
         v = profile.get(key)
         if v is None:

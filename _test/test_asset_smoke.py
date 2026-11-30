@@ -617,6 +617,69 @@ def main():
             except subprocess.TimeoutExpired:
                 proc_sdm.kill()
 
+        # ---- 12b) sandai multipart 族 lite 模板：3 步（multipart 上传 → 引用出片 → 下载）----
+        print("[sandai multipart 族]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        sdp_port = port + 9
+        proc_sdp = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(sdp_port)],
+            env=dict(os.environ, MOCK_MODE="asset-sandai"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(sdp_port), "sandai mock gateway not up"
+            # 该族需本地文件：直传仓库自带测试图，避开公网图床（离线自检）
+            rsp = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{sdp_port}/compatible/ark",
+                 "--asset-base-url", f"http://127.0.0.1:{sdp_port}",
+                 "--api-key", KEY,
+                 "--protocol", "sandai",
+                 "--task-tag", "离线自检"],
+                env=dict(os.environ, TEST_IMAGE_URL=str(Path("assets/test_image.png").resolve())),
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("sandai lite exit 0", rsp.returncode == 0,
+                  rsp.stdout[-1500:] + rsp.stderr[-1500:])
+            run_dir_p = latest_run_dir(tmp)
+            if run_dir_p:
+                retained_p = json.loads((run_dir_p / "retained_assets.json").read_text(encoding="utf-8"))
+                by_idp = {d["case_id"]: d for d in retained_p["details"]}
+                check("sandai details 5 条：3 PASS + 人脸段 2 SKIP",
+                      len(retained_p["details"]) == 5
+                      and {d["case_id"]: d["verdict"] for d in retained_p["details"]
+                           if d["case_id"] in ("upload-face-asset", "face-render-download")}
+                      == {"upload-face-asset": "SKIP", "face-render-download": "SKIP"}
+                      and all(d["verdict"] == "PASS" for d in retained_p["details"]
+                              if d["case_id"] not in ("upload-face-asset", "face-render-download")),
+                      str({d["case_id"]: d["verdict"] for d in retained_p["details"]}))
+                check("sandai 上传走 multipart 到 /v1/assets",
+                      by_idp.get("upload-asset", {}).get("request_url", "").endswith("/v1/assets")
+                      and "multipart" in str(by_idp.get("upload-asset", {}).get("request_body", "")),
+                      by_idp.get("upload-asset", {}).get("request_url", ""))
+                check("sandai 提交走 /compatible/ark/api/v3/contents/generations/tasks",
+                      by_idp.get("submit-video", {}).get("request_url", "").endswith(
+                          "/compatible/ark/api/v3/contents/generations/tasks"),
+                      by_idp.get("submit-video", {}).get("request_url", ""))
+                dsv = by_idp.get("submit-video", {})
+                check("sandai 出片用 asset:// 引用上传拿到的 id",
+                      "asset://" in str(dsv.get("request_body", "")),
+                      str(dsv.get("request_body", ""))[:200])
+                check("sandai 出片已下载",
+                      by_idp.get("download-video", {}).get("verdict") == "PASS"
+                      and (run_dir_p / "generated_video.mp4").exists())
+                check("sandai 无删除步骤（该族无公开删除契约）",
+                      all("delete" not in d["case_id"] for d in retained_p["details"]))
+                check("sandai 方法版本 multipart-asset-v1",
+                      retained_p["job_meta"]["methodology_version"] == "multipart-asset-v1")
+                check("sandai notes 提及无状态机",
+                      any("没有 Processing/Active 轮询" in n for n in retained_p.get("notes", [])))
+        finally:
+            proc_sdp.terminate()
+            try:
+                proc_sdp.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_sdp.kill()
+
         # ---- 13) 句柄上传失败：失败不中止，后续三步 SKIP ----
         print("[句柄上传失败]")
         shutil.rmtree(tmp / "out", ignore_errors=True)

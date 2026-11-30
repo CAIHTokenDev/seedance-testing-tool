@@ -16,7 +16,7 @@ import yaml
 
 from ..config import expand_env
 from .protocols import (DEFAULT_PROTOCOL, PROTOCOL_NAMES, PROTOCOL_REGISTRY,
-                        normalize_protocol)
+                        get_protocol, normalize_protocol)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -90,7 +90,14 @@ class Settings:
             "prompt", "一段5秒的电影级写实风格视频，镜头缓慢向前推进，展现画面细节，真实光影质感。"
         )
         self.video_duration = int(video_cfg.get("duration", 5))
-        self.video_resolution = video_cfg.get("resolution", "720p")
+        # 分辨率默认跟随协议注册表的 video_resolution（缺省 720p）：部分供应商
+        # 只接受单一档位——Sand AI 方舟兼容版仅支持 1080p，发 720p 会被
+        # InvalidParameter 拒绝。显式配置仍可覆盖。
+        # 注：__init__ 阶段 effective_spec 尚未注入（runner 在 apply_overrides
+        # 前赋值），这里按协议名直接查注册表兜底。
+        _spec = getattr(self, "effective_spec", None) or get_protocol(self.protocol) or {}
+        self.video_resolution = video_cfg.get("resolution") \
+            or _spec.get("video_resolution") or "720p"
         self.video_ratio = video_cfg.get("ratio", "16:9")
 
         asset_cfg = self.raw_data.get("asset") or {}
@@ -169,6 +176,15 @@ class Settings:
                     default_model = DEFAULT_VIDEO_MODELS.get(self.protocol, "")
                     if default_model:
                         self.video_model = default_model
+                # 分辨率同理跟随协议：Sand AI 只接受 1080p，从别的协议切过来时
+                # 仍是 720p 会被 InvalidParameter 拒绝。只在该值等于某协议声明的
+                # 默认值（即用户没显式配）时才切换。
+                declared = set(PROTOCOL_REGISTRY[p]["video_resolution"]
+                               for p in PROTOCOL_NAMES
+                               if PROTOCOL_REGISTRY.get(p, {}).get("video_resolution"))
+                if self.video_resolution in declared | {"720p"}:
+                    self.video_resolution = PROTOCOL_REGISTRY.get(
+                        self.protocol, {}).get("video_resolution") or "720p"
         if base_url:
             self.base_url = normalize_base_url(base_url)
         if ark_access_key:
