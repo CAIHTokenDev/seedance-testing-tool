@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import random
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -47,6 +48,17 @@ ARK_FAILED = ("failed", "cancelled", "expired")
 SANDAI_SUCCESS = ("succeeded",)
 SANDAI_FAILED = ("failed", "canceled")
 
+# 轮询可退避的状态码：429 限流与 5xx 网关/上游抖动都是**暂时性**的，不该一次
+# 就把整跑判死。2026-11-30 实测 magi-doubao 网关在上游读不到响应体时回
+# HTTP 429 + {"code":"read_response_body_failed"}，按硬失败处理会让一个刚入队
+# 的合法任务直接 FAIL。
+#
+# 只作用于**查询**：创建任务非幂等，重试会产生重复任务并重复计费，供应商文档
+# 也明确写了"超时/5xx 后不要自动重发"——提交侧一律不重试。
+RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+# 退避上限：文档建议 10/20/40s 递增、上限 60s 并加抖动。
+RETRY_BACKOFF_CAP = 60
+
 
 def upstream_task_id(task_data: Any) -> Optional[str]:
     """提取上游厂商官方任务号（如火山 ``cgt-`` 号）。
@@ -67,6 +79,36 @@ def upstream_task_id(task_data: Any) -> Optional[str]:
 def _origin(url: str) -> Tuple[str, str, int]:
     p = urlsplit(url)
     return p.scheme, (p.hostname or "").lower(), p.port or (443 if p.scheme == "https" else 80)
+
+
+def _describe_error_body(data: Any, status_code: int) -> str:
+    """从错误响应体里提炼可用信息。
+
+    不同族的错误形状不一样，逐个试——只取 message/message 等价物，别把整个
+    响应体砸进 message（证据包里本来就有原文）。
+
+    实测 2026-11-30（magi-doubao 429）：
+      {"error":{"message":"status code error","type":"aigateway_error",
+                "requestid":"...","code":"read_response_body_failed"}}
+    只报 "HTTP 429" 会把"网关读不到上游响应体"这个关键线索丢掉，排查方向
+    会被误导向"渠道限流/地址填错"。
+    """
+    if not isinstance(data, dict):
+        return f"HTTP {status_code}"
+    err = data.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("code")
+        code = err.get("code")
+        etype = err.get("type")
+        if msg:
+            extra = " / ".join(x for x in (etype, code) if x and x != msg)
+            return f"{msg}（HTTP {status_code}{'，' + extra if extra else ''}）"
+    for key in ("message", "msg", "detail", "error_description"):
+        if isinstance(data.get(key), str) and data[key]:
+            return f"{data[key]}（HTTP {status_code}）"
+    if isinstance(err, str) and err:
+        return f"{err}（HTTP {status_code}）"
+    return f"HTTP {status_code}"
 
 
 class VideoClient(BaseClient):
@@ -222,9 +264,8 @@ class VideoClient(BaseClient):
         # 剥壳后再取状态（与提交侧同款，对既有三族无影响）。
         code = data.get("code") if isinstance(data, dict) else None
         if resp.status_code != 200 or code not in ("success", 0, 200, None):
-            err_msg = (data.get("message") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
             raise AssetApiError(
-                message=f"查询视频生成状态失败: {err_msg}",
+                message=f"查询视频生成状态失败: {_describe_error_body(data, resp.status_code)}",
                 status_code=resp.status_code,
                 request_id=req_id,
                 action="GetVideoGenerationStatus",
@@ -237,11 +278,40 @@ class VideoClient(BaseClient):
 
     def wait_for_video_completed(self, task_id: str, timeout: int = 600, interval: int = 10,
                                  callback=None) -> Tuple[Dict[str, Any], str, str]:
-        """轮询到出片，返回 (任务数据, 视频 URL, RequestId)。"""
+        """轮询到出片，返回 (任务数据, 视频 URL, RequestId)。
+
+        查询遇 429/5xx 时**退避重试**而不是判死：文档要求 10/20/40s 递增、上限
+        60s 并加抖动，且查询是只读幂等的，重试无副作用。实测 2026-11-30：网关
+        在上游读不到响应体时回 429 + read_response_body_failed，任务其实仍在正常
+        渲染，重试就能拿到结果——按硬失败处理等于把限流误报成"渠道不可用"。
+        退避期间计入 timeout 总时长，不会因为重试而无限拉长等待。
+        """
         start = time.time()
         last_req_id = ""
+        streak = 0  # 连续暂时性失败次数（成功一次即清零）
         while time.time() - start < timeout:
-            data, req_id = self.get_video_generation_status(task_id)
+            try:
+                data, req_id = self.get_video_generation_status(task_id)
+            except AssetApiError as exc:
+                streak += 1
+                retryable = exc.status_code in RETRYABLE_STATUS
+                remaining = timeout - (time.time() - start)
+                # 退避：interval 起、按 2 的幂次递增、封顶 RETRY_BACKOFF_CAP，
+                # 加 ±25% 抖动避免多任务同步撞限流窗口。
+                wait = min(interval * (2 ** (streak - 1)), RETRY_BACKOFF_CAP)
+                wait = wait * random.uniform(0.75, 1.25)
+                if not retryable or wait >= remaining:
+                    # 非暂时性错误，或剩余时间不够再等一轮：如实报失败。消息里
+                    # 点明"已重试 N 次"，避免看起来像第一次就挂了。
+                    if retryable and streak > 1:
+                        exc.message = f"{exc.message}（查询连续 {streak} 次暂时性失败，" \
+                                      f"其中 429/5xx 属限流或网关抖动，退避后仍未能恢复）"
+                    raise
+                if callback:
+                    callback(f"RETRY-{exc.status_code}", "", round(time.time() - start, 1))
+                time.sleep(wait)
+                continue
+            streak = 0
             last_req_id = req_id
             status = str(data.get("status", "")).upper()
             progress = data.get("progress", "")

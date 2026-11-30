@@ -56,6 +56,9 @@ _FAIL_UPLOAD_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_UPLOAD", "
 # sandai 原生版失败注入：ASSET_MOCK_SANDAI_CANCEL=1 时每次查询直接回 canceled
 # （单 L）——覆盖"取消态必须立即判失败"的分支（照抄 ark 的 cancelled 会空转）。
 SANDAI_NATIVE_CANCEL = __import__("os").environ.get("ASSET_MOCK_SANDAI_CANCEL", "0") == "1"
+# 轮询限流注入：前 N 次查询回 429 + 网关错误体（复现 2026-11-30 magi-doubao
+# 实测的 read_response_body_failed），用于验证客户端退避重试而非判死。
+RATE_LIMIT_LEFT = int(__import__("os").environ.get("ASSET_MOCK_RATE_LIMIT", "0"))
 # 渠道怪癖注入（回归 runner 的容错分支）：
 #   ASSET_MOCK_DEDUP_CREATE_URL=1 — CreateAsset 对同组同 URL 幂等去重（LXRouter 实测行为），
 #                                   直接返回已存在素材的 Id/Status
@@ -335,6 +338,15 @@ class H(BaseHTTPRequestHandler):
             if t is None:
                 self._send(404, json.dumps({"error": {
                     "code": "NotFound", "message": "task not found"}}).encode())
+                return
+            global RATE_LIMIT_LEFT
+            if RATE_LIMIT_LEFT > 0:
+                RATE_LIMIT_LEFT -= 1
+                # 与实测同形：网关自己回上游读不到响应体时映射成 429
+                self._send(429, json.dumps({"error": {
+                    "message": "status code error", "type": "aigateway_error",
+                    "requestid": "mock_rate_limit",
+                    "code": "read_response_body_failed"}}).encode())
                 return
             t["polls"] += 1
             n = t["polls"]

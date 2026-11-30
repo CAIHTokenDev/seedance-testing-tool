@@ -905,6 +905,52 @@ def main():
             except subprocess.TimeoutExpired:
                 proc_mgr.kill()
 
+        # ---- 12e-3) 查询 429 退避：不能一步判死 ----
+        # 复现 2026-11-30 实测：网关上游读不到响应体 → 回 429 + read_response_body_failed，
+        # 任务实际仍在渲染。客户端应退避重试而不是 FAIL。
+        print("[查询 429 退避]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        rl_port = port + 16
+        proc_rl = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(rl_port)],
+            env=dict(os.environ, MOCK_MODE="asset-magi-doubao",
+                     ASSET_MOCK_RATE_LIMIT="2"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(rl_port), "rate-limit mock not up"
+            cfg_rl = tmp / "asset-smoke-ratelimit.yaml"
+            cfg_rl.write_text(
+                "output_root: '" + Path(tmp).as_posix() + "/out'\n"
+                "timeouts:\n"
+                "  video_poll_timeout: 90\n"
+                "  video_poll_interval: 1\n",
+                encoding="utf-8")
+            rrl = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg_rl),
+                 "--base-url", f"http://127.0.0.1:{rl_port}/v2/llm",
+                 "--api-key", KEY, "--protocol", "magi-doubao",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=300)
+            check("429 退避后仍跑通（不判死）", rrl.returncode == 0,
+                  rrl.stdout[-1500:] + rrl.stderr[-1500:])
+            run_dir_rl = latest_run_dir(tmp)
+            if run_dir_rl:
+                ret_rl = json.loads((run_dir_rl / "retained_assets.json").read_text(encoding="utf-8"))
+                by_rl = {d["case_id"]: d for d in ret_rl["details"]}
+                check("限流 2 次后 download-video 仍 PASS",
+                      by_rl.get("download-video", {}).get("verdict") == "PASS",
+                      str(by_rl.get("download-video", {}).get("error"))[:300])
+                check("退避未把限流误报成渠道不可用",
+                      "429" not in str(by_rl.get("download-video", {}).get("error", "")),
+                      str(by_rl.get("download-video", {}).get("error"))[:200])
+        finally:
+            proc_rl.terminate()
+            try:
+                proc_rl.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_rl.kill()
+
         # ---- 12f) magi-doubao 缺 Base URL / 误含端点路径 → 退出码 2 ----
         print("[magi-doubao Base URL 防呆]")
         for label, extra in (
