@@ -28,6 +28,10 @@
     用于证明客户端确实把 GroupIds 等过滤字段提升到了顶层。
   - 环境变量 MOCK_MODE=asset-sandai：Sand AI 方舟兼容版（multipart 素材族 +
     /compatible/ark/api/v3 视频；素材 multipart 直传 /v1/assets、返回数字 id）
+  - 环境变量 MOCK_MODE=asset-magi-doubao：magi-2 方舟报文中转网关（协议栏
+    "doubao 直连"）。仅视频两端点 /doubao/contents/generations/tasks（提交/
+    查询，方舟 content[] 报文、queued→running→succeeded、出片 content.video_url、
+    只收 1080p），无素材端点
   - 环境变量 MOCK_MODE=asset-sandai-native：Sand AI 原生版（素材面与上者同，
     视频走 /v2/generations：parts[]+aspectRatio 提交、**202** 创建、
     queued→processing→succeeded、出片 output.videoUrl、取消态单 L canceled）。
@@ -45,7 +49,7 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
-ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark", "asset-sandai", "asset-sandai-native")  # 素材/直出冒烟各协议 mock，共享审计
+ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark", "asset-sandai", "asset-sandai-native", "asset-magi-doubao")  # 素材/直出冒烟各协议 mock，共享审计
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 # 句柄族（asset-sdmax）失败注入：前 N 次 UploadAsset 返回 400（模拟素材拉取失败）
 _FAIL_UPLOAD_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_UPLOAD", "0"))
@@ -323,6 +327,31 @@ class H(BaseHTTPRequestHandler):
                 data["resolution"] = "1080p"
                 data["ratio"] = "16:9"
             self._send(200, json.dumps(data).encode())
+        elif MODE == "asset-magi-doubao" and "/doubao/contents/generations/tasks/" in p:
+            # 方舟报文中转网关：裸任务对象，queued→running→succeeded，出片
+            # content.video_url（与 asset-ztuo 同形，只是路径前缀不同）
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid)
+            if t is None:
+                self._send(404, json.dumps({"error": {
+                    "code": "NotFound", "message": "task not found"}}).encode())
+                return
+            t["polls"] += 1
+            n = t["polls"]
+            if n >= 3:
+                self._send(200, json.dumps({
+                    "id": tid, "model": "magi-2", "status": "succeeded",
+                    "content": {"video_url": f"http://127.0.0.1:{self.server.server_port}/media.mp4"},
+                    "duration": 5, "ratio": "16:9", "resolution": "1080p",
+                    "framespersecond": 25, "seed": 1503049649,
+                    "created_at": 1795625566, "updated_at": 1795625908,
+                }).encode())
+            else:
+                self._send(200, json.dumps({
+                    "id": tid, "model": "magi-2",
+                    "status": "running" if n == 1 else "queued",
+                    "created_at": 1795625566, "updated_at": 1795625842,
+                }).encode())
         elif MODE == "asset-sandai-native" and p.startswith("/v2/generations/"):
             # 原生版查询：{id, status, output, error, createdAt}，没有 progress
             # 字段；非终态是 queued→processing（注意与兼容版 running 不同），
@@ -609,6 +638,31 @@ class H(BaseHTTPRequestHandler):
                 return
             ASSET_SEQ["asset"] += 1
             self._send(200, json.dumps({"id": 100000 + ASSET_SEQ["asset"]}).encode())
+        elif MODE == "asset-magi-doubao" and p.endswith("/doubao/contents/generations/tasks"):
+            # 方舟报文：content[] + ratio + resolution。文档写明只收 1080p，
+            # 且纯文本生成需恰好一个非空白文本项——mock 按文档严格校验，
+            # 发 720p 或漏 text 即 400，用于证明客户端带对了参数。
+            body = json.loads(raw or b"{}")
+            content = body.get("content") or []
+            texts = [c for c in content if isinstance(c, dict) and c.get("type") == "text"]
+            if len(texts) != 1 or not str(texts[0].get("text") or "").strip():
+                self._send(400, json.dumps({"error": {
+                    "code": "InvalidParameter",
+                    "message": "text-only generation requires exactly one non-blank text item"}}).encode())
+                return
+            if body.get("resolution") not in (None, "", "1080p"):
+                self._send(400, json.dumps({"error": {
+                    "code": "InvalidParameter",
+                    "message": "resolution only supports 1080p"}}).encode())
+                return
+            if not body.get("model") or not body.get("duration") or not body.get("ratio"):
+                self._send(400, json.dumps({"error": {
+                    "code": "MissingParameter",
+                    "message": "model/duration/ratio are required"}}).encode())
+                return
+            tid = f"vid_{987670000 + len(TASKS) + 1}"
+            TASKS[tid] = {"polls": 0}
+            self._send(200, json.dumps({"id": tid}).encode())
         elif MODE == "asset-sandai-native" and p == "/v2/generations":
             # 原生版提交：parts[]（type 与内容字段同级、无 role）、aspectRatio；
             # 出现 content[]/ratio/role 即 400——mock 严格按文档校验，确保客户端

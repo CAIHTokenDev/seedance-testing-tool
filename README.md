@@ -147,7 +147,7 @@ python -X utf8 _test/test_asset_smoke.py
 
 失败语义（2026-10-20 起）：**失败不中止**。某步失败只记该步 FAIL，依赖它的后续步骤记 SKIP（`detail` 注明前置原因，不计失败），自包含步骤（11/12 隔离删除）照常执行——一次运行暴露所有独立问题。退出码 `1` 表示有步骤失败。
 
-**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，注册表共 12 档：
+**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，注册表共 13 档：
 
 | 协议 | 素材库 | 视频生成 | 默认 base_url | 默认模型 |
 |---|---|---|---|---|
@@ -162,9 +162,12 @@ python -X utf8 _test/test_asset_smoke.py
 | `lumi`（火山智能视觉 cv 通道） | 直出 | Lumi `cv` 服务（AK/SK 签名，区域 `cn-north-1`，Version 2025-06-01），直出 2 步，不需要 API Key | `https://visual.volcengineapi.com` | `Seedance-2.0-fast` |
 | `sandai`（Sand AI 方舟兼容版） | multipart 文件直传：`POST /v1/assets`（字段名 `file`，返回 `{"id": <int64>}`），上传即可引用、无状态机；无组/列表/更新/删除 | 方舟兼容 `content[]` 同族（`/compatible/ark/api/v3/contents/generations/tasks`，状态含 `cancelled`/`expired`，出片 `content.video_url`）；**仅接受 1080p** | `https://api.sandai.cn/compatible/ark`（素材域名根 `https://api.sandai.cn`） | `magi-2` |
 | `sandai-native`（Sand AI 原生版） | 同 `sandai`（同一素材面：`POST /v1/assets` multipart 直传，上传即可引用） | 原生 `/v2/generations`：`parts[]` + `aspectRatio`（无 `content[]`/`ratio`/`role`，参考图走 `parts[].image.assetId`），创建回 **202**，轮询 `{status, output.videoUrl}`，状态 `queued/processing/succeeded/failed/canceled`（取消态**单 L**）；**仅接受 1080p** | `https://api.sandai.cn` | `magi-2` |
+| `magi-doubao`（magi-2 方舟报文中转网关） | 直出（文档未公开素材上传端点，按 `asset_family=direct` 走） | 方舟报文同族：`/doubao/contents/generations/tasks`（`content[]`+`role`+`ratio`，出片 `content.video_url`，状态含 `cancelled`/`expired`）；**仅接受 1080p**。⚠ **Base URL 必须显式填**（新版 `https://{host}/v2/llm`、V2 `/v2/gws/{GATEWAY_ID}`、V1 `/v1/{tenant_id}`），留空或误含 `/doubao` 直接退出码 2 | 无默认（按租户填） | `magi-2` |
 | `custom`（自定义协议档案） | 由 `protocol_profile` 档案提供 | 由 `protocol_profile` 档案提供 | 档案必填 | 档案必填 |
 
 素材库 Action 同族协议（gateway/ztuo/xinlingxi/tokenlio/ark-assets）的信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`seedance-max`/`doubao-seedance-max` 为 REST 句柄族，`ark`/`lumi` 直出不触素材面，`sandai`/`sandai-native` 为 multipart 文件直传族（同一素材面、两套视频报文族）。`custom` 的全部维度来自 `protocol_profile`（平台只读探测 `POST /api/v1/asset-smoke/probe` 可回填档案，CLI 也可 `--protocol-profile` 传内联 JSON）。**协议清单与维度声明的唯一权威是 `seedance_tester/asset_smoke/protocols.py` 的注册表**：新增同族协议只需在该表追加一个条目（端点路径、列表过滤形态、视频报文族、默认 base_url/模型），客户端代码零改动；平台侧协议名只做格式校验、前端协议框支持手输，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
+
+三个 Sand 相关条目是**不同的接入面**，别混：`sandai`=官方方舟兼容层（`/compatible/ark/...`）、`sandai-native`=官方原生 `/v2`（`parts[]`）、`magi-doubao`=第三方中转网关（`/v2/llm/doubao/...`，方舟报文）。前两者注册表带默认域名，后者必须用户填地址（`requires_base_url`）。
 
 `video_style` 现有三族：`ark_native`（`content[]` + `content.video_url`，终态 `cancelled`）、`gateway_shell`（`metadata` 包装 + `{code, data}` 壳）、`sandai_native`（`parts[]` + `aspectRatio`、创建回 202、出片 `output.videoUrl`、取消态 **`canceled` 单 L**）。拼写差异不是笔误：照抄 `ark_native` 的失败态清单会让 Sand 原生版的取消任务一路空转到轮询超时，回归用例 `_test/test_asset_smoke.py` 的「canceled 判失败且原因是取消」专门守这条。
 

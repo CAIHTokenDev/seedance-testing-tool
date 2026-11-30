@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import os
 import random
 import string
 import sys
@@ -187,6 +188,33 @@ def run_smoke(args: argparse.Namespace) -> int:
         print(f"❌ 未知接口协议: {settings.protocol}", file=sys.stderr)
         print(f"   注册表可选值：{' / '.join(PROTOCOL_NAMES)}（见 seedance_tester/asset_smoke/protocols.py；配置 protocol 或 --protocol）", file=sys.stderr)
         return EXIT_CONFIG
+
+    # requires_base_url 协议（如 magi-doubao：域名与路径前缀按租户/网关 ID 而定，
+    # 注册表给不出有意义的默认）必须**本次调用**显式给地址。
+    #
+    # 只认 --base-url 与环境变量 BASE_URL，不认 yaml 的 base_url：后者是工具仓库
+    # 里的部署配置，而租户网关地址不可能写进检出代码的 yaml；套件/模板 cfg 里
+    # 常见的占位值（如 http://127.0.0.1:0）若被当"已提供"，检查就形同虚设，
+    # 请求会打到占位地址上报出一个 404，而不是"缺 Base URL"。
+    if settings.effective_spec.get("requires_base_url"):
+        explicit = (getattr(args, "base_url", None) or "").strip() \
+            or (os.getenv("BASE_URL") or "").strip()
+        if not explicit:
+            print(f"❌ 协议 {settings.protocol} 必须显式提供 Base URL", file=sys.stderr)
+            print("   该协议的地址按租户/网关而异（如 https://<host>/v2/llm、"
+                  "/v2/gws/<GATEWAY_ID>、/v1/<tenant_id>），注册表无法给默认值。", file=sys.stderr)
+            print("   请填 --base-url（平台：目标 Base URL 栏 / 环境变量 BASE_URL），"
+                  "填到端点路径之前那一段；yaml 的 base_url 对该协议不作数。", file=sys.stderr)
+            return EXIT_CONFIG
+        # 端点路径被一并填进 Base URL 是最常见的错（拼出来会双份 doubao）。
+        # 用 in 而不是 endswith：整段粘进来时末尾是 /tasks，endswith 抓不到。
+        for dup in ("/contents/generations", "/doubao/"):
+            if dup in (settings.base_url + "/"):
+                print(f"❌ Base URL 疑似包含了端点路径（含 {dup}）：{settings.base_url}",
+                      file=sys.stderr)
+                print("   端点路径 /doubao/contents/generations/tasks 由协议注册表自动拼接，"
+                      "Base URL 只需填到它之前，如 https://<host>/v2/llm", file=sys.stderr)
+                return EXIT_CONFIG
 
     # 全 AK/SK 通道（视频面 lumi + 素材面签名，如 ark-assets/lumi）不使用
     # API Key：AK/SK 齐备时跳过密钥门控（平台侧任务仍会带渠道 Key，不受影响）。

@@ -790,6 +790,73 @@ def main():
             except subprocess.TimeoutExpired:
                 proc_sdc.kill()
 
+        # ---- 12e) magi-doubao 方舟报文中转网关：直出 2 步 ----
+        print("[magi-doubao 直出族]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        mgd_port = port + 14
+        proc_mgd = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(mgd_port)],
+            env=dict(os.environ, MOCK_MODE="asset-magi-doubao"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(mgd_port), "magi-doubao mock not up"
+            # Base URL 填到端点路径之前（/v2/llm），端点 /doubao/... 由注册表拼
+            rmg = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{mgd_port}/v2/llm",
+                 "--api-key", KEY,
+                 "--protocol", "magi-doubao",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            check("magi-doubao 直出 exit 0", rmg.returncode == 0,
+                  rmg.stdout[-1500:] + rmg.stderr[-1500:])
+            run_dir_mg = latest_run_dir(tmp)
+            if run_dir_mg:
+                retained_mg = json.loads((run_dir_mg / "retained_assets.json").read_text(encoding="utf-8"))
+                by_id_mg = {d["case_id"]: d for d in retained_mg["details"]}
+                check("magi-doubao 详情 2 条全 PASS（无素材面/人脸段）",
+                      len(retained_mg["details"]) == 2
+                      and all(d["verdict"] == "PASS" for d in retained_mg["details"]),
+                      str({d["case_id"]: d["verdict"] for d in retained_mg["details"]}))
+                dm = by_id_mg.get("submit-video", {})
+                check("magi-doubao 提交走 /v2/llm/doubao/contents/generations/tasks",
+                      dm.get("request_url", "").endswith("/v2/llm/doubao/contents/generations/tasks"),
+                      dm.get("request_url", ""))
+                body_mg = str(dm.get("request_body", ""))
+                check("magi-doubao 报文为 content[]+ratio（方舟族）",
+                      '"content"' in body_mg and '"ratio"' in body_mg
+                      and '"parts"' not in body_mg and '"aspectRatio"' not in body_mg,
+                      body_mg[:300])
+                check("magi-doubao 自动带 1080p（该通道唯一档位）",
+                      '"1080p"' in body_mg and "720p" not in body_mg, body_mg[:300])
+                check("magi-doubao 出片已下载（content.video_url）",
+                      by_id_mg.get("download-video", {}).get("verdict") == "PASS"
+                      and (run_dir_mg / "generated_video.mp4").exists(),
+                      str(by_id_mg.get("download-video", {}).get("error"))[:200])
+                check("magi-doubao 方法版本 direct-video-v1",
+                      retained_mg["job_meta"]["methodology_version"] == "direct-video-v1")
+        finally:
+            proc_mgd.terminate()
+            try:
+                proc_mgd.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_mgd.kill()
+
+        # ---- 12f) magi-doubao 缺 Base URL / 误含端点路径 → 退出码 2 ----
+        print("[magi-doubao Base URL 防呆]")
+        for label, extra in (
+            ("缺 Base URL", []),
+            ("Base URL 含端点路径", ["--base-url", "https://x.test/v2/llm/doubao/contents/generations"]),
+        ):
+            rr = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg), "--api-key", KEY,
+                 "--protocol", "magi-doubao", "--task-tag", "离线自检"] + extra,
+                capture_output=True, text=True, encoding="utf-8", timeout=120)
+            check(f"magi-doubao {label} → exit 2", rr.returncode == 2,
+                  f"code={rr.returncode} {rr.stderr[-400:]}")
+
         # ---- 13) 句柄上传失败：失败不中止，后续三步 SKIP ----
         print("[句柄上传失败]")
         shutil.rmtree(tmp / "out", ignore_errors=True)

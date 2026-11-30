@@ -254,6 +254,37 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         # 原生版同兼容版：resolution 仅接受 1080p（省略时默认它）。
         "video_resolution": "1080p",
     },
+    "magi-doubao": {
+        # magi-2 的**方舟报文中转网关**（供应商文档标题「magi-2-doubao 直连」，
+        # 协议栏写 "doubao 直连"）：报文与端点语义跟 ark_native 完全同族——
+        # content[] + role=reference_image + ratio + resolution、裸任务对象轮询、
+        # 状态 queued/running/succeeded/failed/expired/**cancelled**（双 L）、出片
+        # content.video_url。因此 video_style 直接复用 ark_native，零新代码。
+        #
+        # 与本仓库另外两个 Sand 条目的区别（三个是**不同**的接入面，别混）：
+        #   sandai         — 官方方舟兼容层，/compatible/ark/api/v3/...
+        #   sandai-native  — 官方原生 /v2，parts[] + aspectRatio
+        #   magi-doubao    — 第三方网关，/v2/llm/doubao/contents/generations/tasks
+        #
+        # 域名与路径前缀因租户而异（新版统一 Base URL 形如 https://<host>/v2/llm，
+        # V2/V1 版网关又是 /v2/gws/<GATEWAY_ID>、/v1/<tenant_id>），注册表给不出
+        # 有意义的默认值，故 base_url 留空并声明 requires_base_url——缺 Base URL
+        # 时直接退出码 2，不让它静默回落到默认协议的域名跑到别家去。
+        #
+        # 素材面：文档确认 content[].image_url.url 支持 asset://（"同组织上传素材"），
+        # 但**未公开素材上传端点**，故按 direct（无素材面）走，只测
+        # 文本提交 → 轮询 → 下载两步。
+        "asset_family": "direct",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/doubao/contents/generations/tasks",
+        "video_status_endpoint": "/doubao/contents/generations/tasks/{task_id}",
+        "base_url": "",
+        "requires_base_url": True,
+        "video_model": "magi-2",
+        # 该通道只接受 1080p（文档原文：仅支持 1080p，省略/null/空字符串均默认
+        # 1080p）。冒烟默认 720p 会被参数层拒，故在此声明默认档。
+        "video_resolution": "1080p",
+    },
     "custom": {
         # 自定义协议档案（前端探测/填表生成 protocol_profile，CLI --protocol-profile
         # 内联 JSON 传入）：全部维度由档案提供/覆盖，此处仅是无害兜底（平台提交时
