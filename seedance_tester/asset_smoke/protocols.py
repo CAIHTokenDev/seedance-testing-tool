@@ -59,6 +59,14 @@ import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
+# 参考图测试图的默认值（仅直出族的 reference-image-render 段使用）：
+# 与素材库测试图同源——仓库自持文件经 gitee raw 引用，第三方图床会被悄悄删。
+# 直出族默认用它开跑，无需任何配置即可验证 role=reference_image 链路；
+# 要关闭该段，把 reference_image_url 显式置为 off/none/false/0/- 之一。
+DEFAULT_REFERENCE_IMAGE = (
+    "https://gitee.com/he-bin-gitee/seedance-testing-tool/raw/master/assets/test_image.png"
+)
+
 PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "gateway": {
         "label": "Token 网关（素材库）",
@@ -326,20 +334,26 @@ _PROFILE_PATH_RE = re.compile(r"^/[A-Za-z0-9/_.{}\-]*$")
 
 
 def protocol_catalog() -> Dict[str, Any]:
-    """平台与 CLI 共用的协议目录；默认参数、能力与档案均从注册表派生。"""
-    return {"version": 1, "default_protocol": DEFAULT_PROTOCOL, "items": [
-        {
-            "id": name,
-            "label": spec.get("label", name),
-            "base_url": spec.get("base_url", ""),
-            "video_model": spec.get("video_model", ""),
-            "video_resolution": spec.get("video_resolution", "720p"),
-            "auth_mode": "aksk" if spec.get("video_client_style") == "lumi" else "bearer",
-            "requires_base_url": bool(spec.get("requires_base_url")),
-            "profile": {k: v for k, v in spec.items() if k in PROFILE_FIELDS},
-        }
-        for name, spec in PROTOCOL_REGISTRY.items()
-    ]}
+    """平台与 CLI 共用的协议目录；默认参数、能力与档案均从注册表派生。
+
+    defaults 是任务级可选段的默认值：平台建任务时按它补齐空值，让"页面上
+    看到的"与"实际执行的"一致（否则直出族会静默用默认参考图多跑一次出片）。
+    """
+    return {"version": 1, "default_protocol": DEFAULT_PROTOCOL,
+            "defaults": {"reference_image_url": DEFAULT_REFERENCE_IMAGE},
+            "items": [
+                {
+                    "id": name,
+                    "label": spec.get("label", name),
+                    "base_url": spec.get("base_url", ""),
+                    "video_model": spec.get("video_model", ""),
+                    "video_resolution": spec.get("video_resolution", "720p"),
+                    "auth_mode": "aksk" if spec.get("video_client_style") == "lumi" else "bearer",
+                    "requires_base_url": bool(spec.get("requires_base_url")),
+                    "profile": {k: v for k, v in spec.items() if k in PROFILE_FIELDS},
+                }
+                for name, spec in PROTOCOL_REGISTRY.items()
+            ]}
 
 
 def validate_profile(profile: Any) -> List[str]:

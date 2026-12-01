@@ -89,6 +89,44 @@ class ProtocolConfigTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output.getvalue())["resolution"], "1080p")
 
+    def test_reference_image_defaults_only_for_direct_family(self):
+        # 直出族：未配置 → 默认内置测试图，参考图步计划执行。
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["--no-config", "--protocol", "magi-doubao",
+                         "--base-url", "https://tenant.test/v2/llm",
+                         "--api-key", "sk-test", "--dry-run"])
+        self.assertEqual(code, 0)
+        plan = json.loads(output.getvalue())
+        self.assertTrue(plan["reference_image_url"].endswith("/assets/test_image.png"))
+        step = next(x for x in plan["steps"] if x["case_id"] == "reference-image-render")
+        self.assertTrue(step["planned"])
+        # 显式 off → 关闭该段（不能被默认值补回去）。
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = main(["--no-config", "--protocol", "magi-doubao",
+                         "--base-url", "https://tenant.test/v2/llm",
+                         "--api-key", "sk-test", "--dry-run",
+                         "--reference-image-url", "off"])
+        self.assertEqual(code, 0)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            main(["--no-config", "--protocol", "magi-doubao",
+                  "--base-url", "https://tenant.test/v2/llm",
+                  "--api-key", "sk-test", "--dry-run",
+                  "--reference-image-url", "off"])
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["reference_image_url"], "(未启用)")
+        step = next(x for x in plan["steps"] if x["case_id"] == "reference-image-render")
+        self.assertFalse(step["planned"])
+        # 素材库族：默认值不注入（否则预检会因"仅直出族支持"拒收整跑）。
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["--no-config", "--protocol", "gateway", "--dry-run",
+                         "--api-key", "sk-test"])
+        self.assertEqual(code, 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["reference_image_url"], "(未启用)")
+
     def test_custom_profile_resolution_is_used_in_plan(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

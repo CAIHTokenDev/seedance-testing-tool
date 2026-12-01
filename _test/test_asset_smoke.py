@@ -329,6 +329,9 @@ def main():
                  "--base-url", f"http://127.0.0.1:{ark_port}",
                  "--api-key", KEY,
                  "--protocol", "ark",
+                 # 该 mock 有意只接受纯文本直出（证明直出报文不带素材字段）；
+                 # 参考图默认值会带 image_url，这里显式关闭以保留原断言口径。
+                 "--reference-image-url", "off",
                  "--task-tag", "离线自检"],
                 capture_output=True, text=True, encoding="utf-8", timeout=180)
             check("ark 直出 2 步 exit 0", ra.returncode == 0, ra.stdout[-1500:] + ra.stderr[-1500:])
@@ -336,14 +339,17 @@ def main():
             if run_dira:
                 retained_a = json.loads((run_dira / "retained_assets.json").read_text(encoding="utf-8"))
                 by_ida = {d["case_id"]: d for d in retained_a["details"]}
-                # 直出族模板现为 3 条：前两步实测、第 3 步参考图（未配置 → SKIP）
-                check("ark details 3 条：2 PASS + 参考图 SKIP",
+                # 直出族模板 3 条：前两步实测、第 3 步被 off 显式关闭 → SKIP
+                check("ark details 3 条：2 PASS + 参考图被 off 关闭",
                       len(retained_a["details"]) == 3
                       and all(d["verdict"] == "PASS" for d in retained_a["details"]
                               if d["case_id"] != "reference-image-render")
                       and {d["case_id"]: d["verdict"] for d in retained_a["details"]}
                           .get("reference-image-render") == "SKIP",
                       str([d["case_id"] + d["verdict"] for d in retained_a["details"]]))
+                check("ark off 后证据里参考图为未启用",
+                      str(retained_a.get("effective_params", {}).get("reference_image_url", "")) == "(未启用)",
+                      str(retained_a.get("effective_params", {}).get("reference_image_url")))
                 check("ark methodology=direct-video-v1",
                       retained_a.get("job_meta", {}).get("methodology_version") == "direct-video-v1",
                       str(retained_a.get("job_meta", {}).get("methodology_version")))
@@ -819,10 +825,9 @@ def main():
             if run_dir_mg:
                 retained_mg = json.loads((run_dir_mg / "retained_assets.json").read_text(encoding="utf-8"))
                 by_id_mg = {d["case_id"]: d for d in retained_mg["details"]}
-                check("magi-doubao 详情 3 条：2 PASS + 参考图 SKIP",
+                check("magi-doubao 详情 3 条全 PASS（含默认参考图段）",
                       len(retained_mg["details"]) == 3
-                      and all(d["verdict"] == "PASS" for d in retained_mg["details"]
-                              if d["case_id"] != "reference-image-render"),
+                      and all(d["verdict"] == "PASS" for d in retained_mg["details"]),
                       str({d["case_id"]: d["verdict"] for d in retained_mg["details"]}))
                 dm = by_id_mg.get("submit-video", {})
                 check("magi-doubao 提交走 /v2/llm/doubao/contents/generations/tasks",
@@ -841,9 +846,13 @@ def main():
                       str(by_id_mg.get("download-video", {}).get("error"))[:200])
                 check("magi-doubao 方法版本 direct-video-v1",
                       retained_mg["job_meta"]["methodology_version"] == "direct-video-v1")
-                check("magi-doubao 未配参考图时第 3 步 SKIP",
-                      by_id_mg.get("reference-image-render", {}).get("verdict") == "SKIP",
+                check("magi-doubao 未传参考图时默认内置测试图自动启用（第 3 步 PASS）",
+                      by_id_mg.get("reference-image-render", {}).get("verdict") == "PASS",
                       str({d["case_id"]: d["verdict"] for d in retained_mg["details"]}))
+                ref_used = str(retained_mg.get("effective_params", {}).get("reference_image_url", ""))
+                check("默认参考图来自仓库内置测试图",
+                      ref_used.startswith("https://") and ref_used.endswith("/assets/test_image.png"),
+                      ref_used)
         finally:
             proc_mgd.terminate()
             try:

@@ -31,6 +31,9 @@ DEFAULT_TASK_TAG = "素材库视频生成冒烟测试"
 # 就这样失效过），自持文件不受制于人。替换图片时保持边长 300~6000px。
 DEFAULT_TEST_IMAGE = "https://gitee.com/he-bin-gitee/seedance-testing-tool/raw/master/assets/test_image.png"
 PLACEHOLDER_KEY = "sk-your-token-here"
+# reference_image_url 的"关闭"取值：直出族默认会跑参考图段，要跳过就显式置这些
+# 值之一（命令行 --reference-image-url off / 环境变量 / yaml 均可）。
+REFERENCE_IMAGE_OFF_VALUES = frozenset({"off", "none", "false", "0", "-", "no"})
 
 
 def normalize_base_url(url: str, protocol: str | None = None) -> str:
@@ -120,10 +123,17 @@ class Settings:
         # 参考图测试图（可选段，仅直出族）：公网 HTTPS 直链，走
         # content[].image_url + role=reference_image 提交，不经素材库。给"文档
         # 只支持外链引用、没有上传端点"的渠道（如 magi-doubao）留一条可测的
-        # 报文层路径。未配置时该步 SKIP。
-        self.reference_image_url = (
+        # 报文层路径。
+        #
+        # 默认值在 runner 里按素材族补（DEFAULT_REFERENCE_IMAGE，只有直出族用
+        # 得上；素材库族带上它会被预检拒收）。这里只负责两件事：把 off/none/
+        # false/0/- 归一成空串（表示显式关闭该段），以及记录"用户是否显式给过"
+        # ——否则无法区分"没配（该用默认）"与"明确关掉（不该用默认）"。
+        raw_ref = (
             os.getenv("REFERENCE_IMAGE_URL") or asset_cfg.get("reference_image_url") or ""
         ).strip()
+        self._reference_image_explicit = bool(raw_ref)
+        self.reference_image_url = "" if raw_ref.lower() in REFERENCE_IMAGE_OFF_VALUES else raw_ref
         # 火山 IAM AK/SK（账户级部署凭据，只服务 ark-assets 素材面签名；视频面
         # 仍走 API Key Bearer）。官方素材库 Action 系仅支持 Access Key 鉴权。
         self.ark_access_key = (
@@ -204,8 +214,12 @@ class Settings:
             self.ark_secret_key = ark_secret_key.strip()
         if face_image_url:
             self.face_image_url = face_image_url.strip()
-        if reference_image_url:
-            self.reference_image_url = reference_image_url.strip()
+        if reference_image_url is not None and reference_image_url.strip():
+            # 显式给过（含 off/none）就记下来：off 归一成空表示关闭该段，
+            # 不能再被 runner 的默认值补回去。
+            raw = reference_image_url.strip()
+            self._reference_image_explicit = True
+            self.reference_image_url = "" if raw.lower() in REFERENCE_IMAGE_OFF_VALUES else raw
         if project_name is not None and project_name.strip():
             self.project_name = project_name.strip()
         if protocol_profile is not None:

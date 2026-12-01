@@ -28,8 +28,9 @@ from .handle_client import HandleClient
 from .multipart_client import MultipartAssetClient
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
-from .protocols import (PROFILE_FIELDS, PROTOCOL_NAMES, effective_protocol, get_protocol,
-                        protocol_catalog, valid_base_url, validate_profile)
+from .protocols import (DEFAULT_REFERENCE_IMAGE, PROFILE_FIELDS, PROTOCOL_NAMES,
+                        effective_protocol, get_protocol, protocol_catalog,
+                        valid_base_url, validate_profile)
 from .video_client import upstream_task_id
 from .settings import Settings
 from .video_client import VideoClient, make_video_client
@@ -91,7 +92,7 @@ STEPS_DIRECT = {
     1: ("submit-video", "video", "纯文本 content 提交视频生成（直出，无素材引用）"),
     2: ("download-video", "video", "轮询出片并下载到本地"),
     3: ("reference-image-render", "video",
-        "参考图出片：content[].image_url + role=reference_image 提交（可选段，需配置 reference_image_url）"),
+        "参考图出片：content[].image_url + role=reference_image 提交（可选段，默认使用内置测试图，置 off 关闭）"),
 }
 
 # multipart 文件直传族 lite 模板（asset_family=multipart_file，Sand AI 一类）：
@@ -130,7 +131,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--ark-access-key", help="火山 IAM Access Key（ark-assets 素材面签名鉴权用；也可用环境变量 ARK_ACCESS_KEY）")
     ap.add_argument("--ark-secret-key", help="火山 IAM Secret Access Key（也可用环境变量 ARK_SECRET_KEY）")
     ap.add_argument("--face-image-url", help="虚拟人脸测试图 URL（可选段：配置后各模板追加虚拟人脸参考出片验证；未配置时人脸段 SKIP）")
-    ap.add_argument("--reference-image-url", help="参考图公网 HTTPS 直链（可选段，仅直出族）：以 content[].image_url + role=reference_image 提交验证参考图链路，不经素材库；未配置时该步 SKIP")
+    ap.add_argument("--reference-image-url", help="参考图公网 HTTPS 直链（可选段，仅直出族）：以 content[].image_url + role=reference_image 提交验证参考图链路，不经素材库；未显式配置时默认使用仓库内置测试图，置 off/none/false/0/- 可关闭该段")
     ap.add_argument("--project-name", help="火山项目名（可选：注入素材库 Action 的 ProjectName；子账号项目级授权时须与授权项目一致，默认走官方 default）")
     ap.add_argument("--protocol-profile", help="自定义协议档案（内联 JSON；字段白名单与校验见 protocols.validate_profile。custom 协议必填 base_url/素材路径，命名协议可微调路径与风格）")
     ap.add_argument("--asset-base-url", help="覆盖素材面独立域名（ark-assets 的素材库在 volcengineapi.com，与视频域名不同）")
@@ -203,6 +204,14 @@ def run_smoke(args: argparse.Namespace) -> int:
         print(f"❌ 未知接口协议: {settings.protocol}", file=sys.stderr)
         print(f"   注册表可选值：{' / '.join(PROTOCOL_NAMES)}（见 seedance_tester/asset_smoke/protocols.py；配置 protocol 或 --protocol）", file=sys.stderr)
         return EXIT_CONFIG
+
+    # 参考图段默认值：只有直出族用得上（素材库族带它会被下面的预检拒收）。
+    # 补在 effective_spec 之后——family 可能来自 protocol_profile 覆盖，注册表
+    # 名字本身不足以判定。显式给过（含 off）就不补。
+    if (settings.effective_spec.get("asset_family") == "direct"
+            and not settings.reference_image_url
+            and not getattr(settings, "_reference_image_explicit", False)):
+        settings.reference_image_url = DEFAULT_REFERENCE_IMAGE
 
     errors = []
     spec = settings.effective_spec
@@ -289,6 +298,10 @@ def run_smoke(args: argparse.Namespace) -> int:
             "model": settings.video_model, "resolution": settings.video_resolution,
             "duration": settings.video_duration, "ratio": settings.video_ratio,
             "auth_mode": "aksk" if spec.get("video_client_style") == "lumi" else "bearer",
+            # 可选段的实际取值也进计划：默认参考图会多跑一次出片，用户应在
+            # 预检阶段就看到它，而不是跑完才发现额度多花了一份。
+            "reference_image_url": settings.reference_image_url or "(未启用)",
+            "face_image_url": settings.face_image_url or "(未启用)",
             "profile": {k: v for k, v in spec.items() if k in PROFILE_FIELDS},
             "steps": [{"step": n, "case_id": meta[0], "note": meta[2],
                        "planned": not (getattr(args, "skip_video", False) and meta[1] == "video")
@@ -916,15 +929,19 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
         "resolution": settings.video_resolution,
         "ratio": settings.video_ratio,
         "skip_video": bool(args.skip_video),
+        # 参考图段实际用的地址（默认值或显式配置）——证据里必须能看到，
+        # 否则报告只写"参考图出片成功"而不知道用的是哪张图。
+        "reference_image_url": settings.reference_image_url or "(未启用)",
         "video_poll_timeout_s": settings.video_poll_timeout,
         "video_poll_interval_s": settings.video_poll_interval,
     }
     reporter.notes = [
-        "直出 lite 模板共 2 步：纯文本 content 提交 → 轮询出片并下载。",
+        "直出 lite 模板共 3 步：纯文本 content 提交 → 轮询下载 → 参考图出片（可选段）。",
         "该协议无素材面：渠道未公开素材上传端点（或素材库仅支持另一套签名鉴权），"
         "素材全流程冒烟暂不可测。",
         "参考图段（步骤 3）用公网 HTTPS 直链 + role=reference_image 提交，"
-        "验证参考图是否被解析；不依赖素材库。未配置 reference_image_url 时 SKIP。",
+        "验证参考图是否被解析；不依赖素材库。未显式配置时默认使用仓库内置测试图"
+        "（assets/test_image.png）；置为 off 可关闭该段。",
         "失败不中止：依赖失败步骤的后续步骤记 SKIP（注明前置原因）。",
         "details[].request_id 为网关返回 ID；upstream_request_id 为上游透传 ID（无则为同一值）。",
         "轮询类步骤的每次 HTTP 往返完整保留在 details[].exchanges。",

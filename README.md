@@ -171,7 +171,9 @@ python -X utf8 _test/test_asset_smoke.py
 
 `video_style` 现有三族：`ark_native`（`content[]` + `content.video_url`，终态 `cancelled`）、`gateway_shell`（`metadata` 包装 + `{code, data}` 壳）、`sandai_native`（`parts[]` + `aspectRatio`、创建回 202、出片 `output.videoUrl`、取消态 **`canceled` 单 L**）。拼写差异不是笔误：照抄 `ark_native` 的失败态清单会让 Sand 原生版的取消任务一路空转到轮询超时，回归用例 `_test/test_asset_smoke.py` 的「canceled 判失败且原因是取消」专门守这条。
 
-直出族（`ark`/`lumi`/`magi-doubao` 及 custom direct 档案）模板为 **3 步**：纯文本提交 → 轮询下载 → **参考图出片（可选段）**。第 3 步用 `content[].image_url` + `role=reference_image` 的**公网 HTTPS 直链**提交，不经素材库、不需要上传接口——给"文档只承诺外链引用、没有素材端点"的渠道（如 magi-doubao）留一条可测的报文层路径。通过 `--reference-image-url` / 环境变量 `REFERENCE_IMAGE_URL` / yaml `asset.reference_image_url` 配置，未配置时该步 SKIP。平台侧仅直出族可填（其他族配了会静默无效，故建任务直接拒）。
+直出族（`ark`/`lumi`/`magi-doubao` 及 custom direct 档案）模板为 **3 步**：纯文本提交 → 轮询下载 → **参考图出片**。第 3 步用 `content[].image_url` + `role=reference_image` 的**公网 HTTPS 直链**提交，不经素材库、不需要上传接口——给"文档只承诺外链引用、没有素材端点"的渠道（如 magi-doubao）留一条可测的报文层路径。
+
+参考图地址**默认使用仓库内置测试图**（`assets/test_image.png` 的 gitee raw 链接，与素材库测试图同源），所以直出族开箱即会跑第 3 步（意味着每次多一次出片计费）。通过 `--reference-image-url` / 环境变量 `REFERENCE_IMAGE_URL` / yaml `asset.reference_image_url` 覆盖；**要关闭该段，显式置 `off`/`none`/`false`/`0`/`-` 之一**（空值等于"没配"，仍会用默认图）。默认值只对直出族生效——素材库族带它会被开跑预检拒收。平台侧会在建任务时按 `--list-protocols` 的 `defaults` 补齐并冻结，`--dry-run` 计划里也能看到实际使用的地址。
 
 `--skip-video`（跳过视频生成）只对有素材面的协议有意义（Action 族剩 10 步实测、句柄族剩 2 步、multipart 族剩 1 步）；直出协议（`ark`/`lumi` 及 custom direct 档案）模板仅剩出片两步，与该选项互斥——平台建任务校验直接拒收该组合，CLI 直跑同样在配置预检时拒绝（退出码 2）。
 
