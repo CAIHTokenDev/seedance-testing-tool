@@ -79,7 +79,7 @@ def make_config(out_root):
         "  model: \"doubao-seedance-2-0-260128\"\n"
         "  prompt: \"离线自检\"\n"
         "  duration: 5\n"
-        "  resolution: \"720p\"\n"
+        # 不显式写分辨率：同一 fixture 切换协议时跟随各协议默认值；显式值保留由配置回归覆盖。
         "  ratio: \"16:9\"\n"
         "asset:\n"
         "  test_image_url: \"https://example.test/test.png\"\n"

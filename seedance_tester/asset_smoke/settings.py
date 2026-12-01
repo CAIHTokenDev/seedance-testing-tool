@@ -33,7 +33,7 @@ DEFAULT_TEST_IMAGE = "https://gitee.com/he-bin-gitee/seedance-testing-tool/raw/m
 PLACEHOLDER_KEY = "sk-your-token-here"
 
 
-def normalize_base_url(url: str) -> str:
+def normalize_base_url(url: str, protocol: str | None = None) -> str:
     """规整成不带版本段的服务根地址。
 
     素材接口是 ``{root}/openapi/v1/asset-api``（gateway）、``{root}/api/v3/``（ztuo）、
@@ -42,7 +42,10 @@ def normalize_base_url(url: str) -> str:
     / ``{root}/v2/video/generate``。用户按文档习惯填 ``https://www.ztuo.com/api/v3`` 时，
     直接拼接会重复版本段，这里统一剥掉末尾的版本路径。
     """
-    b = (url or DEFAULT_BASE_URLS[DEFAULT_PROTOCOL]).strip().rstrip("/")
+    b = (url or "").strip().rstrip("/")
+    # 租户网关的 /v1、/v2 可能是路由前缀，不能当成公共版本段剥掉。
+    if protocol == "custom" or (get_protocol(protocol) or {}).get("requires_base_url"):
+        return b
     for suffix in ("/api/v3/assets", "/api/v3", "/v1", "/v2"):
         if b.endswith(suffix):
             b = b[: -len(suffix)]
@@ -57,10 +60,10 @@ def _sanitize_tag(tag: str) -> str:
 
 
 class Settings:
-    def __init__(self, config_path: str | None = None):
+    def __init__(self, config_path: str | None = None, *, load_config: bool = True):
         self.root_dir = ROOT_DIR
         self.config_path = Path(config_path) if config_path else self.root_dir / "configs" / "asset-smoke" / "asset-smoke.yaml"
-        self.raw_data: Dict[str, Any] = self._load_yaml()
+        self.raw_data: Dict[str, Any] = self._load_yaml() if load_config else {}
 
         # 协议优先级：环境变量 > yaml > 默认协议（注册表 DEFAULT_PROTOCOL）。协议决定 base_url 与模型的默认值；
         # 显式配置（环境变量/yaml）仍可覆盖各自默认。
@@ -68,9 +71,10 @@ class Settings:
             os.getenv("PROTOCOL") or self.raw_data.get("protocol") or DEFAULT_PROTOCOL
         )
 
+        self._configured_base_url = os.getenv("BASE_URL") or self.raw_data.get("base_url")
         self.base_url = normalize_base_url(
-            os.getenv("BASE_URL") or self.raw_data.get("base_url")
-            or DEFAULT_BASE_URLS.get(self.protocol, DEFAULT_BASE_URLS[DEFAULT_PROTOCOL])
+            self._configured_base_url
+            or DEFAULT_BASE_URLS.get(self.protocol, ""), self.protocol
         )
         self.api_key = (
             os.getenv("SEEDANCE_API_KEY") or os.getenv("API_KEY")
@@ -82,6 +86,10 @@ class Settings:
         )
 
         video_cfg = self.raw_data.get("video") or {}
+        # 记录配置来源，而不是用“值恰好等于默认值”猜测是否由用户填写。
+        self._explicit_base_url = bool(os.getenv("BASE_URL") or self.raw_data.get("base_url"))
+        self._explicit_model = bool(os.getenv("VIDEO_MODEL") or video_cfg.get("model"))
+        self._explicit_resolution = bool(video_cfg.get("resolution"))
         self.video_model = (
             os.getenv("VIDEO_MODEL") or video_cfg.get("model")
             or DEFAULT_VIDEO_MODELS.get(self.protocol, DEFAULT_VIDEO_MODELS[DEFAULT_PROTOCOL])
@@ -132,7 +140,7 @@ class Settings:
         ).strip()
         # 自定义协议档案（custom 协议 / 命名协议微调）：yaml protocol_profile 段；
         # CLI --protocol-profile（内联 JSON）在 apply_overrides 里覆盖。
-        self.protocol_profile = self.raw_data.get("protocol_profile") or {}
+        self.protocol_profile = self.raw_data.get("protocol_profile", {})
         self.effective_spec: dict = {}
 
         timeouts = self.raw_data.get("timeouts") or {}
@@ -174,27 +182,22 @@ class Settings:
             new_protocol = normalize_protocol(protocol)
             if new_protocol != self.protocol:
                 self.protocol = new_protocol
-                # base_url / 默认模型是按旧协议自动推导的（当前值还是某协议的默认
-                # 目标，用户没显式给）时跟随新协议切换；显式配置过的地址/模型不动。
-                if not base_url and self.base_url in set(DEFAULT_BASE_URLS.values()):
-                    default_url = DEFAULT_BASE_URLS.get(self.protocol, "")
-                    if default_url:
-                        self.base_url = normalize_base_url(default_url)
-                if not model and self.video_model in set(DEFAULT_VIDEO_MODELS.values()):
+                # 用原始配置按新协议规整地址，保留租户网关的版本前缀。
+                if not base_url:
+                    source_url = self._configured_base_url if self._explicit_base_url else DEFAULT_BASE_URLS.get(self.protocol, "")
+                    self.base_url = normalize_base_url(source_url, self.protocol)
+                if not model and not self._explicit_model:
                     default_model = DEFAULT_VIDEO_MODELS.get(self.protocol, "")
                     if default_model:
                         self.video_model = default_model
-                # 分辨率同理跟随协议：Sand AI 只接受 1080p，从别的协议切过来时
-                # 仍是 720p 会被 InvalidParameter 拒绝。只在该值等于某协议声明的
-                # 默认值（即用户没显式配）时才切换。
-                declared = set(PROTOCOL_REGISTRY[p]["video_resolution"]
-                               for p in PROTOCOL_NAMES
-                               if PROTOCOL_REGISTRY.get(p, {}).get("video_resolution"))
-                if self.video_resolution in declared | {"720p"}:
+                # 只有未显式配置的分辨率跟随协议默认值。
+                if not self._explicit_resolution:
                     self.video_resolution = PROTOCOL_REGISTRY.get(
                         self.protocol, {}).get("video_resolution") or "720p"
         if base_url:
-            self.base_url = normalize_base_url(base_url)
+            self.base_url = normalize_base_url(base_url, self.protocol)
+            self._configured_base_url = base_url
+            self._explicit_base_url = True
         if ark_access_key:
             self.ark_access_key = ark_access_key.strip()
         if ark_secret_key:
@@ -212,6 +215,7 @@ class Settings:
             self.output_dir = self.output_root / f"{self.task_tag}_{self.task_timestamp}"
         if model:
             self.video_model = model
+            self._explicit_model = True
 
     def has_valid_key(self) -> bool:
         return bool(self.api_key) and self.api_key != PLACEHOLDER_KEY
@@ -239,9 +243,22 @@ class Settings:
     def _load_yaml(self) -> Dict[str, Any]:
         if self.config_path.exists():
             with open(self.config_path, "r", encoding="utf-8") as f:
-                return expand_env(yaml.safe_load(f) or {})
+                return self._parse_yaml(f)
         example = self.config_path.parent / "asset-smoke.example.yaml"
         if example.exists():
             with open(example, "r", encoding="utf-8") as f:
-                return expand_env(yaml.safe_load(f) or {})
+                return self._parse_yaml(f)
         return {}
+
+    @staticmethod
+    def _parse_yaml(stream) -> Dict[str, Any]:
+        try:
+            data = yaml.safe_load(stream) or {}
+        except yaml.YAMLError as exc:
+            raise ValueError("YAML 格式错误") from exc
+        if not isinstance(data, dict):
+            raise ValueError("YAML 顶层须为对象")
+        for key in ("video", "asset", "timeouts"):
+            if key in data and not isinstance(data[key], dict):
+                raise ValueError(f"{key} 须为对象")
+        return expand_env(data)

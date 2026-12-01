@@ -173,7 +173,7 @@ python -X utf8 _test/test_asset_smoke.py
 
 直出族（`ark`/`lumi`/`magi-doubao` 及 custom direct 档案）模板为 **3 步**：纯文本提交 → 轮询下载 → **参考图出片（可选段）**。第 3 步用 `content[].image_url` + `role=reference_image` 的**公网 HTTPS 直链**提交，不经素材库、不需要上传接口——给"文档只承诺外链引用、没有素材端点"的渠道（如 magi-doubao）留一条可测的报文层路径。通过 `--reference-image-url` / 环境变量 `REFERENCE_IMAGE_URL` / yaml `asset.reference_image_url` 配置，未配置时该步 SKIP。平台侧仅直出族可填（其他族配了会静默无效，故建任务直接拒）。
 
-`--skip-video`（跳过视频生成）只对有素材面的协议有意义（Action 族剩 10 步实测、句柄族剩 2 步、multipart 族剩 1 步）；直出协议（`ark`/`lumi` 及 custom direct 档案）模板仅剩出片两步，与该选项互斥——平台建任务校验直接拒收该组合，CLI 直跑则两步全 SKIP，整跑零实测判 **inconclusive**（不再给 pass）。
+`--skip-video`（跳过视频生成）只对有素材面的协议有意义（Action 族剩 10 步实测、句柄族剩 2 步、multipart 族剩 1 步）；直出协议（`ark`/`lumi` 及 custom direct 档案）模板仅剩出片两步，与该选项互斥——平台建任务校验直接拒收该组合，CLI 直跑同样在配置预检时拒绝（退出码 2）。
 
 默认测试图随仓库自带（`assets/test_image.png`，经 gitee raw 引用，1024x1024——素材库要求边长 300~6000px），可按需在配置中覆盖。旧默认（火山 TOS 对象）曾被上游删除，故改为自持文件。
 
@@ -203,6 +203,31 @@ execution.log          # 全量执行日志
 `metrics.retained` 汇总线上保留的 group/asset/task 与视频 URL，`metrics.video` 记录视频的 sha256、字节数与渲染/下载耗时。退出码 `0` 全通过 / `1` 有步骤失败 / `2` 配置错误。
 
 > 媒体下载走跨域签名 CDN（火山 TOS）时**不会**携带渠道 Bearer——只有同源请求才带认证，跨域一律匿名会话，避免把 key 发给第三方域名。
+
+### 冒烟协议目录与开跑预检
+
+平台与工具需要同步更新。平台从 `asset_smoke.py --list-protocols` 读取本地注册表，协议候选、默认地址/模型/分辨率、素材族与鉴权提示均由该目录提供。新增同族协议只需更新 `seedance_tester/asset_smoke/protocols.py`，无需再手工同步 Web 下拉列表。创建任务时合并并冻结实际协议档案，历史断点沿用冻结参数。
+
+- 平台单选冒烟时，选择协议会补齐空值或上次自动填写的地址/模型；手填目标保留。租户网关地址仍须填写。
+- 表单按素材族显示有效选项，切换协议会清理互斥项。未知协议、直出配跳过视频、无效独立域名、缺失 AK/SK 等在开跑前拒绝。
+- 平台使用 `--no-config`，不再混入工具目录中的个人 YAML；独立 CLI 仍按原有 YAML / 环境变量配置。
+- `--model`、环境变量或 YAML 中显式填写的模型优先于档案默认模型。切换协议保留显式地址、模型和分辨率；需跟随协议默认值时请删除对应 YAML 字段。
+
+```powershell
+# 读取全部协议与默认参数：不读渠道配置，不访问渠道
+python asset_smoke.py --list-protocols
+
+# 预检真实配置：检查配置并输出脱敏计划，不发送请求、不创建产物
+python asset_smoke.py --config configs/asset-smoke/asset-smoke.yaml --dry-run
+
+# 按协议默认值预览；API Key 可通过环境变量设置
+python asset_smoke.py --no-config --protocol sandai-native --dry-run
+
+# 配置回归（完全离线）
+python -X utf8 -m unittest _test.test_protocol_config -v
+```
+
+`--dry-run` 成功退出码为 0，配置不兼容为 2；计划列出实际模型、分辨率、报文族、端点及各步骤是否计划执行，不输出 API Key / AK / SK。它只检查本地配置，渠道能力仍以真实冒烟结果为准。直出族与 `--skip-video` 的组合现在直接作为配置错误拒绝。
 
 ### Base64 请求参数校验
 

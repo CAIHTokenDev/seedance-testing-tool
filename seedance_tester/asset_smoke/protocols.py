@@ -57,9 +57,11 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "gateway": {
+        "label": "Token 网关（素材库）",
         # token.caih 网关门面（one-api 系）：素材换门面路径，视频为 OpenAI 皮 + Ark 里子
         "asset_family": "ark_action",
         "asset_action_endpoint": "/openapi/v1/asset-api",
@@ -71,6 +73,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "doubao-seedance-2-0-260128",
     },
     "ztuo": {
+        "label": "正拓智能（素材库）",
         # 正拓智能原生（www.ztuo.com）：官方 Ark 骨架，素材 Action 挂在 /api/v3/ 根路径
         "asset_family": "ark_action",
         "asset_action_endpoint": "/api/v3/",
@@ -82,6 +85,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "doubao-seedance-2.0",
     },
     "xinlingxi": {
+        "label": "新灵犀 LXRouter（素材库）",
         # 新灵犀 LXRouter（lxrouter.xinlx.com）：视频与 ztuo 完全同形；
         # 差异在素材路径（多 assets 后缀）与列表过滤字段在顶层（无 Filter 包装）
         "asset_family": "ark_action",
@@ -94,6 +98,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "seedance-2.0",
     },
     "tokenlio": {
+        "label": "TokenLio（素材库）",
         # TokenLio 网关（api.tokenlio.ai，API Key Bearer）：素材面 ark Action 家族
         # （Version 2024-01-01、ResponseMetadata 信封、asset:// 句柄、
         # Pending/Processing/Active/Failed 状态机；/api/v3/assets?Action= 与
@@ -114,6 +119,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "seedance-2.0",
     },
     "seedance-max": {
+        "label": "Dreamina 全能参考（句柄）",
         # dreamina Seedance 全能参考（model.service-inference.ai）：素材为 REST 句柄族
         # （POST /v2/sd-max/assets 上传拿 mva- 句柄、GET 同路径/{id} 轮询 Active；
         # {success, data} 信封，无组/列表/更新/删除端点——句柄 7 天自过期、素材接口
@@ -129,6 +135,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "dreamina-seedance-2-0-fast-260128-max",
     },
     "doubao-seedance-max": {
+        "label": "Doubao 全能参考（句柄）",
         # doubao Seedance 全能参考：与 seedance-max 完全同族（同一 /v2 统一格式视频
         # 接口、同样的句柄语义与信封），仅两处不同——素材句柄路径多 db 前缀、
         # 模型为 doubao-seedance-*-max 系。
@@ -141,6 +148,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "doubao-seedance-2-0-fast-260128-max",
     },
     "ark": {
+        "label": "火山方舟（视频直出）",
         # 火山方舟官方直连（docs.volcengine.com/docs/ark）：视频提交/查询与官方
         # 文档一致（cgt- 任务号、content.video_url）；素材库（CreateAssetGroup/
         # CreateAsset，asset:// 引用）在 ark.cn-beijing.volcengineapi.com 上且
@@ -155,6 +163,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "doubao-seedance-2-5-260628",
     },
     "ark-assets": {
+        "label": "火山官方素材库（AK/SK）",
         # 火山方舟官方素材库（A1b，12 步完整模板 + 宽松判定）：素材库 Action 系
         # 仅支持 Access Key（HMAC-SHA256 签名，volc_signer.py，域名
         # ark.cn-beijing.volcengineapi.com）。视频面走智能视觉 Lumi（2026-11-10
@@ -178,6 +187,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "Seedance-2.0-fast",
     },
     "lumi": {
+        "label": "火山智能视觉（AK/SK 直出）",
         # 火山智能视觉 Lumi 视频生成（visual.volcengineapi.com，服务 cv、区域
         # cn-north-1、AK/SK 签名，Version 2025-06-01）：直出 2 步（纯文本提交 →
         # 轮询出片）。任务语义与 ark 原生族同构（status succeeded/failed、
@@ -193,6 +203,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_model": "Seedance-2.0-fast",
     },
     "sandai": {
+        "label": "Sand AI（方舟兼容）",
         # Sand AI 开放平台（platform.sandai.cn，模型 magi-2）：官方提供两套 API，
         # 这里接**方舟兼容版**——视频面与 ark_native 完全同构（顶层 content[]、
         # duration/ratio/resolution、queued/running/succeeded/failed/cancelled/
@@ -228,6 +239,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_resolution": "1080p",
     },
     "sandai-native": {
+        "label": "Sand AI（原生 parts）",
         # Sand AI 开放平台**原生版**（platform.sandai.cn/docs/create-generation）：
         # 与 sandai（方舟兼容版）共用同一套素材面（POST /v1/assets multipart 直传、
         # GET /v1/assets/{id} 只回签名 URL），差异全在视频面：
@@ -255,6 +267,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_resolution": "1080p",
     },
     "magi-doubao": {
+        "label": "Magi 方舟中转（租户网关）",
         # magi-2 的**方舟报文中转网关**（供应商文档标题「magi-2-doubao 直连」，
         # 协议栏写 "doubao 直连"）：报文与端点语义跟 ark_native 完全同族——
         # content[] + role=reference_image + ratio + resolution、裸任务对象轮询、
@@ -286,6 +299,7 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "video_resolution": "1080p",
     },
     "custom": {
+        "label": "自定义协议",
         # 自定义协议档案（前端探测/填表生成 protocol_profile，CLI --protocol-profile
         # 内联 JSON 传入）：全部维度由档案提供/覆盖，此处仅是无害兜底（平台提交时
         # 仍会按白名单校验档案，custom 须显式给 base_url 与素材路径）。字段校验见
@@ -306,9 +320,26 @@ PROFILE_FIELDS = (
     "asset_upload_endpoint", "asset_query_endpoint",
     "video_style", "video_client_style", "video_submit_endpoint",
     "video_status_endpoint", "asset_base_url", "lumi_base_url",
-    "video_model", "asset_review_relaxed",
+    "video_model", "video_resolution", "asset_review_relaxed",
 )
 _PROFILE_PATH_RE = re.compile(r"^/[A-Za-z0-9/_.{}\-]*$")
+
+
+def protocol_catalog() -> Dict[str, Any]:
+    """平台与 CLI 共用的协议目录；默认参数、能力与档案均从注册表派生。"""
+    return {"version": 1, "default_protocol": DEFAULT_PROTOCOL, "items": [
+        {
+            "id": name,
+            "label": spec.get("label", name),
+            "base_url": spec.get("base_url", ""),
+            "video_model": spec.get("video_model", ""),
+            "video_resolution": spec.get("video_resolution", "720p"),
+            "auth_mode": "aksk" if spec.get("video_client_style") == "lumi" else "bearer",
+            "requires_base_url": bool(spec.get("requires_base_url")),
+            "profile": {k: v for k, v in spec.items() if k in PROFILE_FIELDS},
+        }
+        for name, spec in PROTOCOL_REGISTRY.items()
+    ]}
 
 
 def validate_profile(profile: Any) -> List[str]:
@@ -327,8 +358,8 @@ def validate_profile(profile: Any) -> List[str]:
     if ls is not None and ls not in ("filter_wrapped", "top_level"):
         errs.append("asset_list_style 仅限 filter_wrapped / top_level")
     vs = profile.get("video_style")
-    if vs is not None and vs not in ("ark_native", "gateway_shell"):
-        errs.append("video_style 仅限 ark_native / gateway_shell")
+    if vs is not None and vs not in ("ark_native", "gateway_shell", "sandai_native"):
+        errs.append("video_style 仅限 ark_native / gateway_shell / sandai_native")
     vcs = profile.get("video_client_style")
     if vcs is not None and vcs != "lumi":
         errs.append("video_client_style 仅限 lumi（留空走传统 API Key 客户端）")
@@ -337,7 +368,7 @@ def validate_profile(profile: Any) -> List[str]:
         errs.append("asset_review_relaxed 须为布尔")
     for key in ("asset_action_endpoint", "handle_endpoint", "asset_upload_endpoint",
                 "asset_query_endpoint", "video_submit_endpoint",
-                "video_status_endpoint", "asset_base_url", "lumi_base_url"):
+                "video_status_endpoint"):
         v = profile.get(key)
         if v is None:
             continue
@@ -345,10 +376,36 @@ def validate_profile(profile: Any) -> List[str]:
             errs.append(f"{key} 须为以 / 开头的路径（允许字母数字与 / _ . {{ }} -）")
         elif len(v) > 256:
             errs.append(f"{key} 长度不得超过 256")
+        elif "{" in v or "}" in v:
+            placeholder = {"video_status_endpoint": "{task_id}",
+                           "asset_query_endpoint": "{asset_id}"}.get(key, "")
+            remainder = v.replace(placeholder, "") if placeholder else v
+            if "{" in remainder or "}" in remainder:
+                errs.append(f"{key} 含不支持的占位符")
+    for key in ("asset_base_url", "lumi_base_url"):
+        if key not in profile:
+            continue
+        if not valid_base_url(profile[key]):
+            errs.append(f"{key} 须为无凭据/查询/片段的 http(s) 地址（≤2048 字符）")
     vm = profile.get("video_model")
     if vm is not None and (not isinstance(vm, str) or not 1 <= len(vm) <= 128):
         errs.append("video_model 须为 1~128 字符字符串")
+    if "video_resolution" in profile and profile["video_resolution"] not in ("480p", "720p", "1080p", "1440p", "2160p"):
+        errs.append("video_resolution 仅限 480p / 720p / 1080p / 1440p / 2160p")
     return errs
+
+
+def valid_base_url(value: Any, *, allow_query: bool = False) -> bool:
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return False
+    try:
+        u = urlsplit(value)
+        _ = u.port  # 同时校验端口格式。
+        return (u.scheme in ("http", "https") and bool(u.hostname)
+                and u.username is None and u.password is None
+                and (allow_query or not u.query) and not u.fragment)
+    except ValueError:
+        return False
 
 
 def effective_protocol(name: str, profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

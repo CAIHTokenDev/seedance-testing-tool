@@ -28,8 +28,8 @@ from .handle_client import HandleClient
 from .multipart_client import MultipartAssetClient
 from .logger import SmokeLogger
 from .reporter import SmokeReporter, file_sha256
-from .protocols import (PROTOCOL_NAMES, effective_protocol, get_protocol,
-                        validate_profile)
+from .protocols import (PROFILE_FIELDS, PROTOCOL_NAMES, effective_protocol, get_protocol,
+                        protocol_catalog, valid_base_url, validate_profile)
 from .video_client import upstream_task_id
 from .settings import Settings
 from .video_client import VideoClient, make_video_client
@@ -112,6 +112,9 @@ STEPS_MULTIPART = {
 def _parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="素材库/句柄族与视频生成冒烟测试（Ark Action 族 12 步、句柄族 4 步，按协议自动选模板）")
     ap.add_argument("--config", help="YAML 配置路径，默认 configs/asset-smoke/asset-smoke.yaml")
+    ap.add_argument("--no-config", action="store_true", help="不加载本地 YAML；平台调用时使用，避免混入独立 CLI 配置")
+    ap.add_argument("--list-protocols", action="store_true", help="输出协议目录 JSON，不读取配置、不请求渠道")
+    ap.add_argument("--dry-run", action="store_true", help="校验配置并输出脱敏执行计划，不请求渠道、不创建产物")
     ap.add_argument("--api-key", help="覆盖配置中的 API Key（也可用环境变量 SEEDANCE_API_KEY）")
     ap.add_argument("--base-url", help="覆盖配置中的服务根地址")
     ap.add_argument("--task-tag", help="覆盖任务标识（支持中文，用于产物目录名）")
@@ -151,7 +154,7 @@ def _close_step(reporter: SmokeReporter, step) -> None:
 
 
 def run_smoke(args: argparse.Namespace) -> int:
-    settings = Settings(config_path=args.config)
+    settings = Settings(config_path=args.config, load_config=not getattr(args, "no_config", False))
     settings.apply_overrides(api_key=args.api_key, base_url=args.base_url,
                              task_tag=args.task_tag, model=args.model,
                              protocol=getattr(args, "protocol", None),
@@ -162,7 +165,7 @@ def run_smoke(args: argparse.Namespace) -> int:
                              project_name=getattr(args, "project_name", None))
     # 自定义协议档案：CLI 内联 JSON 优先于 yaml protocol_profile 段；校验失败
     # 即配置错误退出（与未知协议同级）。
-    profile = settings.protocol_profile if isinstance(settings.protocol_profile, dict) else {}
+    profile = settings.protocol_profile
     _pp_raw = (getattr(args, "protocol_profile", None) or "").strip()
     if _pp_raw:
         import json as _json
@@ -175,7 +178,7 @@ def run_smoke(args: argparse.Namespace) -> int:
             print("❌ --protocol-profile 须为 JSON 对象", file=sys.stderr)
             return EXIT_CONFIG
         profile = parsed
-    if profile:
+    if profile or not isinstance(profile, dict):
         perrs = validate_profile(profile)
         if perrs:
             print("❌ protocol_profile 校验失败：", file=sys.stderr)
@@ -184,9 +187,10 @@ def run_smoke(args: argparse.Namespace) -> int:
             return EXIT_CONFIG
     settings.protocol_profile = profile
     settings.effective_spec = effective_protocol(settings.protocol, profile)
-    # 档案显式给出 video_model 时直接生效（custom 无注册表默认模型可跟随，
-    # 命名协议亦可用档案覆盖默认——与 --model 同级，档案优先于 yaml 默认）。
-    if profile.get("video_model"):
+    if not settings._explicit_resolution and settings.effective_spec.get("video_resolution"):
+        settings.video_resolution = settings.effective_spec["video_resolution"]
+    # 档案提供默认模型；CLI、环境变量与 YAML 中的显式模型优先。
+    if profile.get("video_model") and not settings._explicit_model:
         settings.video_model = profile["video_model"]
     # 素材面独立域名（ark-assets：素材库在 volcengineapi.com，与视频域名不同；
     # mock 双端口测试显式传 --asset-base-url）。优先级：显式 CLI > 协议注册表
@@ -198,6 +202,27 @@ def run_smoke(args: argparse.Namespace) -> int:
     if settings.protocol not in PROTOCOL_NAMES:
         print(f"❌ 未知接口协议: {settings.protocol}", file=sys.stderr)
         print(f"   注册表可选值：{' / '.join(PROTOCOL_NAMES)}（见 seedance_tester/asset_smoke/protocols.py；配置 protocol 或 --protocol）", file=sys.stderr)
+        return EXIT_CONFIG
+
+    errors = []
+    spec = settings.effective_spec
+    family = spec.get("asset_family")
+    if not valid_base_url(settings.base_url):
+        errors.append("Base URL 须为无凭据/查询/片段的 http(s) 地址")
+    if family == "direct" and getattr(args, "skip_video", False):
+        errors.append("直出协议无素材面，不能跳过视频生成")
+    if family != "direct" and settings.reference_image_url:
+        errors.append("reference_image_url 仅直出族支持")
+    if family == "direct" and settings.face_image_url:
+        errors.append("直出族请使用 reference_image_url，face_image_url 不适用")
+    if spec.get("video_client_style") == "lumi" and not (settings.ark_access_key and settings.ark_secret_key):
+        errors.append("该协议需要成对填写火山 Access Key / Secret Key（或设置 ARK_ACCESS_KEY / ARK_SECRET_KEY）")
+    for field, value in (("face_image_url", settings.face_image_url),
+                         ("reference_image_url", settings.reference_image_url)):
+        if value and not valid_base_url(value, allow_query=True):
+            errors.append(f"{field} 须为 http(s) 图片地址")
+    if errors:
+        print("❌ 配置检查失败：\n   - " + "\n   - ".join(errors), file=sys.stderr)
         return EXIT_CONFIG
 
     # requires_base_url 协议（如 magi-doubao：域名与路径前缀按租户/网关 ID 而定，
@@ -240,7 +265,7 @@ def run_smoke(args: argparse.Namespace) -> int:
 
     # custom 协议的必需档案字段：base_url 与（按素材族）素材路径缺失即退出——
     # 注册表 custom 兜底只有视频直出路径，素材面维度必须显式给。
-    if settings.protocol == "custom":
+    if settings.protocol_profile or settings.protocol == "custom":
         missing = []
         if not settings.base_url:
             missing.append("Base URL（--base-url 或 yaml base_url）")
@@ -252,8 +277,27 @@ def run_smoke(args: argparse.Namespace) -> int:
         if fam == "multipart_file" and not settings.effective_spec.get("asset_upload_endpoint"):
             missing.append("protocol_profile.asset_upload_endpoint（multipart 上传路径）")
         if missing:
-            print("❌ custom 协议缺少必需字段：" + "；".join(missing), file=sys.stderr)
+            print("❌ 协议档案缺少必需字段：" + "；".join(missing), file=sys.stderr)
             return EXIT_CONFIG
+
+    if getattr(args, "dry_run", False):
+        import json
+        templates = {"direct": STEPS_DIRECT, "handle_rest": STEPS_LITE,
+                     "multipart_file": STEPS_MULTIPART, "ark_action": STEPS}
+        print(json.dumps({
+            "protocol": settings.protocol, "base_url": settings.base_url,
+            "model": settings.video_model, "resolution": settings.video_resolution,
+            "duration": settings.video_duration, "ratio": settings.video_ratio,
+            "auth_mode": "aksk" if spec.get("video_client_style") == "lumi" else "bearer",
+            "profile": {k: v for k, v in spec.items() if k in PROFILE_FIELDS},
+            "steps": [{"step": n, "case_id": meta[0], "note": meta[2],
+                       "planned": not (getattr(args, "skip_video", False) and meta[1] == "video")
+                       and not ("face" in meta[0] and not settings.face_image_url)
+                       and not ("face" in meta[0] and getattr(args, "skip_video", False))
+                       and not (meta[0] == "reference-image-render" and not settings.reference_image_url)}
+                      for n, meta in templates[family].items()],
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK
 
     # 步骤模板按素材协议族分流（effective_spec 的 asset_family 维度：注册表 ∪
     # 档案覆盖）：Ark Action 族走完整 12 步，句柄族（仅上传+查询、无删除端点）
@@ -1777,4 +1821,14 @@ def _mask_key(key: str) -> str:
 
 def main(argv=None) -> int:
     ensure_utf8_stdio()
-    return run_smoke(_parse_args(argv))
+    args = _parse_args(argv)
+    if args.list_protocols:
+        import json
+        print(json.dumps(protocol_catalog(), ensure_ascii=False))
+        return EXIT_OK
+    try:
+        return run_smoke(args)
+    except (ValueError, TypeError, OSError) as exc:
+        # 配置错误保持 CLI 的退出码约定；不打印配置原文或可能包含密钥的异常值。
+        print(f"❌ 配置加载失败（{type(exc).__name__}），请检查 YAML 字段类型与文件权限", file=sys.stderr)
+        return EXIT_CONFIG
