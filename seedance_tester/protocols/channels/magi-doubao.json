@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "magi-doubao",
+  "base_path_policy": "exact",
+  "label": "Magi 方舟中转（租户网关）",
+  "asset_family": "direct",
+  "video_style": "ark_native",
+  "video_submit_endpoint": "/doubao/contents/generations/tasks",
+  "video_status_endpoint": "/doubao/contents/generations/tasks/{task_id}",
+  "base_url": "",
+  "requires_base_url": true,
+  "video_model": "magi-2",
+  "video_resolution": "1080p"
+}

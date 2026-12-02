@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "custom",
+  "base_path_policy": "exact",
+  "label": "自定义协议",
+  "asset_family": "direct",
+  "video_style": "ark_native",
+  "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+  "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+  "base_url": "",
+  "video_model": ""
+}

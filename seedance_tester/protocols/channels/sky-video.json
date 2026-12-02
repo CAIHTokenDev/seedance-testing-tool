@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "sky-video",
+  "base_path_policy": "strip_known_version",
+  "label": "昆仑万维 SP AI（sky-video）",
+  "asset_family": "direct",
+  "video_style": "ark_native",
+  "video_submit_endpoint": "/openapi/v1/videos/generations",
+  "video_status_endpoint": "/openapi/v1/videos/generations/{task_id}",
+  "requires_idempotency_key": true,
+  "base_url": "https://api-v6.skyproduction.cn",
+  "video_model": "sky-video-2",
+  "video_resolution": "720p"
+}

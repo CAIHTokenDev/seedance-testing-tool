@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "tokenlio",
+  "base_path_policy": "strip_known_version",
+  "label": "TokenLio（素材库）",
+  "asset_family": "ark_action",
+  "asset_action_endpoint": "/api/v3/assets",
+  "asset_list_style": "filter_wrapped",
+  "video_style": "ark_native",
+  "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+  "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+  "base_url": "https://api.tokenlio.ai",
+  "video_model": "seedance-2.0"
+}

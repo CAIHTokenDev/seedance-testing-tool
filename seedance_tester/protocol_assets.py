@@ -22,7 +22,8 @@ class AssetCapabilities:
     def from_spec(cls, spec: dict):
         family = spec.get("asset_family", "direct")
         defaults = {"ark_action": ACTION_OPERATIONS, "handle_rest": frozenset(("UploadAsset", "GetAsset")),
-                    "multipart_file": frozenset(("UploadAsset",)), "direct": frozenset()}
+                    "multipart_file": frozenset(("UploadAsset",)), "direct": frozenset(),
+                    "mapped": frozenset(("UploadAsset", "GetAsset")) if "query" in spec.get("definition", {}).get("assets", {}) else frozenset(("UploadAsset",))}
         return cls(family, frozenset(spec.get("asset_operations", defaults[family])))
 
     def skip_reason(self, case_id: str) -> str:

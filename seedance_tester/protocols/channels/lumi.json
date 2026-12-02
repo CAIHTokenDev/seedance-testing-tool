@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "lumi",
+  "base_path_policy": "strip_known_version",
+  "label": "火山智能视觉（AK/SK 直出）",
+  "asset_family": "direct",
+  "video_style": "ark_native",
+  "video_client_style": "lumi",
+  "lumi_base_url": "https://visual.volcengineapi.com",
+  "video_submit_endpoint": "/",
+  "video_status_endpoint": "/",
+  "base_url": "https://visual.volcengineapi.com",
+  "video_model": "Seedance-2.0-fast"
+}

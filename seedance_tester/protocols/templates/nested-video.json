@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "id": "nested-video",
+  "extends": "mapped-base",
+  "definition": {
+    "video": {
+      "supports_image": true,
+      "submit": {
+        "method": "PUT",
+        "path": "/jobs/create",
+        "body": {
+          "input": {
+            "text": {
+              "$from": "prompt"
+            },
+            "reference": {
+              "$from": "reference",
+              "omit_if_empty": true
+            }
+          },
+          "parameters": {
+            "model_id": {
+              "$from": "model"
+            },
+            "seconds": {
+              "$from": "duration_s",
+              "type": "integer"
+            },
+            "size": {
+              "$from": "resolution",
+              "omit_if_empty": true
+            },
+            "ratio": {
+              "$from": "aspect_ratio"
+            }
+          }
+        },
+        "response": {
+          "task_id": "/payload/job/key",
+          "business_code": {
+            "path": "/code",
+            "accepted": [
+              0
+            ]
+          },
+          "error": "/error/message"
+        }
+      },
+      "poll": {
+        "method": "POST",
+        "path": "/jobs/status",
+        "query": {
+          "view": "full"
+        },
+        "body": {
+          "job": {
+            "key": {
+              "$from": "task_id"
+            }
+          }
+        },
+        "response": {
+          "task_id": "/payload/job/key",
+          "status": "/payload/job/phase",
+          "state_map": {
+            "accepted": "WAITING",
+            "drawing": "WAITING",
+            "done": "SUCCESS",
+            "rejected": "FAILED"
+          },
+          "video_url": "/payload/result/files/0/link",
+          "usage": "/metering",
+          "error": "/error/message",
+          "business_code": {
+            "path": "/code",
+            "accepted": [
+              0
+            ]
+          }
+        }
+      }
+    }
+  }
+}

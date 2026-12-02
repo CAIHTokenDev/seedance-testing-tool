@@ -25,8 +25,9 @@ class SubmitRequestSpec:
     """提交任务请求规范"""
     url: str
     headers: dict[str, str]
-    json_data: dict[str, Any]
+    json_data: dict[str, Any] | None
     content: bytes | None = None  # 签名通道必须发送签名覆盖的同一份字节
+    method: str = "POST"
 
 
 @dataclass
@@ -34,6 +35,8 @@ class PollRequestSpec:
     """轮询任务状态请求规范"""
     url: str
     headers: dict[str, str]
+    method: str = "GET"
+    content: bytes | None = None
 
 
 @dataclass
@@ -1265,11 +1268,11 @@ class ChannelT2VProtocol(BaseT2VProtocol):
         payload = self.profile.payload(model, prompt, extra)
         wire = self.profile.request(base_url, api_key=api_key, headers=headers, payload=payload,
                                     access_key=self.access_key, secret_key=self.secret_key)
-        actual_body = json.loads(wire["data"]) if "data" in wire else payload
-        return SubmitRequestSpec(wire["url"], wire["headers"], actual_body, wire.get("data"))
+        actual_body = json.loads(wire["data"]) if "data" in wire else wire.get("json")
+        return SubmitRequestSpec(wire["url"], wire["headers"], actual_body, wire.get("data"), wire.get("method", "POST"))
 
     def parse_submit_response(self, response_json, status_code):
-        result = self.profile.parse(response_json, status_code)
+        result = self.profile.parse(response_json, status_code, submit=True)
         if result.state == "FAILED" or not result.task_id:
             return None, result.error or "提交未返回任务号"
         return result.task_id, None
@@ -1279,7 +1282,7 @@ class ChannelT2VProtocol(BaseT2VProtocol):
             raise ValueError("渠道档案端点请在 protocol_profile 中配置")
         wire = self.profile.request(base_url, api_key=api_key, headers=headers, task_id=job_id,
                                     access_key=self.access_key, secret_key=self.secret_key)
-        return PollRequestSpec(wire["url"], wire["headers"])
+        return PollRequestSpec(wire["url"], wire["headers"], wire.get("method", "GET"), wire.get("data"))
 
     def parse_poll_response(self, response_json, status_code):
         result = self.profile.parse(response_json, status_code)
@@ -1289,6 +1292,17 @@ class ChannelT2VProtocol(BaseT2VProtocol):
         return PollResult(state=result.state, job_id=result.task_id, video_url=result.video_url,
                           usage=result.usage, error_message=result.error or None, raw_data=response_json,
                           inference_time_s=node.get("inference_time_s"), peak_memory_mb=node.get("peak_memory_mb"))
+
+    def build_download_headers(self, base_url, video_url, api_key, headers):
+        if "definition" not in self.profile.spec:
+            return super().build_download_headers(base_url, video_url, api_key, headers)
+        from ..protocol_plugins import apply_auth
+        allowed = clean_download_headers(base_url, video_url, {"Accept": "*/*", **headers})
+        if same_origin(base_url, video_url):
+            return apply_auth(self.profile.spec["definition"]["auth"],
+                {"api_key": api_key, "access_key": self.access_key, "secret_key": self.secret_key},
+                "GET", video_url, b"", allowed)
+        return allowed
 
 
 def get_t2v_protocol(name: str, channel_profile: str = "", protocol_profile=None,

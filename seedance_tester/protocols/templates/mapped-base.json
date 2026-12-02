@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "mapped-base",
+  "base_path_policy": "exact",
+  "definition": {
+    "version": 1,
+    "auth": {
+      "plugin": "bearer"
+    },
+    "video": {
+      "submit": {
+        "method": "POST"
+      },
+      "poll": {
+        "method": "GET"
+      }
+    }
+  }
+}

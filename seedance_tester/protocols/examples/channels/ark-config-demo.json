@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "ark-config-demo",
+  "label": "示例：Ark 模板接入（离线）",
+  "extends": "ark-video",
+  "base_url": "https://example.invalid",
+  "requires_base_url": true,
+  "video_model": "example-video"
+}

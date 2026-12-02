@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "sandai-native",
+  "base_path_policy": "strip_known_version",
+  "label": "Sand AI（原生 parts）",
+  "asset_family": "multipart_file",
+  "asset_upload_endpoint": "/v1/assets",
+  "asset_query_endpoint": "/v1/assets/{asset_id}",
+  "video_style": "sandai_native",
+  "video_submit_endpoint": "/v2/generations",
+  "video_status_endpoint": "/v2/generations/{task_id}",
+  "asset_base_url": "https://api.sandai.cn",
+  "base_url": "https://api.sandai.cn",
+  "video_model": "magi-2",
+  "video_resolution": "1080p"
+}

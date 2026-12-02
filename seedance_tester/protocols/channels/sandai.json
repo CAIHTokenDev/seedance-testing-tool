@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "sandai",
+  "base_path_policy": "strip_known_version",
+  "label": "Sand AI（方舟兼容）",
+  "asset_family": "multipart_file",
+  "asset_upload_endpoint": "/v1/assets",
+  "asset_query_endpoint": "/v1/assets/{asset_id}",
+  "video_style": "ark_native",
+  "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+  "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+  "asset_base_url": "https://api.sandai.cn",
+  "base_url": "https://api.sandai.cn/compatible/ark",
+  "video_model": "magi-2",
+  "video_resolution": "1080p"
+}

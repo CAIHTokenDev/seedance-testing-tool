@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "ztuo",
+  "base_path_policy": "strip_known_version",
+  "label": "正拓智能（素材库）",
+  "asset_family": "ark_action",
+  "asset_action_endpoint": "/api/v3/",
+  "asset_list_style": "filter_wrapped",
+  "video_style": "ark_native",
+  "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+  "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+  "base_url": "https://www.ztuo.com",
+  "video_model": "doubao-seedance-2.0"
+}

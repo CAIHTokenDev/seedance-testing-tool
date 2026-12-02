@@ -1,0 +1,67 @@
+{
+  "profile": "nested-assets",
+  "inputs": {
+    "model": "example-video",
+    "prompt": "离线测试",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9",
+    "asset_id": "media-42"
+  },
+  "submit_method": "PUT",
+  "submit_path": "/jobs/create",
+  "submit_body": {
+    "input": {
+      "text": "离线测试",
+      "reference": "media:media-42"
+    },
+    "parameters": {
+      "model_id": "example-video",
+      "seconds": 5,
+      "size": "720p",
+      "ratio": "16:9"
+    }
+  },
+  "submit_response": {
+    "code": 0,
+    "payload": {
+      "job": {
+        "key": "job-42"
+      }
+    }
+  },
+  "poll_body": {
+    "job": {
+      "key": "job-42"
+    }
+  },
+  "poll_response": {
+    "code": 0,
+    "payload": {
+      "job": {
+        "key": "job-42",
+        "phase": "done"
+      },
+      "result": {
+        "files": [
+          {
+            "link": "https://cdn.test/video.mp4"
+          }
+        ]
+      }
+    },
+    "metering": {
+      "completion_tokens": 42
+    }
+  },
+  "poll_method": "POST",
+  "poll_path": "/jobs/status?view=full",
+  "expected": {
+    "task_id": "job-42",
+    "state": "SUCCESS",
+    "video_url": "https://cdn.test/video.mp4",
+    "usage": {
+      "completion_tokens": 42
+    }
+  }
+}

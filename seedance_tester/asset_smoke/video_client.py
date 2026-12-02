@@ -268,7 +268,7 @@ class VideoClient(BaseClient):
             if callback:
                 callback(status, progress, round(time.time() - start, 1))
 
-            result = parse_task(self.video_style, data)
+            result = self.parse_task(data)
             if result.state == "SUCCESS":
                 return data, result.video_url, req_id
             if result.state == "FAILED":
@@ -281,6 +281,9 @@ class VideoClient(BaseClient):
             request_id=last_req_id,
             action="GetVideoGenerationStatus",
         )
+
+    def parse_task(self, data):
+        return parse_task(self.video_style, data)
 
     def download_video(self, video_url: str, dest_path: Path) -> int:
         started = time.time()
@@ -425,6 +428,10 @@ def make_video_client(settings, recorder=None) -> VideoClient:
     （AK/SK 签名、无需 API Key，域名取注册表 lumi_base_url），其余 = 传统
     VideoClient（渠道 API Key Bearer，域名跟随 settings.base_url）。"""
     spec = getattr(settings, "effective_spec", None) or get_protocol(settings.protocol) or {}
+    if "definition" in spec:
+        return MappedVideoClient(settings.base_url, settings.api_key, timeout=settings.request_timeout,
+            recorder=recorder, protocol=settings.protocol, spec=spec,
+            access_key=settings.ark_access_key, secret_key=settings.ark_secret_key)
     if spec.get("video_client_style") == "lumi":
         return LumiVideoClient(
             base_url=spec.get("lumi_base_url") or settings.base_url,
@@ -436,3 +443,52 @@ def make_video_client(settings, recorder=None) -> VideoClient:
     return VideoClient(base_url=settings.base_url, api_key=settings.api_key,
                        timeout=settings.request_timeout, recorder=recorder,
                        protocol=settings.protocol, spec=spec)
+
+
+class MappedVideoClient(VideoClient):
+    """冒烟复用同一声明式引擎，保持现有报告与等待接口。"""
+    def __init__(self, *args, access_key="", secret_key="", **kwargs):
+        from ..protocol_generation import ChannelProfile
+        super().__init__(*args, **kwargs)
+        self.profile = ChannelProfile(self.protocol, kwargs["spec"])
+        self.access_key, self.secret_key = access_key, secret_key
+        if self.profile.spec["definition"]["auth"]["plugin"] != "bearer":
+            self.session.headers.pop("Authorization", None)
+            if self.profile.spec["definition"]["auth"]["plugin"] == "header":
+                from ..protocol_plugins import apply_auth
+                self.session.headers.update(apply_auth(self.profile.spec["definition"]["auth"], {"api_key": self.api_key}, "GET", self.base_url, b"", {}))
+
+    def build_payload(self, model, prompt, asset_id="", duration=5, resolution="720p", ratio="16:9", image_url="", image_role="reference_image"):
+        return self.profile.payload(model, prompt, {"duration": duration, "resolution": resolution, "ratio": ratio},
+                                    asset_id=asset_id, image_url=image_url, image_role=image_role)
+
+    def _exchange(self, *, payload=None, task_id=None):
+        wire = self.profile.request(self.base_url, api_key=self.api_key, payload=payload, task_id=task_id,
+                                    access_key=self.access_key, secret_key=self.secret_key)
+        try:
+            response = self.request(wire["method"], "", wire=wire)
+        except AssetApiError as exc:
+            if task_id is None:
+                raise AssetApiError("提交结果未知，未自动重发；请核查渠道任务记录") from exc
+            raise
+        try:
+            raw = response.json()
+        except ValueError as exc:
+            message = "提交返回非 JSON，结果未知，未自动重发" if task_id is None else "查询返回非 JSON"
+            raise AssetApiError(message, status_code=response.status_code) from exc
+        result = self.profile.parse(raw, response.status_code, submit=task_id is None)
+        if result.state == "FAILED":
+            raise AssetApiError(result.error, status_code=response.status_code, response_body=raw)
+        return raw, result, self.extract_request_id(response, raw)
+
+    def submit_video_generation(self, model, prompt, asset_id="", duration=5, resolution="720p", ratio="16:9", image_url="", image_role="reference_image"):
+        body = self.build_payload(model, prompt, asset_id, duration, resolution, ratio, image_url, image_role)
+        raw, result, request_id = self._exchange(payload=body)
+        return {"id": result.task_id, "status": result.state, "raw": raw}, request_id
+
+    def get_video_generation_status(self, task_id):
+        raw, _, request_id = self._exchange(task_id=task_id)
+        return raw, request_id
+
+    def parse_task(self, data):
+        return self.profile.parse(data)

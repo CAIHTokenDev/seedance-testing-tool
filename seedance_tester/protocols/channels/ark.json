@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "ark",
+  "base_path_policy": "strip_known_version",
+  "label": "火山方舟（视频直出）",
+  "asset_family": "direct",
+  "video_style": "ark_native",
+  "video_submit_endpoint": "/api/v3/contents/generations/tasks",
+  "video_status_endpoint": "/api/v3/contents/generations/tasks/{task_id}",
+  "base_url": "https://ark.cn-beijing.volces.com",
+  "video_model": "doubao-seedance-2-5-260628"
+}

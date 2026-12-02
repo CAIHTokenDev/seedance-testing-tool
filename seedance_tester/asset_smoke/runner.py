@@ -214,6 +214,7 @@ def run_smoke(args: argparse.Namespace) -> int:
     # 补在 effective_spec 之后——family 可能来自 protocol_profile 覆盖，注册表
     # 名字本身不足以判定。显式给过（含 off）就不补。
     if (settings.effective_spec.get("asset_family") == "direct"
+            and settings.effective_spec.get("definition", {}).get("video", {}).get("supports_image", "definition" not in settings.effective_spec)
             and not settings.reference_image_url
             and not getattr(settings, "_reference_image_explicit", False)):
         settings.reference_image_url = DEFAULT_REFERENCE_IMAGE
@@ -229,6 +230,10 @@ def run_smoke(args: argparse.Namespace) -> int:
         errors.append("reference_image_url 仅直出族支持")
     if family == "direct" and settings.face_image_url:
         errors.append("直出族请使用 reference_image_url，face_image_url 不适用")
+    if family == "direct" and spec.get("definition", {}).get("video", {}).get("requires_reference") and not settings.reference_image_url:
+        errors.append("该协议要求参考素材，不能关闭 reference_image_url")
+    if family == "mapped" and settings.face_image_url:
+        errors.append("声明式素材链路请使用主测试素材，暂不支持额外人脸段")
     if spec.get("video_client_style") == "lumi" and not (settings.ark_access_key and settings.ark_secret_key):
         errors.append("该协议需要成对填写火山 Access Key / Secret Key（或设置 ARK_ACCESS_KEY / ARK_SECRET_KEY）")
     for field, value in (("face_image_url", settings.face_image_url),
@@ -270,7 +275,15 @@ def run_smoke(args: argparse.Namespace) -> int:
     # API Key：AK/SK 齐备时跳过密钥门控（平台侧任务仍会带渠道 Key，不受影响）。
     _aksk_only = (settings.effective_spec.get("video_client_style") == "lumi"
                   and settings.ark_access_key and settings.ark_secret_key)
-    if not _aksk_only and not settings.has_valid_key():
+    from ..protocol_plugins import auth_catalog
+    auth = spec.get("definition", {}).get("auth")
+    required = auth_catalog()[auth["plugin"]]["required_credentials"] if auth else []
+    missing = [key for key, value in (("api_key", settings.api_key), ("access_key", settings.ark_access_key),
+               ("secret_key", settings.ark_secret_key)) if key in required and not value]
+    if missing:
+        print("❌ 缺少协议鉴权凭据：" + ", ".join(missing), file=sys.stderr)
+        return EXIT_CONFIG
+    if not auth and not _aksk_only and not settings.has_valid_key():
         print("❌ 未检测到有效的 API Key", file=sys.stderr)
         print("   请在 configs/asset-smoke/asset-smoke.yaml 配置 api_key，"
               "或设置环境变量 SEEDANCE_API_KEY，或传 --api-key。", file=sys.stderr)
@@ -298,6 +311,9 @@ def run_smoke(args: argparse.Namespace) -> int:
         import json
         templates = {"direct": STEPS_DIRECT, "handle_rest": STEPS_LITE,
                      "multipart_file": STEPS_MULTIPART, "ark_action": STEPS}
+        if family == "mapped":
+            from .mapped import step_plan
+            templates["mapped"] = step_plan(spec)
         print(json.dumps({
             "protocol": settings.protocol, "base_url": settings.base_url,
             "model": settings.video_model, "resolution": settings.video_resolution,
@@ -310,6 +326,7 @@ def run_smoke(args: argparse.Namespace) -> int:
             "profile": {k: v for k, v in spec.items() if k in PROFILE_FIELDS},
             "steps": [{"step": n, "case_id": meta[0], "note": meta[2],
                        "planned": not AssetCapabilities.from_spec(spec).skip_reason(meta[0]) and not (getattr(args, "skip_video", False) and meta[1] == "video")
+                       and not (family == "direct" and meta[0] in ("submit-video", "download-video") and spec.get("definition", {}).get("video", {}).get("requires_reference"))
                        and not ("face" in meta[0] and not settings.face_image_url)
                        and not ("face" in meta[0] and getattr(args, "skip_video", False))
                        and not (meta[0] == "reference-image-render" and not settings.reference_image_url)}
@@ -320,6 +337,9 @@ def run_smoke(args: argparse.Namespace) -> int:
     # 步骤模板按素材协议族分流（effective_spec 的 asset_family 维度：注册表 ∪
     # 档案覆盖）：Ark Action 族走完整 12 步，句柄族（仅上传+查询、无删除端点）
     # 走 lite 4 步，直出族（无素材面）走直出 lite 2 步。
+    if family == "mapped":
+        from .mapped import run_mapped
+        return run_mapped(args, settings)
     if settings.effective_spec.get("asset_family") == "direct":
         return _run_smoke_direct(args, settings)
 
@@ -1001,8 +1021,9 @@ def _run_smoke_direct(args: argparse.Namespace, settings: Settings) -> int:
         # 两步全跳=零实测，报告按 inconclusive 呈现；此前这里另有一段预标 SKIP
         # 的特判块，与 _gate 重复导致同一两步各记两条，已删——2026-11-26 j_3c406b。）
         sv = _new_direct_step(reporter, 1)
-        if _gate(sv, not args.skip_video,
-                 '按 --skip-video 跳过（直出模板无素材面，跳过即整跑无步骤）'):
+        requires_reference = settings.effective_spec.get("definition", {}).get("video", {}).get("requires_reference", False)
+        if _gate(sv, not args.skip_video and not requires_reference,
+                 '协议声明仅支持参考素材，纯文本步骤不适用' if requires_reference else '按 --skip-video 跳过（直出模板无素材面，跳过即整跑无步骤）'):
             submit_body = video_client.build_payload(
                 model=settings.video_model, prompt=settings.video_prompt,
                 duration=settings.video_duration,

@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "id": "ark-video",
+  "extends": "mapped-base",
+  "definition": {
+    "video": {
+      "supports_image": true,
+      "submit": {
+        "method": "POST",
+        "path": "/api/v3/contents/generations/tasks",
+        "body": {
+          "model": {
+            "$from": "model"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": {
+                "$from": "prompt"
+              }
+            },
+            {
+              "$when": "reference",
+              "value": {
+                "role": {
+                  "$from": "image_role"
+                },
+                "type": "image_url",
+                "image_url": {
+                  "url": {
+                    "$from": "reference"
+                  }
+                }
+              }
+            }
+          ],
+          "duration": {
+            "$from": "duration_s",
+            "type": "integer"
+          },
+          "resolution": {
+            "$from": "resolution",
+            "omit_if_empty": true
+          },
+          "ratio": {
+            "$from": "aspect_ratio"
+          }
+        },
+        "response": {
+          "task_id": "/id",
+          "error": "/error/message"
+        }
+      },
+      "poll": {
+        "method": "GET",
+        "path": "/api/v3/contents/generations/tasks/{task_id}",
+        "response": {
+          "task_id": "/id",
+          "status": "/status",
+          "state_map": {
+            "queued": "WAITING",
+            "running": "WAITING",
+            "succeeded": "SUCCESS",
+            "completed": "SUCCESS",
+            "failed": "FAILED",
+            "cancelled": "FAILED",
+            "expired": "FAILED",
+            "timeout": "FAILED"
+          },
+          "video_url": "/content/video_url",
+          "usage": "/usage",
+          "error": "/error/message"
+        }
+      }
+    }
+  }
+}

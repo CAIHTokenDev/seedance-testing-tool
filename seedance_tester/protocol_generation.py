@@ -133,10 +133,24 @@ class ChannelProfile:
     def endpoint(self, base: str, key: str, task_id: str = "") -> str:
         root = profile_base(base or self.spec.get("base_url", ""), self.spec)
         path = self.spec[key].format(task_id=quote(task_id, safe=""))
-        return join_endpoint(root, path)
+        operation = self.spec.get("definition", {}).get("video", {}).get("submit" if key == "video_submit_endpoint" else "poll", {})
+        return join_endpoint(root, path, mode=operation.get("path_mode", "append"))
 
     def payload(self, model: str, prompt: str, params: dict, **image) -> dict:
         # 模型默认值只补空值；绝不按档案默认分辨率覆盖测试用例。
+        if "definition" in self.spec:
+            from .protocol_mapping import RenderedBody, context_for, render
+            video = self.spec["definition"]["video"]
+            asset_id = image.get("asset_id", "")
+            image_url = image.get("image_url", "")
+            reference = video.get("reference_template", "asset://{asset_id}").replace("{asset_id}", str(asset_id)) if asset_id else image_url
+            if reference and not video.get("supports_image", False):
+                raise ValueError("协议定义未声明图片/素材引用能力")
+            if not reference and video.get("requires_reference"):
+                raise ValueError("协议定义要求素材引用")
+            context = context_for(model or self.spec.get("video_model", ""), prompt, params,
+                                  **image, reference=reference)
+            return RenderedBody(render(video["submit"].get("body", {}), context), context)
         return build_payload(self.spec["video_style"], model or self.spec.get("video_model", ""), prompt, params, **image)
 
     def headers(self, api_key: str | None, extra: dict | None = None, *, submit=False) -> dict:
@@ -148,7 +162,10 @@ class ChannelProfile:
             headers.setdefault("Idempotency-Key", uuid.uuid4().hex)
         return headers
 
-    def parse(self, raw: dict, status_code: int = 200) -> VideoTask:
+    def parse(self, raw: dict, status_code: int = 200, *, submit=False) -> VideoTask:
+        if "definition" in self.spec:
+            from .protocol_mapping import mapped_task
+            return VideoTask(**mapped_task(self.spec["definition"], raw, status_code, submit=submit))
         return parse_task(self.spec["video_style"], raw, status_code=status_code)
 
     def request(self, base: str, *, api_key: str = "", headers: dict | None = None,
@@ -156,6 +173,17 @@ class ChannelProfile:
                 access_key: str = "", secret_key: str = "") -> dict:
         """返回实际发出的 URL/headers/json 或 data；签名覆盖发送的同一份字节。"""
         submit = task_id is None
+        if "definition" in self.spec:
+            from .protocol_mapping import build_request, MISSING
+            definition = self.spec["definition"]
+            context = getattr(payload, "context", {}) if submit else {"task_id": task_id}
+            wire = build_request(definition["video"]["submit" if submit else "poll"],
+                profile_base(base or self.spec.get("base_url", ""), self.spec), context,
+                definition["auth"], {"api_key": api_key, "access_key": access_key, "secret_key": secret_key}, headers,
+                body_override=payload if submit and "body" in definition["video"]["submit"] else MISSING)
+            if submit and self.spec.get("requires_idempotency_key"):
+                wire["headers"].setdefault("Idempotency-Key", uuid.uuid4().hex)
+            return wire
         if self.spec.get("video_client_style") != "lumi":
             key = "video_submit_endpoint" if submit else "video_status_endpoint"
             result = {"url": self.endpoint(base, key, task_id or ""),

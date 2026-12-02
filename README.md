@@ -416,3 +416,7 @@ _test/                    # 离线回归测试（本地 mock 网关，可随时�
 - **基线公信力**：`--save-baseline` 一次 full 固化轮（10 次生成）即固化，无分数门槛——固化的是渠道该轮实测均值，自己核对 `result.json` 和视频/抽帧确认这轮可信，再采用固化值；固化值写入统一文件 `baselines/baselines.yaml`（键 渠道/模型/分辨率），由人工抄进 config 的 `baseline:` 后生效，机制详见第五节；该文件不含 key，可单独留存或共享给同事。
 - **时延边界**：时延受网络与排队影响，单日时延异常不单独定参水，需结合参数与指纹维度。
 - **安全**：API key 只经环境变量或本地 config（`configs/` 已整体 gitignore，仅两份 `*.example.yaml` 模板入库）使用，绝不写入源码、报告或 result.json。素材库冒烟的配置文件请放到 `configs/asset-smoke/`，不要与质检配置混放。
+
+### 通过独立配置接入新协议
+
+渠道已迁入 `seedance_tester/protocols/channels/*.json`，支持模板继承、声明式请求/响应映射和素材流程组合。新增同族或可映射渠道只需增加配置和报文样本；特殊鉴权通过独立插件扩展。完整格式和离线检查命令见 [协议配置接入说明](seedance_tester/protocols/README.md)。

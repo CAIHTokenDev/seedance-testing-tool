@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "nested-assets",
+  "label": "示例：映射素材链路（离线）",
+  "extends": "nested-video",
+  "base_url": "https://example.invalid:8443/tenant/v1",
+  "requires_base_url": true,
+  "video_model": "example-video",
+  "definition": {
+    "assets": {
+      "upload": {
+        "method": "POST",
+        "path": "/media",
+        "body": {
+          "source": {
+            "url": {
+              "$from": "image_url"
+            }
+          },
+          "title": {
+            "$from": "name"
+          }
+        },
+        "response": {
+          "asset_id": "/payload/media/key"
+        }
+      },
+      "query": {
+        "method": "GET",
+        "path": "/media/{asset_id}",
+        "response": {
+          "asset_id": "/payload/media/key",
+          "status": "/payload/media/phase",
+          "state_map": {
+            "indexing": "WAITING",
+            "ready": "SUCCESS",
+            "blocked": "FAILED"
+          }
+        }
+      },
+      "workflow": [
+        "upload",
+        "wait_ready",
+        "render",
+        "download"
+      ]
+    },
+    "video": {
+      "requires_reference": true,
+      "reference_template": "media:{asset_id}"
+    }
+  }
+}

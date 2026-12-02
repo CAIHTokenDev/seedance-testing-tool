@@ -55,7 +55,8 @@ class T2VRunner:
 
         submit_start = time.perf_counter()
         try:
-            resp = await self.client.post(
+            resp = await self.client.request(
+                submit_spec.method,
                 submit_spec.url,
                 **({"content": submit_spec.content} if submit_spec.content is not None else {"json": submit_spec.json_data}),
                 headers=submit_spec.headers,
@@ -115,7 +116,9 @@ class T2VRunner:
             try:
                 # 签名凭据有时效，每次查询重新签名；任务本身不会重新提交。
                 poll_spec = poll_request()
-                poll_resp = await self.client.get(poll_spec.url, headers=poll_spec.headers, timeout=30.0, follow_redirects=False)
+                poll_resp = await self.client.request(poll_spec.method, poll_spec.url, headers=poll_spec.headers,
+                    **({"content": poll_spec.content} if poll_spec.content is not None else {}),
+                    timeout=30.0, follow_redirects=False)
                 if poll_resp.status_code in RETRYABLE_POLL_STATUSES:
                     # 服务端瞬态异常，继续等待下一次重试
                     continue

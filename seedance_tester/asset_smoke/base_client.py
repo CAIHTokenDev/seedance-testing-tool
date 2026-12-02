@@ -161,12 +161,19 @@ class BaseClient:
         stream: bool = False,
         timeout: Optional[int] = None,
         headers: Optional[Dict[str, str]] = None,
+        wire: Optional[Dict[str, Any]] = None,
     ) -> requests.Response:
-        url = join_endpoint(self.base_url, path)
+        url = wire["url"] if wire else join_endpoint(self.base_url, path)
         body = data if (data is not None and method.upper() in ("POST", "PUT", "PATCH", "DELETE")) else None
+        if wire and isinstance(wire.get("data"), bytes):
+            body = json.loads(wire["data"]) if wire["data"] else None
+        elif wire:
+            body = wire.get("data")
         started = time.time()
         try:
-            if self.request_signer is not None:
+            if wire is not None:
+                resp = self.session.request(timeout=timeout or self.timeout, **wire)
+            elif self.request_signer is not None:
                 # 签名路径：params 就地编码进 URL、body 用签名同一份串以 data 发送
                 #（json= 的序列化口径与签名串不一致会导致验签必败）。签名头覆盖
                 # session 的 Bearer。

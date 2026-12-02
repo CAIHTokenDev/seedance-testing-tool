@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "ark-assets",
+  "base_path_policy": "strip_known_version",
+  "label": "火山官方素材库（AK/SK）",
+  "asset_family": "ark_action",
+  "asset_action_endpoint": "/",
+  "asset_list_style": "filter_wrapped",
+  "asset_base_url": "https://ark.cn-beijing.volcengineapi.com",
+  "asset_review_relaxed": true,
+  "video_style": "ark_native",
+  "video_client_style": "lumi",
+  "lumi_base_url": "https://visual.volcengineapi.com",
+  "video_submit_endpoint": "/",
+  "video_status_endpoint": "/",
+  "base_url": "https://ark.cn-beijing.volcengineapi.com",
+  "video_model": "Seedance-2.0-fast"
+}
