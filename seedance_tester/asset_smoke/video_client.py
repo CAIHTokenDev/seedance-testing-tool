@@ -26,9 +26,10 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urljoin, urlsplit
 
-import requests
+from ..protocol_urls import origin
+from ..protocol_transport import fetch_media, RETRYABLE_POLL_STATUSES
+from ..protocol_generation import build_payload, parse_task
 
 from .base_client import AssetApiError, BaseClient, describe_non_json_body
 from .protocols import PROTOCOL_NAMES, get_protocol
@@ -58,7 +59,7 @@ SANDAI_FAILED = ("failed", "canceled")
 #
 # 只作用于**查询**：创建任务非幂等，重试会产生重复任务并重复计费，供应商文档
 # 也明确写了"超时/5xx 后不要自动重发"——提交侧一律不重试。
-RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+RETRYABLE_STATUS = RETRYABLE_POLL_STATUSES
 # 退避上限：文档建议 10/20/40s 递增、上限 60s 并加抖动。
 RETRY_BACKOFF_CAP = 60
 
@@ -80,8 +81,8 @@ def upstream_task_id(task_data: Any) -> Optional[str]:
 
 
 def _origin(url: str) -> Tuple[str, str, int]:
-    p = urlsplit(url)
-    return p.scheme, (p.hostname or "").lower(), p.port or (443 if p.scheme == "https" else 80)
+    return origin(url)
+
 
 
 def _describe_error_body(data: Any, status_code: int) -> str:
@@ -135,72 +136,10 @@ class VideoClient(BaseClient):
                       duration: int = 5, resolution: str = "720p",
                       ratio: str = "16:9", image_url: str = "",
                       image_role: str = "reference_image") -> Dict[str, Any]:
-        """构造提交体；runner 用它把请求报文原样写进证据链。
+        return build_payload(self.video_style, model, prompt,
+                             {"duration": duration, "resolution": resolution, "ratio": ratio},
+                             asset_id=asset_id, image_url=image_url, image_role=image_role)
 
-        asset_id 为空 = 直出（纯文本 content，官方直连族 ark 的直出 lite 用）。
-        image_url 是**公网直链**形态的参考图（与 asset_id 互斥；给"文档只支持
-        外链引用、没有素材上传端点"的渠道用）。image_role 按渠道语义取
-        reference_image（默认）/ first_frame / last_frame。
-        """
-        if asset_id:
-            image_item = {
-                "role": "reference_image",
-                "type": "image_url",
-                "image_url": {"url": f"asset://{asset_id}"},
-            }
-        elif image_url:
-            # 公网直链：role 由调用方指定——普通参考图必须显式 reference_image
-            # （magi-2 文档原文：即使只传一张也要填），首帧语义则是 first_frame。
-            image_item = {
-                "role": image_role,
-                "type": "image_url",
-                "image_url": {"url": image_url},
-            }
-        else:
-            image_item = None
-        if self.video_style == "sandai_native":
-            # Sand 原生 /v2：parts[] 里 type 与内容字段同级，**没有 role**；
-            # 参考素材用 image.assetId（官方示例形态，十进制字符串），也接受
-            # image.url 的 asset:// 或公网直链。因此上面构造的 ark 风格
-            # image_item 在此不复用——少一处维度混用。
-            parts = [{"type": "text", "text": prompt}]
-            if asset_id:
-                parts.append({"type": "reference_image",
-                              "image": {"assetId": str(asset_id)}})
-            elif image_url:
-                parts.append({"type": "reference_image",
-                              "image": {"url": image_url}})
-            return {
-                "model": model,
-                "parts": parts,
-                "duration": duration,
-                "aspectRatio": ratio,
-                "resolution": resolution,
-            }
-        if self.video_style == "ark_native":
-            content = [{"type": "text", "text": prompt}]
-            if image_item is not None:
-                content.append(image_item)
-            return {
-                "model": model,
-                "content": content,
-                "duration": duration,
-                "resolution": resolution,
-                "ratio": ratio,
-            }
-        if image_item is None:
-            # gateway_shell 门面不存在纯文本直出形态：素材引用是冒烟的本体
-            raise ValueError("gateway_shell 协议不支持直出（无素材引用）提交")
-        return {
-            "model": model,
-            "prompt": prompt,
-            "metadata": {
-                "content": [image_item],
-                "duration": duration,
-                "resolution": resolution,
-                "ratio": ratio,
-            },
-        }
 
     def submit_video_generation(
         self,
@@ -329,108 +268,12 @@ class VideoClient(BaseClient):
             if callback:
                 callback(status, progress, round(time.time() - start, 1))
 
-            if self.video_style == "sandai_native":
-                # 原生 /v2：{status, output:{videoUrl, urlExpiresAt}, error}。
-                # 出片只在 output.videoUrl（没有 content.video_url 兼容位），
-                # 取消态是单 L 的 canceled——单独一支而不是复用 ark_native。
-                verdict = status.lower()
-                if verdict in SANDAI_SUCCESS:
-                    output = data.get("output") if isinstance(data, dict) else None
-                    video_url = (output or {}).get("videoUrl")
-                    if not video_url:
-                        # 官方文档明说：任务 succeeded 时 output 两个字段仍可能
-                        # 为 null（产物不可用）。这是终态失败，不是"等一会儿就有"。
-                        raise AssetApiError(
-                            message=f"视频任务状态为 {status}，但 output.videoUrl 为空（产物不可用）: {data}",
-                            request_id=req_id,
-                            action="GetVideoGenerationStatus",
-                            response_body=data,
-                        )
-                    return data, video_url, req_id
-                if verdict in SANDAI_FAILED:
-                    err = data.get("error") if isinstance(data, dict) else None
-                    if isinstance(err, dict):
-                        fail_reason = err.get("message") or err.get("code") or "未知错误"
-                    else:
-                        fail_reason = str(err or "未知错误")
-                    raise AssetApiError(
-                        message=f"视频任务生成失败 (status={verdict}): {fail_reason}",
-                        request_id=req_id,
-                        action="GetVideoGenerationStatus",
-                        response_body=data,
-                    )
-                time.sleep(interval)
-                continue
-
-            if self.video_style == "ark_native":
-                verdict = status.lower()
-                if verdict in ARK_SUCCESS:
-                    # 出片地址两处形态：官方族在 content.video_url（ztuo/xinlingxi、
-                    # /v2 的 metadata 里同款）；service-inference /v2 在顶层 outputs[]
-                    # 数组（限时签名直链），优先取它、回落 content。
-                    outputs = data.get("outputs")
-                    content = data.get("content") if isinstance(data, dict) else None
-                    video_url = None
-                    if isinstance(outputs, list):
-                        video_url = next((u for u in outputs
-                                          if isinstance(u, str) and u.startswith("http")), None)
-                    # video_url 兼容回退：content.video_url（官方系）→ 顶层
-                    # video_url（部分中转把出片直链挂在任务对象顶层）
-                    video_url = video_url or (content or {}).get("video_url") \
-                        or (content or {}).get("original_video_url") \
-                        or (data.get("video_url") if isinstance(data, dict) else None)
-                    # data[].url：SP AI/sky-video 一族把产物放在 data 数组里
-                    # （成功时 data[].url，要求尾帧时另有 data[].last_frame_url）。
-                    if not video_url and isinstance(data, dict):
-                        for item in (data.get("data") or []):
-                            if isinstance(item, dict):
-                                candidate = item.get("url") or item.get("video_url")
-                                if isinstance(candidate, str) and candidate.startswith("http"):
-                                    video_url = candidate
-                                    break
-                    if not video_url:
-                        raise AssetApiError(
-                            message=f"视频任务状态为 {status}，但未找到 outputs/content.video_url: {data}",
-                            request_id=req_id,
-                            action="GetVideoGenerationStatus",
-                        )
-                    return data, video_url, req_id
-                if verdict in ARK_FAILED:
-                    err = data.get("error") if isinstance(data, dict) else None
-                    if isinstance(err, dict):
-                        fail_reason = err.get("message") or err.get("code") or "未知错误"
-                    else:
-                        fail_reason = str(err or data.get("fail_reason") or "未知错误")
-                    raise AssetApiError(
-                        message=f"视频任务生成失败 (status={verdict}): {fail_reason}",
-                        request_id=req_id,
-                        action="GetVideoGenerationStatus",
-                        response_body=data,
-                    )
-                time.sleep(interval)
-                continue
-
-            if status in SUCCESS_STATUSES:
-                video_url = data.get("result_url")
-                if not video_url and isinstance(data.get("data"), dict):
-                    video_url = (data["data"].get("content") or {}).get("video_url")
-                if not video_url:
-                    raise AssetApiError(
-                        message=f"视频任务状态为 {status}，但未找到 video_url: {data}",
-                        request_id=req_id,
-                        action="GetVideoGenerationStatus",
-                    )
-                return data, video_url, req_id
-
-            if status in FAILED_STATUSES:
-                fail_reason = data.get("fail_reason") or "未知错误"
-                raise AssetApiError(
-                    message=f"视频任务生成失败 (status={status}): {fail_reason}",
-                    request_id=req_id,
-                    action="GetVideoGenerationStatus",
-                    response_body=data,
-                )
-
+            result = parse_task(self.video_style, data)
+            if result.state == "SUCCESS":
+                return data, result.video_url, req_id
+            if result.state == "FAILED":
+                raise AssetApiError(message=result.error, request_id=req_id,
+                                    action="GetVideoGenerationStatus", response_body=data)
             time.sleep(interval)
 
         raise AssetApiError(
@@ -440,78 +283,21 @@ class VideoClient(BaseClient):
         )
 
     def download_video(self, video_url: str, dest_path: Path) -> int:
-        """流式下载到本地，返回字节数。
-
-        媒体通常落在跨域签名 CDN（火山 TOS）。**绝不能把渠道 Bearer 发给 CDN**：
-        源项目直接用带认证的 session 下载，等于把 key 泄露给第三方域名。这里照
-        ``seedance_tester.client.BaseClient.download`` 的策略处理——同源才带认证，
-        跨域一律用 ``trust_env=False`` 的匿名会话；同源签名媒体若因多余认证头被拒
-        （401/403），再匿名重试一次。
-        """
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        api_origin = _origin(self.base_url)
         started = time.time()
-
-        anonymous = requests.Session()
-        anonymous.trust_env = False
-        anonymous_only = False
-        try:
-            current = video_url
-            for _ in range(6):
-                same_origin = _origin(current) == api_origin
-                anonymous_only = anonymous_only or not same_origin
-                session = anonymous if anonymous_only else self.session
-                r = session.get(current, timeout=120, stream=True, allow_redirects=False)
-                if session is self.session and r.status_code in (401, 403):
-                    r.close()
-                    anonymous_only = True
-                    r = anonymous.get(current, timeout=120, stream=True, allow_redirects=False)
-                if r.status_code in (301, 302, 303, 307, 308):
-                    location = r.headers.get("Location", "")
-                    r.close()
-                    if not location:
-                        break
-                    current = urljoin(current, location)
-                    continue
-                try:
-                    r.raise_for_status()
-                    total = 0
-                    with open(dest_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=1024 * 128):
-                            if chunk:
-                                f.write(chunk)
-                                total += len(chunk)
-                    self.recorder.record({
-                        "method": "GET",
-                        "url": current,
-                        "request_body": "",
-                        "http_status": r.status_code,
-                        "response_body": f"<binary media {total} bytes>",
-                        "request_id": r.headers.get("X-Oneapi-Request-Id", ""),
-                        "upstream_request_id": r.headers.get("X-Upstream-Request-Id", ""),
-                        "latency_ms": round((time.time() - started) * 1000, 1),
-                        "error": "",
-                    })
-                    return total
-                finally:
-                    r.close()
+        def record(url, response, count):
             self.recorder.record({
-                "method": "GET",
-                "url": current,
-                "request_body": "",
-                "http_status": None,
-                "response_body": "",
-                "request_id": "",
-                "upstream_request_id": "",
-                "latency_ms": round((time.time() - started) * 1000, 1),
-                "error": "重定向无效或次数超限",
+                "method": "GET", "url": url, "request_body": "",
+                "http_status": response.status_code, "response_body": f"<binary media {count} bytes>",
+                "request_id": response.headers.get("X-Oneapi-Request-Id", ""),
+                "upstream_request_id": response.headers.get("X-Upstream-Request-Id", ""),
+                "latency_ms": round((time.time() - started) * 1000, 1), "error": "",
             })
-            raise AssetApiError(
-                message="视频下载重定向无效或次数超限",
-                action="DownloadVideo",
-            )
-        finally:
-            anonymous.close()
+        try:
+            return fetch_media(self.session, self.base_url, video_url, 120,
+                               dest=dest_path, on_download=record)
+        except ValueError as exc:
+            raise AssetApiError(message=str(exc), action="DownloadVideo") from exc
+
 
 
 # ---------------- 火山智能视觉对外通道（Lumi，cv/cn-north-1） ----------------
@@ -538,7 +324,7 @@ class LumiVideoClient(VideoClient):
                 from urllib.parse import urlsplit as _urlsplit
                 parts = _urlsplit(url)
                 return sign_request(
-                    method=method, host=parts.hostname or "",
+                    method=method, host=parts.netloc,
                     path=parts.path or "/", query_params=params, body=body_str,
                     access_key=_ak, secret_key=_sk,
                     region=LUMI_REGION, service=LUMI_SERVICE)

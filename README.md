@@ -166,7 +166,7 @@ python -X utf8 _test/test_asset_smoke.py
 | `sky-video`（昆仑万维 SP AI） | 直出（文档仅说明"素材 active 后可用 `asset://`"，无上传端点） | 方舟报文同族：`/openapi/v1/videos/generations`（`content[]`+`role`+`ratio`，创建回 **202**，出片在 **`data[].url`**）；提交**必须带 `Idempotency-Key` 头**（客户端自动生成 uuid）；终态含 **`timeout`**；文档默认 720p | `https://api-v6.skyproduction.cn`（海外 `.ai`） | `sky-video-2` |
 | `custom`（自定义协议档案） | 由 `protocol_profile` 档案提供 | 由 `protocol_profile` 档案提供 | 档案必填 | 档案必填 |
 
-素材库 Action 同族协议（gateway/ztuo/xinlingxi/tokenlio/ark-assets）的信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`seedance-max`/`doubao-seedance-max` 为 REST 句柄族，`ark`/`lumi` 直出不触素材面，`sandai`/`sandai-native` 为 multipart 文件直传族（同一素材面、两套视频报文族）。`custom` 的全部维度来自 `protocol_profile`（平台只读探测 `POST /api/v1/asset-smoke/probe` 可回填档案，CLI 也可 `--protocol-profile` 传内联 JSON）。**协议清单与维度声明的唯一权威是 `seedance_tester/asset_smoke/protocols.py` 的注册表**：新增同族协议只需在该表追加一个条目（端点路径、列表过滤形态、视频报文族、默认 base_url/模型），客户端代码零改动；平台侧协议名只做格式校验、前端协议框支持手输，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
+素材库 Action 同族协议（gateway/ztuo/xinlingxi/tokenlio/ark-assets）的信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`seedance-max`/`doubao-seedance-max` 为 REST 句柄族，`ark`/`lumi` 直出不触素材面，`sandai`/`sandai-native` 为 multipart 文件直传族（同一素材面、两套视频报文族）。`custom` 的全部维度来自 `protocol_profile`（平台只读探测 `POST /api/v1/asset-smoke/probe` 可回填档案，CLI 也可 `--protocol-profile` 传内联 JSON）。**协议清单与维度声明的唯一权威是 `seedance_tester/channel_profiles.py` 的注册表**：新增同族协议只需在该表追加一个条目（端点路径、列表过滤形态、视频报文族、默认 base_url/模型），客户端代码零改动；平台侧协议名只做格式校验、前端协议框支持手输，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（`base_url` 末尾的 `/v1`、`/api/v3`、`/api/v3/assets` 版本段会自动剥掉）。
 
 三个 Sand 相关条目是**不同的接入面**，别混：`sandai`=官方方舟兼容层（`/compatible/ark/...`）、`sandai-native`=官方原生 `/v2`（`parts[]`）、`magi-doubao`=第三方中转网关（`/v2/llm/doubao/...`，方舟报文）。前两者注册表带默认域名，后者必须用户填地址（`requires_base_url`）。
 
@@ -207,9 +207,35 @@ execution.log          # 全量执行日志
 
 > 媒体下载走跨域签名 CDN（火山 TOS）时**不会**携带渠道 Bearer——只有同源请求才带认证，跨域一律匿名会话，避免把 key 发给第三方域名。
 
+### 三个视频引擎共用渠道档案
+
+协议数据统一在 `seedance_tester/channel_profiles.py`；`asset_smoke/protocols.py` 保留旧导入兼容。共享的 URL、传输与报文适配位于 `protocol_urls.py`、`protocol_transport.py`、`protocol_generation.py`，素材能力和资源归属位于 `protocol_assets.py`。
+
+平台的质检/压测选择「渠道档案（与冒烟共用）」后，可使用同一份地址与报文定义。独立质检配置示例：
+
+```yaml
+models:
+  - channel: sand-native
+    base_url: https://api.sandai.cn
+    model: magi-2
+    api_key: ${SEEDANCE_API_KEY}
+    api:
+      type: channel
+      channel_profile: sandai-native
+      # protocol_profile: {base_path_policy: exact}  # 可选覆盖；平台创建时自动冻结有效档案
+```
+
+独立压测使用 `endpoint.protocol: channel`、`endpoint.channel_profile: sandai-native`，可选覆盖放在 `endpoint.protocol_profile`。Lumi 通道可通过环境变量 `ARK_ACCESS_KEY / ARK_SECRET_KEY` 提供凭据。需要素材引用的 gateway_shell 报文族在冒烟中执行，文本生成入口不自动改成其他协议。
+
+档案默认分辨率不会覆盖质检/压测的用例要求。质检的单用例 result.json 记录 `wire_request`（实际 URL 与请求体，不含鉴权头），供对照用例 request 与实测 meta。提交结果未知时不自动重发；查询支持暂时性错误重试。跨源媒体请求只保留通用下载头，重定向回原站也不恢复渠道凭据。
+
+Action 素材库可声明 `protocol_profile.asset_operations` 能力子集；不适用的步骤说明原因并记 SKIP，执行失败仍记 FAIL。删除临时资源前再查询核验 Id、随机名称与所属组，防止去重或级联删除影响主资源。
+
+共享契约回归（无渠道调用）：`python -X utf8 -m unittest _test.test_shared_protocols _test.test_protocol_config -v`。
+
 ### 冒烟协议目录与开跑预检
 
-平台与工具需要同步更新。平台从 `asset_smoke.py --list-protocols` 读取本地注册表，协议候选、默认地址/模型/分辨率、素材族与鉴权提示均由该目录提供。新增同族协议只需更新 `seedance_tester/asset_smoke/protocols.py`，无需再手工同步 Web 下拉列表。创建任务时合并并冻结实际协议档案，历史断点沿用冻结参数。
+平台与工具需要同步更新。平台从 `asset_smoke.py --list-protocols` 读取本地注册表，协议候选、默认地址/模型/分辨率、素材族与鉴权提示均由该目录提供。新增同族协议只需更新 `seedance_tester/channel_profiles.py`，无需再手工同步 Web 下拉列表。创建任务时合并并冻结实际协议档案，历史断点沿用冻结参数。
 
 - 平台单选冒烟时，选择协议会补齐空值或上次自动填写的地址/模型；手填目标保留。租户网关地址仍须填写。
 - 表单按素材族显示有效选项，切换协议会清理互斥项。未知协议、直出配跳过视频、无效独立域名、缺失 AK/SK 等在开跑前拒绝。

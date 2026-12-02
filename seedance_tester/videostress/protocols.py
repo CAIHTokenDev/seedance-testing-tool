@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 import json
 from typing import Any
 from urllib.parse import urlparse
+from ..protocol_urls import legacy_base, same_origin
+from ..protocol_transport import media_headers
 
 
 @dataclass
@@ -24,6 +26,7 @@ class SubmitRequestSpec:
     url: str
     headers: dict[str, str]
     json_data: dict[str, Any]
+    content: bytes | None = None  # 签名通道必须发送签名覆盖的同一份字节
 
 
 @dataclass
@@ -47,46 +50,23 @@ class PollResult:
 
 
 def _normalize_ark_base(base_url: str) -> str:
-    """规范化火山方舟 API 基础路径
-    - 若以 /api/v3 结尾：原样保留
-    - 若以 /v1 结尾：替换为 /api/v3
-    - 其余情况：末尾自动补全 /api/v3
-    """
-    clean = base_url.rstrip("/")
-    if clean.endswith("/api/v3"):
-        return clean
-    if clean.endswith("/v1"):
-        return clean[:-3] + "/api/v3"
-    return f"{clean}/api/v3"
+    return legacy_base(base_url, 'ark')
+
 
 
 def _normalize_minimax_base(base_url: str) -> str:
-    """规范化 MiniMax 基础路径：自动剔除尾部的 /v1 或 /v2 防止路径重叠"""
-    clean = base_url.rstrip("/")
-    if clean.endswith("/v2"):
-        return clean[:-3]
-    if clean.endswith("/v1"):
-        return clean[:-3]
-    return clean
+    return legacy_base(base_url, 'minimax')
+
 
 
 def _normalize_qianfan_base(base_url: str) -> str:
-    """规范化千帆基础路径：剔除尾部 /v1（平台侧会自动补 /v1，千帆官方地址无版本段）"""
-    clean = base_url.rstrip("/")
-    if clean.endswith("/v1"):
-        return clean[:-3]
-    return clean
+    return legacy_base(base_url, 'qianfan')
+
 
 
 def _normalize_wan_base(base_url: str) -> str:
-    """规范化万相基础路径：剔除尾部 /api/v1、/v1 或 /v2（版本段固化在协议默认路径里，
-    base 统一填裸域名 https://model.service-inference.ai；/api/v1 先于 /v1 判断，
-    否则会被截成 /api）"""
-    clean = (base_url or "https://model.service-inference.ai").rstrip("/")
-    for seg in ("/api/v1", "/v1", "/v2"):
-        if clean.endswith(seg):
-            return clean[: -len(seg)]
-    return clean
+    return legacy_base(base_url or "https://model.service-inference.ai", 'wan')
+
 
 
 def _build_ark_param_suffix(params: dict[str, Any]) -> str:
@@ -165,24 +145,13 @@ def _extract_video_url(data: Any, depth: int = 0) -> str | None:
 
 
 def is_cross_origin(url_a: str, url_b: str) -> bool:
-    """对比两组 URL 判断是否跨域 (Scheme + Hostname + Port)"""
-    try:
-        p_a = urlparse(url_a)
-        p_b = urlparse(url_b)
-        return (p_a.scheme, p_a.hostname, p_a.port) != (p_b.scheme, p_b.hostname, p_b.port)
-    except Exception:
-        return False
+    return not same_origin(url_a, url_b)
+
 
 
 def clean_download_headers(base_url: str, download_url: str, base_headers: dict[str, str]) -> dict[str, str]:
-    """跨域下载安全策略：若下载 URL 与 API 服务端非同源（如属于 OSS/TOS/S3 CDN），
-    则主动剥离 Authorization Header，防止 Token 泄露以及对象存储预签名鉴权报 403 阻断。
-    """
-    headers = dict(base_headers)
-    if is_cross_origin(base_url, download_url):
-        headers.pop("Authorization", None)
-        headers.pop("authorization", None)
-    return headers
+    return media_headers(base_url, download_url, base_headers)
+
 
 
 class BaseT2VProtocol(ABC):
@@ -1281,8 +1250,54 @@ PROTOCOL_REGISTRY: dict[str, type[BaseT2VProtocol]] = {
 }
 
 
-def get_t2v_protocol(name: str) -> BaseT2VProtocol:
+class ChannelT2VProtocol(BaseT2VProtocol):
+    """复用渠道档案；只适配报文，不降低压测参数。"""
+    name = "channel"
+
+    def __init__(self, name, profile=None, access_key="", secret_key=""):
+        from ..protocol_generation import ChannelProfile
+        self.profile = ChannelProfile.resolve(name, profile)
+        self.access_key, self.secret_key = access_key, secret_key
+
+    def build_submit_request(self, base_url, model, prompt, extra, api_key, headers, submit_path=None):
+        if submit_path:
+            raise ValueError("渠道档案端点请在 protocol_profile 中配置")
+        payload = self.profile.payload(model, prompt, extra)
+        wire = self.profile.request(base_url, api_key=api_key, headers=headers, payload=payload,
+                                    access_key=self.access_key, secret_key=self.secret_key)
+        actual_body = json.loads(wire["data"]) if "data" in wire else payload
+        return SubmitRequestSpec(wire["url"], wire["headers"], actual_body, wire.get("data"))
+
+    def parse_submit_response(self, response_json, status_code):
+        result = self.profile.parse(response_json, status_code)
+        if result.state == "FAILED" or not result.task_id:
+            return None, result.error or "提交未返回任务号"
+        return result.task_id, None
+
+    def build_poll_request(self, base_url, job_id, api_key, headers, query_path=None):
+        if query_path:
+            raise ValueError("渠道档案端点请在 protocol_profile 中配置")
+        wire = self.profile.request(base_url, api_key=api_key, headers=headers, task_id=job_id,
+                                    access_key=self.access_key, secret_key=self.secret_key)
+        return PollRequestSpec(wire["url"], wire["headers"])
+
+    def parse_poll_response(self, response_json, status_code):
+        result = self.profile.parse(response_json, status_code)
+        node = response_json.get("task") or response_json.get("data") or response_json
+        if not isinstance(node, dict):
+            node = response_json
+        return PollResult(state=result.state, job_id=result.task_id, video_url=result.video_url,
+                          usage=result.usage, error_message=result.error or None, raw_data=response_json,
+                          inference_time_s=node.get("inference_time_s"), peak_memory_mb=node.get("peak_memory_mb"))
+
+
+def get_t2v_protocol(name: str, channel_profile: str = "", protocol_profile=None,
+                     access_key="", secret_key="") -> BaseT2VProtocol:
     """按名称获取协议适配器实例"""
     clean_name = (name or "standard_t2v").lower().strip()
-    cls = PROTOCOL_REGISTRY.get(clean_name, StandardT2VProtocol)
+    if clean_name == "channel":
+        return ChannelT2VProtocol(channel_profile, protocol_profile, access_key, secret_key)
+    cls = PROTOCOL_REGISTRY.get(clean_name)
+    if cls is None:
+        raise ValueError(f"未注册的压测协议：{clean_name}")
     return cls()

@@ -73,6 +73,10 @@ def target_from_json(raw: str) -> Target:
 
     api = ApiConf(
         type=api_type,
+        channel_profile=str(api_d.get("channel_profile", "") or ""),
+        protocol_profile=api_d.get("protocol_profile", {}),
+        ark_access_key=api_d.get("ark_access_key", ""),
+        ark_secret_key=api_d.get("ark_secret_key", ""),
         submit_path=str(api_d.get("submit_path", "") or ""),
         query_path=str(api_d.get("query_path", "") or ""),
         timeout_s=int(api_d.get("timeout_s", 60)),
@@ -334,6 +338,8 @@ def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
     except Exception as e:  # noqa: BLE001 — 子进程要把任何异常转成结构化结果，不能裸崩
         out["error"] = f"{type(e).__name__}: {e}"
         log(f"异常: {e}")
+    if getattr(client, "last_request", None) is not None:
+        out["wire_request"] = client.last_request  # 实际 URL/请求体；不含鉴权头或密钥。
     return out
 
 

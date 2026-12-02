@@ -36,6 +36,10 @@ class EndpointConfig:
     expected_fps: float = 24.0      # 计费核对参考帧率 (默认 24fps)
     api_key: str | None = None      # 鉴权 Token (Bearer)
     headers: dict[str, str] = field(default_factory=dict)  # 自定义 HTTP Headers
+    channel_profile: str = ""
+    protocol_profile: dict[str, Any] = field(default_factory=dict)
+    ark_access_key: str = field(default="", repr=False)
+    ark_secret_key: str = field(default="", repr=False)
 
 
 @dataclass
@@ -190,6 +194,10 @@ def parse_config(data: dict[str, Any], config_file_path: Path | None = None) -> 
         expected_fps=float(ep_data.get("expected_fps", 24.0)),
         api_key=ep_data.get("api_key"),
         headers=ep_data.get("headers", {}) or {},
+        channel_profile=ep_data.get("channel_profile", ""),
+        protocol_profile=ep_data.get("protocol_profile", {}),
+        ark_access_key=ep_data.get("ark_access_key", ""),
+        ark_secret_key=ep_data.get("ark_secret_key", ""),
     )
 
     # 3. 解析 Dataset

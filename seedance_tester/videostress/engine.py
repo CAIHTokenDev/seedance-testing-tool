@@ -45,7 +45,7 @@ class BenchmarkEngine:
     async def run(self) -> BenchmarkSummary:
         """执行完整压测流程（预热阶段 -> 正式压测阶段）"""
         limits = httpx.Limits(max_keepalive_connections=50, max_connections=200)
-        transport = httpx.AsyncHTTPTransport(retries=1)
+        transport = httpx.AsyncHTTPTransport(retries=0)
 
         async with httpx.AsyncClient(limits=limits, transport=transport, timeout=self.config.endpoint.timeout) as client:
             # 1. 预热阶段 (Warmup)

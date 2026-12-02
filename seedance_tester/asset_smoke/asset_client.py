@@ -36,7 +36,7 @@ class AssetClient(BaseClient):
                         _ak=ark_access_key, _sk=ark_secret_key):
                 parts = urlsplit(url)
                 return sign_request(
-                    method=method, host=parts.hostname or "",
+                    method=method, host=parts.netloc,
                     path=parts.path or "/", query_params=params, body=body_str,
                     access_key=_ak, secret_key=_sk)
 

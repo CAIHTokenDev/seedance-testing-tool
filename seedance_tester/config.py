@@ -85,7 +85,7 @@ def _expand_env(value: Any) -> Any:
 # 的入口校验都必须引用本常量——曾经两处各自硬编码，新增 qianfan 时漏改 single.py
 # 导致平台传 qianfan 被入口拒收（2026-10-13）。
 VALID_API_TYPES = ("ark", "ark-lytokens", "openai_video", "minimax", "qianfan",
-                   "wan", "wan-dashscope", "seedance-max", "doubao-seedance-max", "mock")
+                   "wan", "wan-dashscope", "seedance-max", "doubao-seedance-max", "channel", "mock")
 
 
 @dataclass
@@ -96,6 +96,10 @@ class ApiConf:
     timeout_s: int = 60
     poll_interval_s: int = 5
     max_wait_s: int = 900
+    channel_profile: str = ""
+    protocol_profile: Dict[str, Any] = field(default_factory=dict)
+    ark_access_key: str = field(default="", repr=False)
+    ark_secret_key: str = field(default="", repr=False)
 
 
 @dataclass
@@ -220,6 +224,10 @@ def _parse_api(d: Dict[str, Any]) -> ApiConf:
         )
     return ApiConf(
         type=t,
+        channel_profile=str(d.get("channel_profile", "") or ""),
+        protocol_profile=d.get("protocol_profile", {}),
+        ark_access_key=d.get("ark_access_key", ""),
+        ark_secret_key=d.get("ark_secret_key", ""),
         submit_path=str(d.get("submit_path", "") or ""),
         query_path=str(d.get("query_path", "") or ""),
         timeout_s=int(d.get("timeout_s", 60)),

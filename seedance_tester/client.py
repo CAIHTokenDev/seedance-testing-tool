@@ -24,11 +24,12 @@ usage 为从任务状态回应提取的 token 用量（billing.audit 的输入�
 from __future__ import annotations
 
 import time
-from urllib.parse import urljoin, urlsplit
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import requests
+from .protocol_urls import origin, legacy_base, join_endpoint
+from .protocol_transport import ChannelSession, fetch_media, RETRYABLE_POLL_STATUSES
 
 from .config import VALID_API_TYPES, Target
 
@@ -154,70 +155,36 @@ def _json_or_raise(response, stage: str, what: str) -> Any:
 
 
 def _origin(url: str):
-    p = urlsplit(url)
-    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
-        raise ApiError("媒体 URL 无效", category="artifact_error", stage="download")
-    return p.scheme, p.hostname.lower(), p.port or (443 if p.scheme == "https" else 80)
+    try:
+        return origin(url)
+    except ValueError as exc:
+        raise ApiError("媒体 URL 无效", category="artifact_error", stage="download") from exc
+
 
 
 def _ark_base(base_url: str) -> str:
-    """规整出 Ark 任务路径前缀（…/api/v3）。
+    return legacy_base(base_url or '', 'ark')
 
-    - 已含 /api/v3（Ark 官方直连写法 https://ark.cn-beijing.volces.com/api/v3）→ 原样
-      返回，不能追加，否则提交 URL 叠成 /api/v3/api/v3/contents/generations/tasks 而 404；
-    - …/v1（New API 网关习惯）→ 换成 …/api/v3；
-    - 其余（裸域名）→ 补 /api/v3。
-    """
-    b = base_url.rstrip("/")
-    if b.endswith("/api/v3"):
-        return b
-    if b.endswith("/v1"):
-        return b[: -len("/v1")] + "/api/v3"
-    return b + "/api/v3"
 
 
 def _minimax_base(base_url: str) -> str:
-    """规整出 MiniMax 基础路径（去掉末尾 /v2 或 /v1，避免拼接 /v2/video_generation 造成路径叠合）。"""
-    b = (base_url or "https://api.minimax.cn").rstrip("/")
-    if b.endswith("/v2"):
-        return b[: -len("/v2")]
-    if b.endswith("/v1"):
-        return b[: -len("/v1")]
-    return b
+    return legacy_base(base_url or 'https://api.minimax.cn', 'minimax')
+
 
 
 def _qianfan_base(base_url: str) -> str:
-    """规整出千帆 Fire 系列基础路径（去掉末尾 /v1，避免拼出 /v1/beta/... 叠加）。
+    return legacy_base(base_url or 'https://qianfan.baidubce.com', 'qianfan')
 
-    千帆官方地址（https://qianfan.baidubce.com）没有版本段；平台侧会把裸 base
-    统一补 /v1（与文本门类口径一致），这里剥掉以保证 {base}/beta/video/... 正确。
-    """
-    b = (base_url or "https://qianfan.baidubce.com").rstrip("/")
-    if b.endswith("/v1"):
-        return b[: -len("/v1")]
-    return b
 
 
 def _wan_base(base_url: str) -> str:
-    """规整出万相基础路径（去掉末尾 /api/v1、/v1 或 /v2，避免与固定路径叠加）。
+    return legacy_base(base_url or 'https://model.service-inference.ai', 'wan')
 
-    万相两接口（统一格式 /v1/video/generate、百炼官方 /api/v1/...）的版本段固化在
-    各自默认路径里，base 统一填裸域名 https://model.service-inference.ai；
-    用户误带版本段时先剥掉（/api/v1 必须先于 /v1 判断，否则会被截成 /api）。
-    """
-    b = (base_url or "https://model.service-inference.ai").rstrip("/")
-    for seg in ("/api/v1", "/v1", "/v2"):
-        if b.endswith(seg):
-            return b[: -len(seg)]
-    return b
 
 
 def _join(base: str, path: str) -> str:
-    if path.startswith("http://") or path.startswith("https://"):
-        return path
-    if not path.startswith("/"):
-        path = "/" + path
-    return base.rstrip("/") + path
+    return join_endpoint(base, path)
+
 
 
 _TOKEN_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -291,7 +258,7 @@ class BaseClient:
 
     def __init__(self, target: Target):
         self.t = target
-        self.session = requests.Session()
+        self.session = ChannelSession()
         if target.api_key:
             self.session.headers.update({"Authorization": f"Bearer {target.api_key}"})
         self.session.headers.update({"Content-Type": "application/json"})
@@ -340,40 +307,11 @@ class BaseClient:
 
     # --- 公共 ---
     def download(self, url: str) -> bytes:
-        # 视频可能位于跨域签名 CDN；绝不先把渠道 Bearer 发给 CDN 再尝试匿名。
-        api_origin = _origin(self.t.base_url)
-        anonymous = requests.Session()
-        anonymous.trust_env = False
-        anonymous_only = False
         try:
-            for _ in range(6):
-                same_origin = _origin(url) == api_origin
-                anonymous_only = anonymous_only or not same_origin
-                session = self.session if not anonymous_only else anonymous
-                r = session.get(url, timeout=self.t.api.timeout_s, stream=True,
-                                allow_redirects=False)
-                if session is self.session and r.status_code in (401, 403):
-                    # 同源签名媒体可能拒绝多余认证头；只回退匿名一次，之后不再带 key。
-                    r.close()
-                    anonymous_only = True
-                    r = anonymous.get(url, timeout=self.t.api.timeout_s, stream=True,
-                                      allow_redirects=False)
-                if r.status_code in (301, 302, 303, 307, 308):
-                    location = r.headers.get("Location", "")
-                    r.close()
-                    if not location:
-                        break
-                    url = urljoin(url, location)
-                    continue
-                try:
-                    r.raise_for_status()
-                    return r.content
-                finally:
-                    r.close()
-            raise ApiError("媒体下载重定向无效或次数超限", category="artifact_error",
-                           stage="download")
-        finally:
-            anonymous.close()
+            return fetch_media(self.session, self.t.base_url, url, self.t.api.timeout_s)
+        except ValueError as exc:
+            raise ApiError(str(exc), category="artifact_error", stage="download") from exc
+
 
     def wait_for_video(self, task_id: str,
                        log: Optional[Callable[[str], None]] = None) -> Tuple[str, float, Dict[str, Any]]:
@@ -385,8 +323,18 @@ class BaseClient:
         deadline = start + self.t.api.max_wait_s
         last: Dict[str, Any] = {}
         next_log = start + 30
+        retry_streak = 0
         while time.time() < deadline:
-            last = self.poll(task_id)
+            try:
+                last = self.poll(task_id)
+                retry_streak = 0
+            except ApiError as exc:
+                if exc.status not in RETRYABLE_POLL_STATUSES:
+                    raise
+                retry_streak += 1
+                remaining = max(0, deadline - time.time())
+                time.sleep(min(self.t.api.poll_interval_s * 2 ** min(retry_streak - 1, 6), 60, remaining))
+                continue
             status = str(last.get("status", "")).lower()
             if log is not None and time.time() >= next_log:
                 log(f"仍在生成… 状态: {status or 'unknown'}（已等 {time.time() - start:.0f}s / "
@@ -1307,6 +1255,9 @@ class SdMaxClient(WanClient):
 def make_client(target: Target) -> BaseClient:
     """按 target.api.type 构造客户端。type 必填，取值见 config.VALID_API_TYPES。"""
     t = (target.api.type or "").strip().lower()
+    if t == "channel":
+        from .channel_client import ProfileClient
+        return ProfileClient(target)
     if t == "ark":
         return ArkClient(target)
     if t == "ark-lytokens":

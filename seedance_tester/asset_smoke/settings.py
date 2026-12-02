@@ -15,6 +15,7 @@ from typing import Any, Dict
 import yaml
 
 from ..config import expand_env
+from ..protocol_urls import profile_base
 from .protocols import (DEFAULT_PROTOCOL, PROTOCOL_NAMES, PROTOCOL_REGISTRY,
                         get_protocol, normalize_protocol)
 
@@ -37,23 +38,10 @@ REFERENCE_IMAGE_OFF_VALUES = frozenset({"off", "none", "false", "0", "-", "no"})
 
 
 def normalize_base_url(url: str, protocol: str | None = None) -> str:
-    """规整成不带版本段的服务根地址。
+    if not url:
+        return ""
+    return profile_base(url, get_protocol(protocol) or {"base_path_policy": "exact"})
 
-    素材接口是 ``{root}/openapi/v1/asset-api``（gateway）、``{root}/api/v3/``（ztuo）、
-    ``{root}/api/v3/assets``（xinlingxi）或 ``{root}/v2/sd-max/assets``（seedance-max），
-    视频是 ``{root}/v1/video/generations`` / ``{root}/api/v3/contents/generations/tasks``
-    / ``{root}/v2/video/generate``。用户按文档习惯填 ``https://www.ztuo.com/api/v3`` 时，
-    直接拼接会重复版本段，这里统一剥掉末尾的版本路径。
-    """
-    b = (url or "").strip().rstrip("/")
-    # 租户网关的 /v1、/v2 可能是路由前缀，不能当成公共版本段剥掉。
-    if protocol == "custom" or (get_protocol(protocol) or {}).get("requires_base_url"):
-        return b
-    for suffix in ("/api/v3/assets", "/api/v3", "/v1", "/v2"):
-        if b.endswith(suffix):
-            b = b[: -len(suffix)]
-            break
-    return b
 
 
 def _sanitize_tag(tag: str) -> str:
@@ -63,7 +51,8 @@ def _sanitize_tag(tag: str) -> str:
 
 
 class Settings:
-    def __init__(self, config_path: str | None = None, *, load_config: bool = True):
+    def __init__(self, config_path: str | None = None, *, load_config: bool = True,
+                 base_url_override: str | None = None, protocol_override: str | None = None):
         self.root_dir = ROOT_DIR
         self.config_path = Path(config_path) if config_path else self.root_dir / "configs" / "asset-smoke" / "asset-smoke.yaml"
         self.raw_data: Dict[str, Any] = self._load_yaml() if load_config else {}
@@ -71,10 +60,10 @@ class Settings:
         # 协议优先级：环境变量 > yaml > 默认协议（注册表 DEFAULT_PROTOCOL）。协议决定 base_url 与模型的默认值；
         # 显式配置（环境变量/yaml）仍可覆盖各自默认。
         self.protocol = normalize_protocol(
-            os.getenv("PROTOCOL") or self.raw_data.get("protocol") or DEFAULT_PROTOCOL
+            protocol_override or os.getenv("PROTOCOL") or self.raw_data.get("protocol") or DEFAULT_PROTOCOL
         )
 
-        self._configured_base_url = os.getenv("BASE_URL") or self.raw_data.get("base_url")
+        self._configured_base_url = base_url_override or os.getenv("BASE_URL") or self.raw_data.get("base_url")
         self.base_url = normalize_base_url(
             self._configured_base_url
             or DEFAULT_BASE_URLS.get(self.protocol, ""), self.protocol
@@ -90,7 +79,7 @@ class Settings:
 
         video_cfg = self.raw_data.get("video") or {}
         # 记录配置来源，而不是用“值恰好等于默认值”猜测是否由用户填写。
-        self._explicit_base_url = bool(os.getenv("BASE_URL") or self.raw_data.get("base_url"))
+        self._explicit_base_url = bool(self._configured_base_url)
         self._explicit_model = bool(os.getenv("VIDEO_MODEL") or video_cfg.get("model"))
         self._explicit_resolution = bool(video_cfg.get("resolution"))
         self.video_model = (

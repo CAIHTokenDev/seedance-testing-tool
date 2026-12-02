@@ -235,7 +235,7 @@ def main(argv=None) -> int:
             print(f"   摸底其余参数可用: {_retry_cmd(args)} --resolution {cap}")
             return 1
         # 普通协议 404 → 自动回退；lytokens 专用报文不自动换回通用协议
-        if (not auto and e.status == 404 and target.api.type not in ("mock", "ark-lytokens")
+        if (not auto and e.status == 404 and target.api.type not in ("mock", "ark-lytokens", "channel")
                 and client is not None and hasattr(client, "submit_url")):
             log(f"⚠️  配置的 {target.api.type} 提交路径 404，自动尝试其余候选协议…")
             try:

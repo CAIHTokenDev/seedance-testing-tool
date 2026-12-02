@@ -15,6 +15,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 import requests
+from ..protocol_urls import join_endpoint
+from ..protocol_transport import ChannelSession
 
 _HDR_DROP = {"set-cookie"}
 _HDR_VALUE_LIMIT = 256
@@ -143,7 +145,7 @@ class BaseClient:
         # 签名同一份序列化串发送（签名覆盖的就是发出的字节），签名头覆盖
         # session 里的 Bearer。
         self.request_signer = request_signer
-        self.session = requests.Session()
+        self.session = ChannelSession()
         self.session.headers.update({
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -160,7 +162,7 @@ class BaseClient:
         timeout: Optional[int] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> requests.Response:
-        url = f"{self.base_url}{path}" if path.startswith("/") else f"{self.base_url}/{path}"
+        url = join_endpoint(self.base_url, path)
         body = data if (data is not None and method.upper() in ("POST", "PUT", "PATCH", "DELETE")) else None
         started = time.time()
         try:

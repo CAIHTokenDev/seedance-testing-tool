@@ -33,6 +33,8 @@ from .protocols import (DEFAULT_REFERENCE_IMAGE, PROFILE_FIELDS, PROTOCOL_NAMES,
                         valid_base_url, validate_profile)
 from .video_client import upstream_task_id
 from .settings import Settings
+from ..protocol_assets import AssetCapabilities, ResourceLedger
+from ..protocol_urls import profile_base
 from .video_client import VideoClient, make_video_client
 
 EXIT_OK = 0
@@ -155,7 +157,8 @@ def _close_step(reporter: SmokeReporter, step) -> None:
 
 
 def run_smoke(args: argparse.Namespace) -> int:
-    settings = Settings(config_path=args.config, load_config=not getattr(args, "no_config", False))
+    settings = Settings(config_path=args.config, load_config=not getattr(args, "no_config", False),
+                        base_url_override=args.base_url, protocol_override=getattr(args, "protocol", None))
     settings.apply_overrides(api_key=args.api_key, base_url=args.base_url,
                              task_tag=args.task_tag, model=args.model,
                              protocol=getattr(args, "protocol", None),
@@ -188,6 +191,8 @@ def run_smoke(args: argparse.Namespace) -> int:
             return EXIT_CONFIG
     settings.protocol_profile = profile
     settings.effective_spec = effective_protocol(settings.protocol, profile)
+    settings.base_url = profile_base(settings._configured_base_url or settings.effective_spec.get("base_url", ""),
+                                     settings.effective_spec) if settings.base_url else ""
     if not settings._explicit_resolution and settings.effective_spec.get("video_resolution"):
         settings.video_resolution = settings.effective_spec["video_resolution"]
     # 档案提供默认模型；CLI、环境变量与 YAML 中的显式模型优先。
@@ -304,7 +309,7 @@ def run_smoke(args: argparse.Namespace) -> int:
             "face_image_url": settings.face_image_url or "(未启用)",
             "profile": {k: v for k, v in spec.items() if k in PROFILE_FIELDS},
             "steps": [{"step": n, "case_id": meta[0], "note": meta[2],
-                       "planned": not (getattr(args, "skip_video", False) and meta[1] == "video")
+                       "planned": not AssetCapabilities.from_spec(spec).skip_reason(meta[0]) and not (getattr(args, "skip_video", False) and meta[1] == "video")
                        and not ("face" in meta[0] and not settings.face_image_url)
                        and not ("face" in meta[0] and getattr(args, "skip_video", False))
                        and not (meta[0] == "reference-image-render" and not settings.reference_image_url)}
@@ -377,9 +382,14 @@ def run_smoke(args: argparse.Namespace) -> int:
     retained_asset_id = None
     video_task_id = None
     video_metrics: Dict[str, Any] = {}
+    ledger = ResourceLedger()
+    reporter.asset_capabilities = AssetCapabilities.from_spec(spec)
 
     def _gate(step, ok: bool, reason: str) -> bool:
         """前置失败时把当前步骤记 SKIP（不计失败）。返回是否可以执行本步。"""
+        reason_unsupported = reporter.asset_capabilities.skip_reason(step.case_id)
+        if reason_unsupported:
+            ok, reason = False, reason_unsupported
         if ok:
             return True
         step.skip(reason)
@@ -391,25 +401,27 @@ def run_smoke(args: argparse.Namespace) -> int:
         # ========== 素材组 4 个 Action（持久保留） ==========
 
         s1 = _new_step(reporter, 1)
-        group_name = f"smoke_group_{settings.task_tag}_{int(time.time())}"[:60]
-        desc = f"冒烟测试持久保留组 - 标识: {settings.task_tag}"
-        logger.step(f"[Action 1/10] CreateAssetGroup | 组名: {group_name}")
-        try:
-            res1, req1 = asset_client.create_asset_group(name=group_name, description=desc, group_type="AIGC")
-            retained_group_id = res1.get("Id")
-            if not retained_group_id or not retained_group_id.startswith("group-"):
-                raise AssertionError(f"返回 GroupId 格式异常: {retained_group_id}")
-            s1.finish(True, details=f"GroupId: {retained_group_id}", request_id=req1)
-            s1.resources = {"group_id": retained_group_id, "group_name": group_name,
-                            "description": desc, "group_type": "AIGC"}
-            _close_step(reporter, s1)
-            reporter.retained["group_id"] = retained_group_id
-            reporter.retained["group_name"] = group_name
-            logger.success(f"CreateAssetGroup 成功 | Id: {retained_group_id} ({s1.duration}s)")
-        except Exception as e:
-            s1.finish(False, error_message=str(e))
-            _close_step(reporter, s1)
-            logger.error(f"CreateAssetGroup 失败: {e}")
+        if _gate(s1, True, ""):
+            group_name = f"smoke_group_{settings.task_tag}_{int(time.time())}"[:60]
+            desc = f"冒烟测试持久保留组 - 标识: {settings.task_tag}"
+            logger.step(f"[Action 1/10] CreateAssetGroup | 组名: {group_name}")
+            try:
+                res1, req1 = asset_client.create_asset_group(name=group_name, description=desc, group_type="AIGC")
+                retained_group_id = res1.get("Id")
+                if not retained_group_id or not retained_group_id.startswith("group-"):
+                    raise AssertionError(f"返回 GroupId 格式异常: {retained_group_id}")
+                s1.finish(True, details=f"GroupId: {retained_group_id}", request_id=req1)
+                s1.resources = {"group_id": retained_group_id, "group_name": group_name,
+                                "description": desc, "group_type": "AIGC"}
+                _close_step(reporter, s1)
+                ledger.protect("group", retained_group_id)
+                reporter.retained["group_id"] = retained_group_id
+                reporter.retained["group_name"] = group_name
+                logger.success(f"CreateAssetGroup 成功 | Id: {retained_group_id} ({s1.duration}s)")
+            except Exception as e:
+                s1.finish(False, error_message=str(e))
+                _close_step(reporter, s1)
+                logger.error(f"CreateAssetGroup 失败: {e}")
 
         # ---- 2~4：依赖素材组存在 ----
 
@@ -496,6 +508,7 @@ def run_smoke(args: argparse.Namespace) -> int:
                                 "source_url": settings.test_image_url,
                                 "asset_uri": f"asset://{retained_asset_id}"}
                 _close_step(reporter, s5)
+                ledger.protect("asset", retained_asset_id)
                 reporter.retained["asset_id"] = retained_asset_id
                 reporter.retained["asset_name"] = asset_name
                 reporter.retained["asset_uri"] = f"asset://{retained_asset_id}"
@@ -702,9 +715,11 @@ def run_smoke(args: argparse.Namespace) -> int:
                 # URL 带时间戳参数：LXRouter 的 CreateAsset 对同组同 URL 幂等去重
                 # （实测直接返回已存在的主素材 Id），同图再建会撞主素材。
                 temp_url = f"{settings.test_image_url}?smoke_temp={int(time.time())}"
+                import uuid
+                temp_name = f"temp_del_asset_{uuid.uuid4().hex}"
                 temp_asset_res, _ = asset_client.create_asset(
                     group_id=retained_group_id, url=temp_url, asset_type="Image",
-                    name=f"temp_del_asset_{int(time.time())}")
+                    name=temp_name)
                 temp_asset_id = temp_asset_res.get("Id")
                 if not temp_asset_id:
                     raise AssertionError("临时素材创建失败")
@@ -714,6 +729,11 @@ def run_smoke(args: argparse.Namespace) -> int:
                     raise AssertionError(
                         f"渠道 CreateAsset 幂等去重：临时素材创建返回了主素材 Id {retained_asset_id}，"
                         "已跳过删除以保护主素材")
+                if not reporter.asset_capabilities.operations.issuperset({"CreateAsset", "GetAsset"}):
+                    raise AssertionError("缺少创建/查询能力，无法核验临时素材归属，已跳过删除")
+                observed, _ = asset_client.get_asset(temp_asset_id)
+                ledger.claim("asset", temp_asset_id, observed, temp_name, retained_group_id)
+                ledger.authorize_delete("asset", temp_asset_id)
                 del_res, req9 = asset_client.delete_asset(temp_asset_id)
                 # 官方口径 Result 为空对象或仅回显 Id（网关/官方实现或有差异，
                 # 两者皆视为删除成功；出现其他字段才是异常）。
@@ -730,29 +750,37 @@ def run_smoke(args: argparse.Namespace) -> int:
                 logger.error(f"DeleteAsset 失败: {e}")
 
         s12 = _new_step(reporter, 12)
-        logger.step("[Action 10/10] DeleteAssetGroup | 在独立临时素材组上验证")
-        temp_group_id = ""
-        try:
-            temp_group_res, _ = asset_client.create_asset_group(
-                name=f"temp_del_group_{int(time.time())}"[:60],
-                description="专门测试删除的临时素材组", group_type="AIGC")
-            temp_group_id = temp_group_res.get("Id")
-            if not temp_group_id:
-                raise AssertionError("临时素材组创建失败")
-            del_group_res, req10 = asset_client.delete_asset_group(temp_group_id)
-            # 官方 DeleteAssetGroup 的 Result 会回显被删组 Id（非空对象）；
-            # 网关实现返回空对象——空对象或仅回显 Id 皆视为删除成功。
-            if del_group_res and set(del_group_res) != {"Id"}:
-                raise AssertionError(f"DeleteAssetGroup 返回异常（应为空对象或仅回显 Id）: {del_group_res}")
-            s12.finish(True, details=f"成功删除临时素材组 {temp_group_id}", request_id=req10)
-            s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
-            _close_step(reporter, s12)
-            logger.success(f"DeleteAssetGroup 成功 | 临时素材组已删除 ({s12.duration}s)")
-        except Exception as e:
-            s12.finish(False, error_message=str(e))
-            s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
-            _close_step(reporter, s12)
-            logger.error(f"DeleteAssetGroup 失败: {e}")
+        if _gate(s12, True, ""):
+            logger.step("[Action 10/10] DeleteAssetGroup | 在独立临时素材组上验证")
+            temp_group_id = ""
+            try:
+                import uuid
+                temp_group_name = f"temp_del_group_{uuid.uuid4().hex}"
+                temp_group_res, _ = asset_client.create_asset_group(
+                    name=temp_group_name,
+                    description="专门测试删除的临时素材组", group_type="AIGC")
+                temp_group_id = temp_group_res.get("Id")
+                if not temp_group_id:
+                    raise AssertionError("临时素材组创建失败")
+                if not reporter.asset_capabilities.operations.issuperset({"CreateAssetGroup", "GetAssetGroup"}):
+                    raise AssertionError("缺少创建/查询能力，无法核验临时组归属，已跳过删除")
+                observed, _ = asset_client.get_asset_group(temp_group_id)
+                ledger.claim("group", temp_group_id, observed, temp_group_name)
+                ledger.authorize_delete("group", temp_group_id)
+                del_group_res, req10 = asset_client.delete_asset_group(temp_group_id)
+                # 官方 DeleteAssetGroup 的 Result 会回显被删组 Id（非空对象）；
+                # 网关实现返回空对象——空对象或仅回显 Id 皆视为删除成功。
+                if del_group_res and set(del_group_res) != {"Id"}:
+                    raise AssertionError(f"DeleteAssetGroup 返回异常（应为空对象或仅回显 Id）: {del_group_res}")
+                s12.finish(True, details=f"成功删除临时素材组 {temp_group_id}", request_id=req10)
+                s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
+                _close_step(reporter, s12)
+                logger.success(f"DeleteAssetGroup 成功 | 临时素材组已删除 ({s12.duration}s)")
+            except Exception as e:
+                s12.finish(False, error_message=str(e))
+                s12.resources = {"temp_group_id": temp_group_id, "retained_group_id": retained_group_id}
+                _close_step(reporter, s12)
+                logger.error(f"DeleteAssetGroup 失败: {e}")
 
         # ========== 虚拟人脸段（可选段 13/14：需配置 face_image_url） ==========
         # 官方口径：参考图含真人人脸会被 2.5/2.0 拒绝，人脸路径需虚拟人像/已授权

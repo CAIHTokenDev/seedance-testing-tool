@@ -99,6 +99,7 @@ def sign_request(
     signature = _hmac(k_signing, string_to_sign).hex()
 
     return {
+        "Host": host,
         "Content-Type": content_type,
         "X-Date": x_date,
         "X-Content-Sha256": x_content_sha256,

@@ -72,7 +72,8 @@ def config_from_json(raw: str | dict[str, Any]) -> BenchmarkConfig:
         cfg.endpoint = _build_dataclass(EndpointConfig, d["endpoint"], {
             "url", "type", "protocol", "streaming", "timeout", "poll_interval",
             "submit_path", "query_path", "extra", "download_video_content",
-            "verify_billing", "expected_fps", "api_key", "headers"})
+            "verify_billing", "expected_fps", "api_key", "headers", "channel_profile",
+            "protocol_profile", "ark_access_key", "ark_secret_key"})
     if "dataset" in d:
         dd = d["dataset"]
         cfg.dataset = _build_dataclass(DatasetConfig, dd, {

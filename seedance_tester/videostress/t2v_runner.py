@@ -14,6 +14,7 @@ import asyncio
 import time
 from typing import Any
 import httpx
+from ..protocol_transport import RETRYABLE_POLL_STATUSES, fetch_media_async
 
 from .billing import audit_billing
 from .config import BenchmarkConfig
@@ -30,7 +31,9 @@ class T2VRunner:
         self.client = client
         # 根据配置获取协议适配器实例
         self.protocol_name = config.endpoint.protocol or "standard_t2v"
-        self.protocol: BaseT2VProtocol = get_t2v_protocol(self.protocol_name)
+        self.protocol: BaseT2VProtocol = get_t2v_protocol(self.protocol_name,
+            config.endpoint.channel_profile, config.endpoint.protocol_profile,
+            config.endpoint.ark_access_key, config.endpoint.ark_secret_key)
         self.poll_interval = getattr(config.endpoint, "poll_interval", 0.8) or 0.8
 
     async def execute_request(self, request_id: str, prompt: str, phase: str = "profiling") -> SingleRequestRecord:
@@ -54,9 +57,10 @@ class T2VRunner:
         try:
             resp = await self.client.post(
                 submit_spec.url,
-                json=submit_spec.json_data,
+                **({"content": submit_spec.content} if submit_spec.content is not None else {"json": submit_spec.json_data}),
                 headers=submit_spec.headers,
                 timeout=min(60.0, timeout),
+                follow_redirects=False,
             )
             submit_latency_ms = (time.perf_counter() - submit_start) * 1000.0
 
@@ -89,18 +93,19 @@ class T2VRunner:
                 end_time=end_time,
                 latency_ms=(end_time - start_time) * 1000.0,
                 status_code=500,
-                error_message=f"Submit exception: {str(e)}",
+                error_message=f"Submit outcome unknown (not retried): {type(e).__name__}",
                 input_tokens=input_tokens,
             )
 
         # 2. 构建轮询请求规范并持续轮询任务状态
-        poll_spec = self.protocol.build_poll_request(
-            base_url=self.config.endpoint.url,
-            job_id=job_id,
-            api_key=self.config.endpoint.api_key,
-            headers=self.config.endpoint.headers,
-            query_path=self.config.endpoint.query_path,
-        )
+        def poll_request():
+            return self.protocol.build_poll_request(
+                base_url=self.config.endpoint.url,
+                job_id=job_id,
+                api_key=self.config.endpoint.api_key,
+                headers=self.config.endpoint.headers,
+                query_path=self.config.endpoint.query_path,
+            )
         poll_count = 0
 
         while (time.perf_counter() - start_time) < timeout:
@@ -108,8 +113,10 @@ class T2VRunner:
             poll_count += 1
 
             try:
-                poll_resp = await self.client.get(poll_spec.url, headers=poll_spec.headers, timeout=30.0)
-                if poll_resp.status_code >= 500:
+                # 签名凭据有时效，每次查询重新签名；任务本身不会重新提交。
+                poll_spec = poll_request()
+                poll_resp = await self.client.get(poll_spec.url, headers=poll_spec.headers, timeout=30.0, follow_redirects=False)
+                if poll_resp.status_code in RETRYABLE_POLL_STATUSES:
                     # 服务端瞬态异常，继续等待下一次重试
                     continue
 
@@ -134,9 +141,9 @@ class T2VRunner:
                                 api_key=self.config.endpoint.api_key,
                                 headers=self.config.endpoint.headers,
                             )
-                            dl_resp = await self.client.get(poll_result.video_url, headers=dl_headers, timeout=60.0)
-                            if dl_resp.status_code == 200:
-                                downloaded_bytes = len(dl_resp.content)
+                            media = await fetch_media_async(self.client, self.config.endpoint.url,
+                                                            poll_result.video_url, dl_headers)
+                            downloaded_bytes = len(media)
                         except Exception:
                             pass
 

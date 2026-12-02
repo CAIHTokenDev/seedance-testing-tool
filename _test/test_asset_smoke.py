@@ -199,6 +199,22 @@ def main():
             check("skip-video 10 条 PASS", report2.count("✅ PASS") == 10, report2)
             check("skip-video 无 mp4", not (run_dir2 / "generated_video.mp4").exists())
 
+        # 档案只承诺创建/读取：不发送列表、更新和删除请求，相关步骤注明不适用。
+        print("[素材能力编排]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        supported = ["CreateAssetGroup", "GetAssetGroup", "CreateAsset", "GetAsset"]
+        limited = run(["--skip-video", "--protocol-profile", json.dumps({"asset_operations": supported})])
+        check("能力子集 exit 0", limited.returncode == 0, limited.stdout[-1000:] + limited.stderr[-500:])
+        limited_dir = latest_run_dir(tmp)
+        if limited_dir:
+            details = json.loads((limited_dir / "retained_assets.json").read_text(encoding="utf-8"))["details"]
+            by_case = {row["case_id"]: row for row in details}
+            check("不支持的列表/更新/删除全部 SKIP", all(by_case[case]["verdict"] == "SKIP" for case in (
+                "list-asset-groups", "update-asset-group", "list-assets", "update-asset",
+                "delete-asset-isolated", "delete-asset-group-isolated")))
+            check("不支持操作没有 HTTP 往返", all(not by_case[case].get("exchanges") for case in (
+                "list-asset-groups", "update-asset-group", "delete-asset-isolated", "delete-asset-group-isolated")))
+
         # ---- 3) 缺 key ----
         print("[缺 key]")
         no_key_cfg = Path(tmp) / "asset-smoke-nokey.yaml"
