@@ -26,6 +26,11 @@
     Action 挂在 /api/v3/assets?Action=（信封同族），视频与 asset-ztuo 完全同形；
     列表类 Action 收到 Filter 包装层直接 422——mock 按规范严格校验，
     用于证明客户端确实把 GroupIds 等过滤字段提升到了顶层。
+  - 环境变量 MOCK_MODE=asset-skyvideo：SP AI/sky-video（昆仑万维）。创建
+    POST /openapi/v1/videos/generations（**必须带 Idempotency-Key 头**，缺即
+    400；成功回 202 + gen_ 号）、查询 GET 同路径/{id}（queued→running→
+    succeeded，出片在 **data[].url**）；ASSET_MOCK_SKYVIDEO_TIMEOUT=1 时查询
+    直接回终态 timeout，用于验证客户端把 timeout 当失败而非空转
   - 环境变量 MOCK_MODE=asset-sandai：Sand AI 方舟兼容版（multipart 素材族 +
     /compatible/ark/api/v3 视频；素材 multipart 直传 /v1/assets、返回数字 id）
   - 环境变量 MOCK_MODE=asset-magi-doubao：magi-2 方舟报文中转网关（协议栏
@@ -49,13 +54,15 @@ sys.path.insert(0, ".")
 from seedance_tester.synth import synthesize_video_bytes  # noqa: E402
 
 MODE = __import__("os").environ.get("MOCK_MODE", "ark")
-ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark", "asset-sandai", "asset-sandai-native", "asset-magi-doubao")  # 素材/直出冒烟各协议 mock，共享审计
+ASSET_MODES = ("asset", "asset-ztuo", "asset-xinlingxi", "asset-sdmax", "asset-ark", "asset-sandai", "asset-sandai-native", "asset-magi-doubao", "asset-skyvideo")  # 素材/直出冒烟各协议 mock，共享审计
 _FAIL_CREATE_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_CREATE_ASSET", "0"))
 # 句柄族（asset-sdmax）失败注入：前 N 次 UploadAsset 返回 400（模拟素材拉取失败）
 _FAIL_UPLOAD_LEFT = int(__import__("os").environ.get("ASSET_MOCK_FAIL_UPLOAD", "0"))
 # sandai 原生版失败注入：ASSET_MOCK_SANDAI_CANCEL=1 时每次查询直接回 canceled
 # （单 L）——覆盖"取消态必须立即判失败"的分支（照抄 ark 的 cancelled 会空转）。
 SANDAI_NATIVE_CANCEL = __import__("os").environ.get("ASSET_MOCK_SANDAI_CANCEL", "0") == "1"
+# sky-video 终态注入：查询直接回 status=timeout（文档明列的终态之一）
+SKYVIDEO_TIMEOUT = __import__("os").environ.get("ASSET_MOCK_SKYVIDEO_TIMEOUT", "0") == "1"
 # 轮询限流注入：前 N 次查询回 429 + 网关错误体（复现 2026-11-30 magi-doubao
 # 实测的 read_response_body_failed），用于验证客户端退避重试而非判死。
 RATE_LIMIT_LEFT = int(__import__("os").environ.get("ASSET_MOCK_RATE_LIMIT", "0"))
@@ -330,6 +337,36 @@ class H(BaseHTTPRequestHandler):
                 data["resolution"] = "1080p"
                 data["ratio"] = "16:9"
             self._send(200, json.dumps(data).encode())
+        elif MODE == "asset-skyvideo" and "/openapi/v1/videos/generations/" in p:
+            # SP AI 查询：queued→running→succeeded，产物在 **data 数组**里
+            # （data[].url）；终态含 timeout（注入开关用于验证客户端处理）。
+            tid = p.rsplit("/", 1)[-1]
+            t = TASKS.get(tid)
+            if t is None:
+                self._send(404, json.dumps({"error": {
+                    "code": "not_found", "message": "generation not found"}}).encode())
+                return
+            if SKYVIDEO_TIMEOUT:
+                self._send(200, json.dumps({
+                    "id": tid, "object": "video.generation",
+                    "status": "timeout", "error": {"code": "timeout", "message": "generation timed out"},
+                }).encode())
+                return
+            t["polls"] += 1
+            n = t["polls"]
+            if n >= 3:
+                self._send(200, json.dumps({
+                    "id": tid, "object": "video.generation", "status": "succeeded",
+                    "data": [{
+                        "url": f"http://127.0.0.1:{self.server.server_port}/media.mp4",
+                        "last_frame_url": f"http://127.0.0.1:{self.server.server_port}/media.mp4",
+                    }],
+                }).encode())
+            else:
+                self._send(200, json.dumps({
+                    "id": tid, "object": "video.generation",
+                    "status": "queued" if n == 1 else "running",
+                }).encode())
         elif MODE == "asset-magi-doubao" and "/doubao/contents/generations/tasks/" in p:
             # 方舟报文中转网关：裸任务对象，queued→running→succeeded，出片
             # content.video_url（与 asset-ztuo 同形，只是路径前缀不同）
@@ -650,6 +687,47 @@ class H(BaseHTTPRequestHandler):
                 return
             ASSET_SEQ["asset"] += 1
             self._send(200, json.dumps({"id": 100000 + ASSET_SEQ["asset"]}).encode())
+        elif MODE == "asset-skyvideo" and p.endswith("/openapi/v1/videos/generations"):
+            # SP AI 创建：Idempotency-Key **必填**（1–128 位 [A-Za-z0-9._:-]），
+            # 缺了直接 400；content 至多 1 个 text + 可选 reference_image。
+            idem = self.headers.get("Idempotency-Key", "")
+            if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", idem or ""):
+                self._send(400, json.dumps({"error": {
+                    "code": "invalid_parameter",
+                    "message": "Idempotency-Key header is required (1-128 of A-Za-z0-9._:-)"}}).encode())
+                return
+            body = json.loads(raw or b"{}")
+            content = body.get("content") or []
+            texts = [c for c in content if isinstance(c, dict) and c.get("type") == "text"]
+            if len(texts) != 1 or not str(texts[0].get("text") or "").strip():
+                self._send(400, json.dumps({"error": {
+                    "code": "invalid_parameter",
+                    "message": "exactly one non-blank text item is required"}}).encode())
+                return
+            for c in content:
+                if isinstance(c, dict) and c.get("type") == "image_url":
+                    url = ((c.get("image_url") or {}).get("url") or "")
+                    if not str(url).startswith(("http://", "https://")):
+                        self._send(400, json.dumps({"error": {
+                            "code": "invalid_parameter",
+                            "message": "image_url.url must be public https"}}).encode())
+                        return
+                    if c.get("role") not in ("reference_image", "first_frame", "last_frame"):
+                        self._send(400, json.dumps({"error": {
+                            "code": "invalid_parameter",
+                            "message": "unsupported image role"}}).encode())
+                        return
+            if not body.get("model") or body.get("duration") in (None,) or not body.get("ratio"):
+                self._send(400, json.dumps({"error": {
+                    "code": "invalid_parameter",
+                    "message": "model/duration/ratio are required"}}).encode())
+                return
+            tid = f"gen_mock_{987680000 + len(TASKS) + 1}"
+            TASKS[tid] = {"polls": 0}
+            self._send(202, json.dumps({
+                "id": tid, "object": "video.generation", "status": "queued",
+                "model": body.get("model"), "created": 1787702400,
+            }).encode())
         elif MODE == "asset-magi-doubao" and p.endswith("/doubao/contents/generations/tasks"):
             # 方舟报文：content[] + ratio + resolution。文档写明只收 1080p，
             # 且纯文本生成需恰好一个非空白文本项——mock 按文档严格校验，

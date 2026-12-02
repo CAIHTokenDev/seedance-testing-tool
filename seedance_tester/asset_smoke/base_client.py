@@ -158,6 +158,7 @@ class BaseClient:
         data: Optional[Dict[str, Any]] = None,
         stream: bool = False,
         timeout: Optional[int] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> requests.Response:
         url = f"{self.base_url}{path}" if path.startswith("/") else f"{self.base_url}/{path}"
         body = data if (data is not None and method.upper() in ("POST", "PUT", "PATCH", "DELETE")) else None
@@ -176,7 +177,7 @@ class BaseClient:
                     method=method,
                     url=signed_url,
                     data=body_str.encode("utf-8") if body_str else None,
-                    headers=signed_headers,
+                    headers={**signed_headers, **(headers or {})},
                     stream=stream,
                     timeout=timeout or self.timeout,
                 )
@@ -186,6 +187,7 @@ class BaseClient:
                     url=url,
                     params=params,
                     json=body,
+                    headers=headers or None,
                     stream=stream,
                     timeout=timeout or self.timeout,
                 )
@@ -217,7 +219,7 @@ class BaseClient:
             or resp.headers.get("X-Request-Id")
             or ""
         )
-        self.recorder.record({
+        record = {
             "method": method.upper(),
             "url": resp.request.url if resp.request is not None else url,
             "request_body": _dump(body),
@@ -228,7 +230,12 @@ class BaseClient:
             "upstream_request_id": header_upstream or req_id,
             "latency_ms": round((time.time() - started) * 1000, 1),
             "error": "",
-        })
+        }
+        if headers:
+            # 只记调用方显式附加的头（如 Idempotency-Key）——session 级
+            # Authorization 不在这里，避免把渠道密钥写进证据包。
+            record["request_headers"] = {str(k).lower(): str(v) for k, v in headers.items()}
+        self.recorder.record(record)
         return resp
 
     @staticmethod

@@ -960,6 +960,98 @@ def main():
             except subprocess.TimeoutExpired:
                 proc_rl.kill()
 
+        # ---- 12g) sky-video（SP AI）：Idempotency-Key 必填 + data[].url 出片 ----
+        print("[sky-video 直出族]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        sky_port = port + 17
+        proc_sky = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(sky_port)],
+            env=dict(os.environ, MOCK_MODE="asset-skyvideo"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(sky_port), "sky-video mock not up"
+            rsky = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg),
+                 "--base-url", f"http://127.0.0.1:{sky_port}",
+                 "--api-key", KEY,
+                 "--protocol", "sky-video",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=240)
+            check("sky-video 直出 exit 0（Idempotency-Key 被接受）", rsky.returncode == 0,
+                  rsky.stdout[-1200:] + rsky.stderr[-1200:])
+            run_dir_sky = latest_run_dir(tmp)
+            if run_dir_sky:
+                ret_sky = json.loads((run_dir_sky / "retained_assets.json").read_text(encoding="utf-8"))
+                by_sky = {d["case_id"]: d for d in ret_sky["details"]}
+                ds = by_sky.get("submit-video", {})
+                check("sky-video 提交走 /openapi/v1/videos/generations",
+                      ds.get("request_url", "").endswith("/openapi/v1/videos/generations"),
+                      ds.get("request_url", ""))
+                hdr = ds.get("request_headers") or {}
+                check("sky-video 提交带 Idempotency-Key（1–128 位合法字符）",
+                      bool(hdr.get("idempotency-key")),
+                      str(hdr)[:200])
+                body_sky = str(ds.get("request_body", ""))
+                check("sky-video 报文为方舟族 content[]+ratio（无 parts/aspectRatio）",
+                      '"content"' in body_sky and '"ratio"' in body_sky
+                      and '"parts"' not in body_sky and "aspectRatio" not in body_sky,
+                      body_sky[:300])
+                check("sky-video 出片从 data[].url 提取并下载",
+                      by_sky.get("download-video", {}).get("verdict") == "PASS"
+                      and (run_dir_sky / "generated_video.mp4").exists(),
+                      str(by_sky.get("download-video", {}).get("error"))[:200])
+                check("sky-video 默认参考图段 3 步全 PASS",
+                      len(ret_sky["details"]) == 3
+                      and all(d["verdict"] == "PASS" for d in ret_sky["details"]),
+                      str({d["case_id"]: d["verdict"] for d in ret_sky["details"]}))
+        finally:
+            proc_sky.terminate()
+            try:
+                proc_sky.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_sky.kill()
+
+        # ---- 12h) sky-video 终态 timeout：必须立即判失败，不能空转到轮询超时 ----
+        print("[sky-video timeout 终态]")
+        shutil.rmtree(tmp / "out", ignore_errors=True)
+        skt_port = port + 18
+        proc_skt = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "_test/mock_gateway.py", str(skt_port)],
+            env=dict(os.environ, MOCK_MODE="asset-skyvideo", ASSET_MOCK_SKYVIDEO_TIMEOUT="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            assert wait_port(skt_port), "sky-video timeout mock not up"
+            cfg_skt = tmp / "asset-smoke-skytimeout.yaml"
+            cfg_skt.write_text(
+                "output_root: '" + Path(tmp).as_posix() + "/out'\n"
+                "timeouts:\n"
+                "  video_poll_timeout: 30\n"
+                "  video_poll_interval: 1\n",
+                encoding="utf-8")
+            rskt = subprocess.run(
+                [sys.executable, "-X", "utf8", "asset_smoke.py",
+                 "--config", str(cfg_skt),
+                 "--base-url", f"http://127.0.0.1:{skt_port}",
+                 "--api-key", KEY, "--protocol", "sky-video",
+                 "--task-tag", "离线自检"],
+                capture_output=True, text=True, encoding="utf-8", timeout=180)
+            run_dir_skt = latest_run_dir(tmp)
+            if run_dir_skt:
+                ret_skt = json.loads((run_dir_skt / "retained_assets.json").read_text(encoding="utf-8"))
+                by_skt = {d["case_id"]: d for d in ret_skt["details"]}
+                err_skt = str(by_skt.get("download-video", {}).get("error", ""))
+                check("timeout 终态立即判失败（非本地轮询超时）",
+                      by_skt.get("download-video", {}).get("verdict") == "FAIL"
+                      and "timeout" in err_skt and "等待视频生成超时" not in err_skt,
+                      err_skt[:300])
+        finally:
+            proc_skt.terminate()
+            try:
+                proc_skt.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_skt.kill()
+
         # ---- 12f) magi-doubao 缺 Base URL / 误含端点路径 → 退出码 2 ----
         print("[magi-doubao Base URL 防呆]")
         for label, extra in (

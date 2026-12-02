@@ -104,6 +104,9 @@ class StepResult:
             "http_status": statuses[-1] if statuses else None,
             "latency_ms": round(self.duration * 1000),
             "request_url": last.get("url", ""),
+            # 调用方显式附加的头（如 Idempotency-Key）；session 级 Authorization
+            # 不在 exchange 里，不会进证据。
+            "request_headers": last.get("request_headers", {}),
             "request_body": last.get("request_body", ""),
             "response_body": last.get("response_body", ""),
         }

@@ -306,6 +306,29 @@ PROTOCOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         # 1080p）。冒烟默认 720p 会被参数层拒，故在此声明默认档。
         "video_resolution": "1080p",
     },
+    "sky-video": {
+        "label": "昆仑万维 SP AI（sky-video）",
+        # SP AI MV video（昆仑万维 skyproduction，sky-video 系列）：报文与
+        # ark_native 同族（content[] + role + ratio + resolution），创建回
+        # **202**、id 形如 gen_xxx。三个档案表达不了的怪癖：
+        #   1. 提交**必须**带 Idempotency-Key 头（1–128 位 [A-Za-z0-9._:-]），
+        #      缺了直接 400 → requires_idempotency_key（客户端每次提交生成 uuid）
+        #   2. 产物在 **data[].url**（数组；要尾帧时另有 data[].last_frame_url）
+        #      → ark_native 出片提取已加该兜底
+        #   3. 终态含 **timeout** → ARK_FAILED 已纳入，避免空转到本地轮询超时
+        # 素材面：文档只写"图片 active 后可用 asset://<id>"，全文无上传端点，
+        # 故按 direct（无素材面）走；参考图用公网 HTTPS 直链 + role=reference_image
+        # （直出族默认参考图段正好覆盖）。模型目录：sky-video-2 / -4-fast /
+        # -4-mini / -4-5 / -9-2.5 等，分辨率档位随模型不同，默认 720p 是共有档。
+        "asset_family": "direct",
+        "video_style": "ark_native",
+        "video_submit_endpoint": "/openapi/v1/videos/generations",
+        "video_status_endpoint": "/openapi/v1/videos/generations/{task_id}",
+        "requires_idempotency_key": True,
+        "base_url": "https://api-v6.skyproduction.cn",
+        "video_model": "sky-video-2",
+        "video_resolution": "720p",
+    },
     "custom": {
         "label": "自定义协议",
         # 自定义协议档案（前端探测/填表生成 protocol_profile，CLI --protocol-profile
@@ -328,7 +351,8 @@ PROFILE_FIELDS = (
     "asset_upload_endpoint", "asset_query_endpoint",
     "video_style", "video_client_style", "video_submit_endpoint",
     "video_status_endpoint", "asset_base_url", "lumi_base_url",
-    "video_model", "video_resolution", "asset_review_relaxed",
+    "video_model", "video_resolution", "requires_idempotency_key",
+    "asset_review_relaxed",
 )
 _PROFILE_PATH_RE = re.compile(r"^/[A-Za-z0-9/_.{}\-]*$")
 
@@ -380,6 +404,9 @@ def validate_profile(profile: Any) -> List[str]:
     arr = profile.get("asset_review_relaxed")
     if arr is not None and not isinstance(arr, bool):
         errs.append("asset_review_relaxed 须为布尔")
+    idem = profile.get("requires_idempotency_key")
+    if idem is not None and not isinstance(idem, bool):
+        errs.append("requires_idempotency_key 须为布尔")
     for key in ("asset_action_endpoint", "handle_endpoint", "asset_upload_endpoint",
                 "asset_query_endpoint", "video_submit_endpoint",
                 "video_status_endpoint"):

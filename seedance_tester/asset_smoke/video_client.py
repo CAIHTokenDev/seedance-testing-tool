@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import random
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
@@ -39,7 +40,9 @@ FAILED_STATUSES = ("FAILURE", "FAILED")
 # completed，同义）；failed/cancelled/expired 都应立即判失败，否则会被当成
 # 进行中空转到轮询超时。
 ARK_SUCCESS = ("succeeded", "completed")
-ARK_FAILED = ("failed", "cancelled", "expired")
+# 终态失败：timeout 是供应商侧超时（SP AI/sky-video 文档明列为终态），不识别会
+# 空转到本地轮询超时，把明确失败拖成 600 秒。
+ARK_FAILED = ("failed", "cancelled", "expired", "timeout")
 # Sand AI 原生族（video_style=sandai_native，/v2/generations）：状态
 # queued/processing/succeeded/failed/**canceled**。取消态是单 L 的 canceled，
 # 与 ark 族双 L 的 cancelled 不是同一拼写——照抄 ark 分支会把这个终态当"仍在
@@ -124,6 +127,9 @@ class VideoClient(BaseClient):
         self.video_style = spec["video_style"]
         self.submit_endpoint = spec["video_submit_endpoint"]
         self.status_template = spec["video_status_endpoint"]
+        # 部分网关要求提交带 Idempotency-Key（如 SP AI/sky-video：缺了直接 400）。
+        # 我们从不自动重发提交，所以每次新生成一个即可；只对声明了该维度的协议发。
+        self.requires_idempotency_key = bool(spec.get("requires_idempotency_key"))
 
     def build_payload(self, model: str, prompt: str, asset_id: str = "",
                       duration: int = 5, resolution: str = "720p",
@@ -211,7 +217,12 @@ class VideoClient(BaseClient):
         payload = self.build_payload(model, prompt, asset_id, duration, resolution,
                                      ratio, image_url=image_url, image_role=image_role)
 
-        resp = self.request("POST", self.submit_endpoint, data=payload)
+        extra_headers = None
+        if self.requires_idempotency_key:
+            # uuid4 hex 满足 1–128 位 [A-Za-z0-9._:-] 的约束。
+            extra_headers = {"Idempotency-Key": uuid.uuid4().hex}
+        resp = self.request("POST", self.submit_endpoint, data=payload,
+                            headers=extra_headers)
         header_req_id = resp.headers.get("X-Oneapi-Request-Id") or ""
         try:
             data = resp.json()
@@ -368,6 +379,15 @@ class VideoClient(BaseClient):
                     video_url = video_url or (content or {}).get("video_url") \
                         or (content or {}).get("original_video_url") \
                         or (data.get("video_url") if isinstance(data, dict) else None)
+                    # data[].url：SP AI/sky-video 一族把产物放在 data 数组里
+                    # （成功时 data[].url，要求尾帧时另有 data[].last_frame_url）。
+                    if not video_url and isinstance(data, dict):
+                        for item in (data.get("data") or []):
+                            if isinstance(item, dict):
+                                candidate = item.get("url") or item.get("video_url")
+                                if isinstance(candidate, str) and candidate.startswith("http"):
+                                    video_url = candidate
+                                    break
                     if not video_url:
                         raise AssetApiError(
                             message=f"视频任务状态为 {status}，但未找到 outputs/content.video_url: {data}",
