@@ -1,0 +1,56 @@
+{
+  "profile": "happywan",
+  "inputs": {
+    "model": "happywan",
+    "prompt": "一只小猫在月光下的屋顶上奔跑，城市的霓虹灯在远处闪烁",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/api/v1/services/aigc/video-generation/video-synthesis",
+  "submit_body": {
+    "model": "happywan",
+    "input": {
+      "prompt": "一只小猫在月光下的屋顶上奔跑，城市的霓虹灯在远处闪烁"
+    },
+    "parameters": {
+      "reference_task_type": "auto",
+      "resolution": "720P",
+      "ratio": "16:9",
+      "duration": 5,
+      "audio": true
+    }
+  },
+  "submit_response": {
+    "output": {
+      "task_id": "0f5a2c1e-8d47-4a2e-9c3b-1e2f3a4b5c6d",
+      "task_status": "PENDING"
+    },
+    "request_id": "req-submit-1"
+  },
+  "poll_method": "GET",
+  "poll_path": "/api/v1/tasks/0f5a2c1e-8d47-4a2e-9c3b-1e2f3a4b5c6d",
+  "poll_response": {
+    "output": {
+      "task_id": "0f5a2c1e-8d47-4a2e-9c3b-1e2f3a4b5c6d",
+      "task_status": "SUCCEEDED",
+      "video_url": "https://cdn.test/video.mp4",
+      "video_duration": 5
+    },
+    "usage": {
+      "video_duration": 5,
+      "video_resolution": "720P"
+    },
+    "request_id": "req-poll-1"
+  },
+  "expected": {
+    "task_id": "0f5a2c1e-8d47-4a2e-9c3b-1e2f3a4b5c6d",
+    "state": "SUCCESS",
+    "video_url": "https://cdn.test/video.mp4",
+    "usage": {
+      "video_duration": 5,
+      "video_resolution": "720P"
+    }
+  }
+}
