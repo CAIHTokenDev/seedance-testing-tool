@@ -722,28 +722,29 @@ def test_minimax_unit():
 
     # 报文构造与参数映射 - MiniMax-H3
     body_h3 = c_h3._build_body("test prompt", {"resolution": "1080p", "duration_s": 10, "aspect_ratio": "16:9"})
-    check("H3 1080p 映射为 2K", body_h3["resolution"] == "2K")
+    check("H3 1080p 映射为 2k（官方小写）", body_h3["resolution"] == "2k")
     check("H3 保持纯净文本无后缀", body_h3["content"] == [{"type": "text", "text": "test prompt"}])
     check("H3 时长为 10", body_h3["duration"] == 10)
     check("H3 ratio 为 16:9", body_h3["ratio"] == "16:9")
 
-    # H3 720p/768p 映射为 768P
-    check("H3 720p 映射为 768P", c_h3._build_body("p", {"resolution": "720p"})["resolution"] == "768P")
-    check("H3 768p 映射为 768P", c_h3._build_body("p", {"resolution": "768p"})["resolution"] == "768P")
-    check("H3 2k 映射为 2K", c_h3._build_body("p", {"resolution": "2k"})["resolution"] == "2K")
+    # H3 720p/768p 映射为 768p
+    check("H3 720p 映射为 768p", c_h3._build_body("p", {"resolution": "720p"})["resolution"] == "768p")
+    check("H3 768p 映射为 768p", c_h3._build_body("p", {"resolution": "768p"})["resolution"] == "768p")
+    check("H3 2k 映射为 2k", c_h3._build_body("p", {"resolution": "2k"})["resolution"] == "2k")
+    check("H3 大写 768P 输入同样归一为小写", c_h3._build_body("p", {"resolution": "768P"})["resolution"] == "768p")
     # H3 时长截断 4~15s
     check("H3 时长下限 4s", c_h3._build_body("p", {"duration_s": 2})["duration"] == 4)
     check("H3 时长上限 15s", c_h3._build_body("p", {"duration_s": 20})["duration"] == 15)
     check("纯文本 adaptive 回退 16:9", c_h3._build_body("p", {"aspect_ratio": "adaptive"})["ratio"] == "16:9")
 
-    # 报文构造与参数映射 - MiniMax-H3-Max（不支持 2K，时长 5~15s）
+    # 报文构造与参数映射 - MiniMax-H3-Max（不支持 2k，时长 5~15s）
     target_max = Target(channel="mm", base_url="https://api.minimax.cn", model="MiniMax-H3-Max",
                         api=ApiConf(type="minimax"))
     c_max = make_client(target_max)
     body_max_1080 = c_max._build_body("test", {"resolution": "1080p", "duration_s": 3})
-    check("H3-Max 不支持 2K（1080p 限制为 768P）", body_max_1080["resolution"] == "768P")
+    check("H3-Max 不支持 2k（1080p 限制为 768p）", body_max_1080["resolution"] == "768p")
     check("H3-Max 时长下限 5s（3s 截断为 5s）", body_max_1080["duration"] == 5)
-    check("H3-Max 支持 480P", c_max._build_body("test", {"resolution": "480p"})["resolution"] == "480P")
+    check("H3-Max 支持 480p", c_max._build_body("test", {"resolution": "480p"})["resolution"] == "480p")
 
     # 提交与查询 Mock 测试
     c_h3.session.post = Mock(return_value=Mock(status_code=200, text='{"task_id": "mm-test-123"}', json=lambda: {
@@ -1130,6 +1131,17 @@ def test_wan_unit():
     check("压测 seedance-max completed→SUCCESS 带 usage",
           spc.state == "SUCCESS" and spc.video_url == "https://o/z.mp4"
           and spc.usage.get("completion_tokens") == 40000)
+
+    # 压测 minimax：分辨率官方小写枚举；H3 不被品牌前缀自带的 "max" 误判成 H3-Max
+    mmp = get_t2v_protocol("minimax")
+    res_h3, dur_h3, _ = mmp._adapt_minimax_params("MiniMax-H3", {"resolution": "1080p", "duration": 3})
+    check("压测 H3 1080p→2k（官方小写）、时长下限 4s", res_h3 == "2k" and dur_h3 == 4)
+    res_h3_720, dur_h3_720, _ = mmp._adapt_minimax_params("MiniMax-H3", {"resolution": "720p", "duration": 20})
+    check("压测 H3 720p→768p、时长上限 15s", res_h3_720 == "768p" and dur_h3_720 == 15)
+    res_max, dur_max, _ = mmp._adapt_minimax_params("MiniMax-H3-Max", {"resolution": "2k", "duration": 3})
+    check("压测 H3-Max 2k→768p、时长下限 5s", res_max == "768p" and dur_max == 5)
+    res_max_480, dur_max_480, _ = mmp._adapt_minimax_params("MiniMax-H3-Max", {"resolution": "480p", "duration": 30})
+    check("压测 H3-Max 480p、时长上限 15s", res_max_480 == "480p" and dur_max_480 == 15)
 
 
 def test_minimax_gateway(port):

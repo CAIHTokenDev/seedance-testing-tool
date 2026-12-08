@@ -728,27 +728,26 @@ def _clamp_hailuo_duration(dur: Optional[Any]) -> int:
 
 
 def _map_minimax_resolution(model: str, res: Optional[str]) -> str:
-    """根据 MiniMax 模型规范映射分辨率：
+    """根据 MiniMax 模型规范映射分辨率（官方枚举全小写）：
     - Hailuo 系（Hailuo-2.3 等）: 官方小写枚举 768p / 1080p（实测 768p=1366x768）
-    - MiniMax-H3: 支持 768P、2K（默认 2K，720p/768p -> 768P）
-    - MiniMax-H3-Max: 支持 480P、768P（不支持 2K；默认 768P，480p -> 480P）
+    - MiniMax-H3: 支持 768p、2k（默认 2k，720p/768p -> 768p）
+    - MiniMax-H3-Max: 支持 480p、768p（不支持 2k；默认 768p，480p -> 480p）
     """
     r = str(res or "").strip().lower()
-    up = str(res or "").strip().upper()
 
     if _is_hailuo(model):
         return _map_hailuo_resolution(r)
 
     is_max = _is_minimax_max(model)
     if is_max:
-        if r in ("480p", "480") or up == "480P":
-            return "480P"
-        return "768P"  # H3-Max 不支持 2K，1080p/2k/720p 等均限制到最高 768P
+        if r in ("480p", "480"):
+            return "480p"
+        return "768p"  # H3-Max 不支持 2k，1080p/2k/720p 等均限制到最高 768p
 
     # MiniMax-H3
-    if r in ("720p", "768p", "768", "480p", "480") or up == "768P":
-        return "768P"
-    return "2K"
+    if r in ("720p", "768p", "768", "480p", "480"):
+        return "768p"
+    return "2k"
 
 
 def _clamp_minimax_duration(model: str, dur: Optional[Any]) -> int:
@@ -769,9 +768,9 @@ class MiniMaxClient(BaseClient):
     """MiniMax V2 视频生成客户端：POST {base}/v2/video_generation，查询 GET {base}/v2/query/video_generation/{id}。
 
     仅支持文生视频（T2V）：纯净 JSON 提示词，无 Ark 文本后缀。
-    模型适配：
-      - MiniMax-H3: 分辨率 768P / 2K，时长 4~15 秒；
-      - MiniMax-H3-Max: 分辨率 480P / 768P（不支持 2K），时长 5~15 秒。
+    模型适配（分辨率官方枚举小写）：
+      - MiniMax-H3: 分辨率 768p / 2k，时长 4~15 秒；
+      - MiniMax-H3-Max: 分辨率 480p / 768p（不支持 2k），时长 5~15 秒。
     """
 
     def __init__(self, target: Target):

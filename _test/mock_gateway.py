@@ -549,9 +549,9 @@ class H(BaseHTTPRequestHandler):
             tid = p.rsplit("/", 1)[-1]
             t = TASKS.get(tid, {})
             if t.get("done"):
-                res = t.get("resolution", "2K")
+                res = str(t.get("resolution", "2k")).lower()
                 dur = t.get("duration", 5)
-                tokens = 243000 if res == "2K" else 108000
+                tokens = 243000 if res == "2k" else 108000
                 self._send(200, json.dumps({
                     "task": {
                         "id": tid,
@@ -955,10 +955,10 @@ class H(BaseHTTPRequestHandler):
                 }).encode())
                 return
             model = body.get("model", "MiniMax-H3")
-            res = body.get("resolution", "768P")
+            res = body.get("resolution", "768p")
             is_max = "max" in model.lower().replace("minimax", "").replace("mini-max", "")
-            # 严格校验 MiniMax-H3-Max 不支持 2K
-            if is_max and res == "2K":
+            # 严格校验 MiniMax-H3-Max 不支持 2k（大小写都拒，官方枚举为小写）
+            if is_max and res.lower() == "2k":
                 self._send(400, json.dumps({
                     "base_resp": {"status_code": 1002, "status_msg": "MiniMax-H3-Max does not support 2K resolution"}
                 }).encode())

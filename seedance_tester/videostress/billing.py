@@ -33,9 +33,9 @@ RESOLUTION_PRESETS_16_9: dict[str, tuple[int, int]] = {
 
 def parse_resolution(res_str: str | None, ratio: str = "16:9") -> tuple[int, int]:
     """解析分辨率参数字符串为 (width, height)
-    支持格式：
+    支持格式（预设键全小写，输入统一 lower 后匹配）：
     - "1280x720", "1920*1080"
-    - "720p", "1080p", "480p", "2K", "768P"
+    - "720p", "1080p", "480p", "2k", "768p"
     - 结合 ratio 适配横竖屏 (如 9:16)
     """
     if not res_str:

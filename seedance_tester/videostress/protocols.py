@@ -682,8 +682,8 @@ class MiniMaxProtocol(BaseT2VProtocol):
     - 轮询端点: GET /v2/query/video_generation/{id}
     - 业务状态码校验: base_resp.status_code == 0
     - 模型参数自动适配:
-      - MiniMax-H3: 768P / 2K, duration [4, 15]s
-      - MiniMax-H3-Max: 480P / 768P (不支持 2K), duration [5, 15]s
+      - MiniMax-H3: 768p / 2k, duration [4, 15]s
+      - MiniMax-H3-Max: 480p / 768p (不支持 2k), duration [5, 15]s
     """
 
     name = "minimax"
@@ -692,24 +692,26 @@ class MiniMaxProtocol(BaseT2VProtocol):
         return _normalize_minimax_base(base_url)
 
     def _adapt_minimax_params(self, model: str, extra: dict[str, Any]) -> tuple[str, int, str]:
-        raw_res = str(extra.get("resolution") or extra.get("size") or "720p").upper()
+        raw_res = str(extra.get("resolution") or extra.get("size") or "720p").lower()
         raw_dur = int(extra.get("duration") or extra.get("duration_s") or extra.get("seconds") or 5)
         ratio = str(extra.get("ratio") or extra.get("aspect_ratio") or "16:9")
 
-        is_max = "max" in model.lower()
+        # 排除 MiniMax 品牌前缀自带的 "max"（与质检侧 _is_minimax_max 同口径），
+        # 否则 "MiniMax-H3" 会被误判成 H3-Max（分辨率/时长档位全错）
+        is_max = "max" in model.lower().replace("minimax", "").replace("mini-max", "")
         if is_max:
-            # MiniMax-H3-Max 支持 480P 与 768P (不支持 2K，若输入 1080P/2K 降为 768P)
+            # MiniMax-H3-Max 支持 480p 与 768p (不支持 2k，若输入 1080p/2k 降为 768p)
             if "480" in raw_res:
-                final_res = "480P"
+                final_res = "480p"
             else:
-                final_res = "768P"
+                final_res = "768p"
             final_dur = max(5, min(15, raw_dur))
         else:
-            # MiniMax-H3 支持 768P 与 2K (默认 2K)
+            # MiniMax-H3 支持 768p 与 2k (默认 2k)
             if "720" in raw_res or "768" in raw_res:
-                final_res = "768P"
+                final_res = "768p"
             else:
-                final_res = "2K"
+                final_res = "2k"
             final_dur = max(4, min(15, raw_dur))
 
         return final_res, final_dur, ratio
