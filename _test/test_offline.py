@@ -891,6 +891,10 @@ def test_authenticity():
     check("超分管线 1256x720 报疑", authenticity.size_issue("ark", "720p", 1256, 720) is not None)
     check("竖排 720x1280 放行", authenticity.size_issue("ark", "720p", 720, 1280) is None)
     check("2k 无官方尺寸口径不判", authenticity.size_issue("ark", "2k", 2048, 1152) is None)
+    # 1080p 的 1088 变体：H.264 16px 宏块对齐的合法出片（skywork-h3 实测 1920x1088）
+    check("1080p 16px 对齐 1920x1088 放行", authenticity.size_issue("channel", "1080p", 1920, 1088) is None)
+    check("1080p 竖排 1088x1920 放行", authenticity.size_issue("channel", "1080p", 1088, 1920) is None)
+    check("1080p 非对齐 1920x1096 仍报疑", authenticity.size_issue("channel", "1080p", 1920, 1096) is not None)
 
     # minimax 专用尺寸表：须传模型映射后的官方档位——请求 720p 对 H3 实际是 768p 档
     check("minimax 768p 档 1366x768 放行（H3 官方出片）",
