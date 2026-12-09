@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from . import analyzer, authenticity, billing, ensure_utf8_stdio, scorer
 from .analyzer import ProbeError
-from .client import ApiError, BaseClient, make_client, upstream_task_id_from_raw
+from .client import ApiError, BaseClient, _map_minimax_resolution, make_client, upstream_task_id_from_raw
 from .config import ApiConf, BaselineConf, RESOLUTIONS, VALID_API_TYPES, Target, VlmConf, _parse_aspect_ratio, ratio_dims
 
 # 与 run.py 的 resolution_wh 同口径：分辨率只按目标配置，没有全局设置
@@ -242,13 +242,19 @@ def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
                 log(f"视频指纹计算失败（不影响评分）: {fp_err}")
             c2pa = authenticity.c2pa_scan(data)
             c2pa_mis = authenticity.c2pa_mismatch(target.model, c2pa.get("model_name"))
+            # 尺寸断言用映射后的官方档位：minimax 请求 720p/1080p 经模型映射成
+            # 768p/2k（H3 系官方枚举，768p 实测 1366x768），照请求档位断言会
+            # 把官方出片误报成"后处理放大/裁切"
+            size_tier = req.get("resolution")
+            if target.api.type == "minimax":
+                size_tier = _map_minimax_resolution(target.model, size_tier)
             auth = {
                 "task_id_format": authenticity.task_id_issue(target.api.type, sub.task_id),
                 "missing_audio": authenticity.audio_issue(target.api.type, meta.get("audio_streams")),
                 "stale_frames": authenticity.stale_frames_issue(fp) if fp else None,
                 "fps_overdrive": authenticity.fps_issue(target.api.type, req.get("fps"), meta.get("fps")),
                 "nonstandard_size": authenticity.size_issue(
-                    target.api.type, req.get("resolution"), meta.get("width"), meta.get("height")),
+                    target.api.type, size_tier, meta.get("width"), meta.get("height")),
                 "c2pa": {"present": bool(c2pa.get("present")),
                          "model_name": c2pa.get("model_name"),
                          "mismatch": c2pa_mis},

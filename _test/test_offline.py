@@ -891,6 +891,16 @@ def test_authenticity():
     check("竖排 720x1280 放行", authenticity.size_issue("ark", "720p", 720, 1280) is None)
     check("2k 无官方尺寸口径不判", authenticity.size_issue("ark", "2k", 2048, 1152) is None)
 
+    # minimax 专用尺寸表：须传模型映射后的官方档位——请求 720p 对 H3 实际是 768p 档
+    check("minimax 768p 档 1366x768 放行（H3 官方出片）",
+          authenticity.size_issue("minimax", "768p", 1366, 768) is None)
+    check("minimax 768p 档 1280x720 报疑（非官方尺寸）",
+          authenticity.size_issue("minimax", "768p", 1280, 720) is not None)
+    check("minimax 2k 档 2560x1440 放行", authenticity.size_issue("minimax", "2k", 2560, 1440) is None)
+    check("minimax 480p 档 854x480 放行", authenticity.size_issue("minimax", "480p", 854, 480) is None)
+    # 未映射的请求档位（720p/1080p）在 minimax 表无口径，宁可放过不误报
+    check("minimax 请求档位 720p 无口径不判", authenticity.size_issue("minimax", "720p", 1366, 768) is None)
+
     # 视频指纹：对 mock 合成视频算 dHash——形状与值域校验
     from seedance_tester.config import Target, ApiConf
     from seedance_tester.client import make_client

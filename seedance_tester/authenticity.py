@@ -57,6 +57,14 @@ OFFICIAL_SIZES: Dict[str, list] = {
     "720p": [(1280, 720), (720, 1280)],
     "1080p": [(1920, 1080), (1080, 1920)],
 }
+# MiniMax（api_type=minimax）专用：键 = **映射后的官方枚举**（768p/2k/480p，
+# 见 client._map_minimax_resolution；调用方须先做模型映射再传入）。
+# 768p 实测实锤（1366x768，2026-11-05）；2k/480p 按 16:9 官方口径，实测有出入再补。
+MINIMAX_OFFICIAL_SIZES: Dict[str, list] = {
+    "480p": [(854, 480), (480, 854)],
+    "768p": [(1366, 768), (768, 1366)],
+    "2k": [(2560, 1440), (1440, 2560)],
+}
 _SIZE_TOLERANCE_PX = 2
 
 # C2PA 扫描窗口（清单位于 mdat 之前，实测偏移 ~21KB，128KB 窗口足够）
@@ -224,10 +232,14 @@ def size_issue(api_type: str, resolution: Optional[str],
 
     原生生成必然落在官方尺寸表；不在表内（如超分管线的 1256x720）= 后处理指纹。
     表外档位（2k/1440p/2160p/4k 等无官方尺寸口径）不校验。
+    api_type=minimax 须传**模型映射后的官方档位**（768p/2k/480p，见
+    client._map_minimax_resolution）——请求档位 720p/1080p 对 H3 是另一档，
+    照请求档位断言会把官方出片（如 768p=1366x768）误报成放大/裁切。
     """
     if not width or not height:
         return None
-    table = OFFICIAL_SIZES.get(str(resolution or "").strip().lower())
+    sizes = MINIMAX_OFFICIAL_SIZES if api_type == "minimax" else OFFICIAL_SIZES
+    table = sizes.get(str(resolution or "").strip().lower())
     if table is None:
         return None
     for ow, oh in table:
