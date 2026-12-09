@@ -824,6 +824,7 @@ def test_authenticity():
     import tempfile
     from pathlib import Path
     from seedance_tester import authenticity, analyzer
+    from seedance_tester.client import _is_hailuo, _map_hailuo_resolution
 
     # 任务 ID 规范表：有官方口径的协议严格校验，无口径的不校验
     check("ark 合规 cgt- 放行", authenticity.task_id_issue("ark", "cgt-2026x") is None)
@@ -900,6 +901,16 @@ def test_authenticity():
     check("minimax 480p 档 854x480 放行", authenticity.size_issue("minimax", "480p", 854, 480) is None)
     # 未映射的请求档位（720p/1080p）在 minimax 表无口径，宁可放过不误报
     check("minimax 请求档位 720p 无口径不判", authenticity.size_issue("minimax", "720p", 1366, 768) is None)
+
+    # openai_video + Hailuo 系：请求 720p 官方出 768p（同 minimax 的映射后断言口径）
+    check("Hailuo 判型", _is_hailuo("MiniMax-Hailuo-2.3") and not _is_hailuo("MiniMax-H3"))
+    check("Hailuo 720p→768p 映射", _map_hailuo_resolution("720p") == "768p")
+    check("Hailuo 768p 档 1366x768 放行（openai_video 映射后）",
+          authenticity.size_issue("openai_video", _map_hailuo_resolution("720p"), 1366, 768) is None)
+    check("Hailuo 1080p 档 1920x1080 放行",
+          authenticity.size_issue("openai_video", _map_hailuo_resolution("1080p"), 1920, 1080) is None)
+    check("openai_video 直查请求档位 720p 仍报疑（须先映射）",
+          authenticity.size_issue("openai_video", "720p", 1366, 768) is not None)
 
     # 视频指纹：对 mock 合成视频算 dHash——形状与值域校验
     from seedance_tester.config import Target, ApiConf

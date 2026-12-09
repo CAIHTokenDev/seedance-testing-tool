@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from . import analyzer, authenticity, billing, ensure_utf8_stdio, scorer
 from .analyzer import ProbeError
-from .client import ApiError, BaseClient, _map_minimax_resolution, make_client, upstream_task_id_from_raw
+from .client import ApiError, BaseClient, _is_hailuo, _map_hailuo_resolution, _map_minimax_resolution, make_client, upstream_task_id_from_raw
 from .config import ApiConf, BaselineConf, RESOLUTIONS, VALID_API_TYPES, Target, VlmConf, _parse_aspect_ratio, ratio_dims
 
 # 与 run.py 的 resolution_wh 同口径：分辨率只按目标配置，没有全局设置
@@ -242,12 +242,14 @@ def run_case(client: BaseClient, target: Target, case: Dict[str, Any],
                 log(f"视频指纹计算失败（不影响评分）: {fp_err}")
             c2pa = authenticity.c2pa_scan(data)
             c2pa_mis = authenticity.c2pa_mismatch(target.model, c2pa.get("model_name"))
-            # 尺寸断言用映射后的官方档位：minimax 请求 720p/1080p 经模型映射成
-            # 768p/2k（H3 系官方枚举，768p 实测 1366x768），照请求档位断言会
-            # 把官方出片误报成"后处理放大/裁切"
+            # 尺寸断言用映射后的官方档位：适配器把请求档位换算成模型官方枚举时
+            # （minimax H3 系 720p/1080p→768p/2k、openai_video 的 Hailuo 系
+            # 720p→768p），照请求档位断言会把官方出片误报成"后处理放大/裁切"
             size_tier = req.get("resolution")
             if target.api.type == "minimax":
                 size_tier = _map_minimax_resolution(target.model, size_tier)
+            elif target.api.type == "openai_video" and _is_hailuo(target.model):
+                size_tier = _map_hailuo_resolution(size_tier)
             auth = {
                 "task_id_format": authenticity.task_id_issue(target.api.type, sub.task_id),
                 "missing_audio": authenticity.audio_issue(target.api.type, meta.get("audio_streams")),
