@@ -1,0 +1,66 @@
+{
+  "profile": "skywork-h3",
+  "inputs": {
+    "model": "skywork-h3",
+    "prompt": "A cinematic sunrise over the ocean, slow camera push-in",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/openapi/v1/videos/skywork-h3/video_generations",
+  "submit_body": {
+    "model": "skywork-h3",
+    "content": [
+      {
+        "type": "text",
+        "text": "A cinematic sunrise over the ocean, slow camera push-in"
+      }
+    ],
+    "duration": 5,
+    "resolution": "720P",
+    "ratio": "16:9",
+    "watermark": false
+  },
+  "submit_response": {
+    "task_id": "gen_914dc8a3a1cc45f4b7e678082d6647e6"
+  },
+  "poll_method": "GET",
+  "poll_path": "/openapi/v1/videos/skywork-h3/video_generations/gen_914dc8a3a1cc45f4b7e678082d6647e6",
+  "poll_response": {
+    "task": {
+      "id": "gen_914dc8a3a1cc45f4b7e678082d6647e6",
+      "object": "video.generation",
+      "status": "succeeded",
+      "model": "skywork-h3",
+      "created": 1792723380,
+      "usage": {
+        "cost": 2.5,
+        "total_seconds": 5,
+        "input_seconds": 0,
+        "output_seconds": 5,
+        "input_image_count": 0
+      },
+      "resolution": "720P",
+      "ratio": "16:9",
+      "duration": 5,
+      "content": {
+        "url": "https://static.skyproduction.cn/openapi/video/gen_914dc8a3a1cc45f4b7e678082d6647e6/result.mp4"
+      },
+      "task_type": "generation",
+      "modality": "video"
+    }
+  },
+  "expected": {
+    "task_id": "gen_914dc8a3a1cc45f4b7e678082d6647e6",
+    "state": "SUCCESS",
+    "video_url": "https://static.skyproduction.cn/openapi/video/gen_914dc8a3a1cc45f4b7e678082d6647e6/result.mp4",
+    "usage": {
+      "cost": 2.5,
+      "total_seconds": 5,
+      "input_seconds": 0,
+      "output_seconds": 5,
+      "input_image_count": 0
+    }
+  }
+}

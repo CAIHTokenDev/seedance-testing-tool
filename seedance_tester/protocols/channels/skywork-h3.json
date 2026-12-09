@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "id": "skywork-h3",
+  "label": "昆仑万维 Skywork H3（video_generations）",
+  "description": "Skywork H3 新对外接口：创建 POST /openapi/v1/videos/skywork-h3/video_generations 返回 {task_id}；查询 GET 同路径/{id} 返回嵌套 {task:{status,content.url,usage,error}}；状态 queued/running/succeeded/failed/timeout；分辨率 480P/720P/768P/1080P，时长默认 5s，ratio 必填（纯文本须固定比例）。国内 api-v6.skyproduction.cn、海外 api-v6.skyproduction.ai，按部署地改 Base URL。",
+  "base_path_policy": "exact",
+  "asset_family": "direct",
+  "base_url": "https://api-v6.skyproduction.cn",
+  "video_model": "skywork-h3",
+  "video_resolution": "720p",
+  "definition": {
+    "version": 1,
+    "auth": {
+      "plugin": "bearer"
+    },
+    "video": {
+      "supports_image": true,
+      "submit": {
+        "method": "POST",
+        "path": "/openapi/v1/videos/skywork-h3/video_generations",
+        "body": {
+          "model": {
+            "$from": "model"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": {
+                "$from": "prompt"
+              }
+            },
+            {
+              "$when": "reference",
+              "value": {
+                "type": "image_url",
+                "role": "reference_image",
+                "image_url": {
+                  "url": {
+                    "$from": "reference"
+                  }
+                }
+              }
+            }
+          ],
+          "duration": {
+            "$from": "duration_s",
+            "type": "integer"
+          },
+          "resolution": {
+            "$from": "resolution",
+            "map": {
+              "480p": "480P",
+              "720p": "720P",
+              "768p": "768P",
+              "1080p": "1080P"
+            }
+          },
+          "ratio": {
+            "$from": "aspect_ratio"
+          },
+          "watermark": false
+        },
+        "response": {
+          "task_id": "/task_id",
+          "error": "/error/message"
+        }
+      },
+      "poll": {
+        "method": "GET",
+        "path": "/openapi/v1/videos/skywork-h3/video_generations/{task_id}",
+        "response": {
+          "task_id": "/task/id",
+          "status": "/task/status",
+          "state_map": {
+            "queued": "WAITING",
+            "running": "WAITING",
+            "succeeded": "SUCCESS",
+            "failed": "FAILED",
+            "timeout": "FAILED"
+          },
+          "video_url": "/task/content/url",
+          "usage": "/task/usage",
+          "error": "/task/error/message"
+        }
+      }
+    }
+  }
+}
