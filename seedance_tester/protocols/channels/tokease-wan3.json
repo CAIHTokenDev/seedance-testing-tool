@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "id": "tokease-wan3",
+  "label": "万相 3.0（Tokease / TokenFactory 中转）",
+  "description": "Tokease（Token 聚合分发平台，自部署）的 wan3.0 视频接口：创建 POST /v1/video/generations 返回 {id,status:queued,progress}；查询 GET /v1/video/generations/{id} 返回 status=queued/in_progress/completed/failed、出片 output.video_url、计费 usage（duration/output_video_duration/SR/ratio）；模型 wan3.0-video 或 wan3.0-video-prime；resolution 480P/720P/1080P（默认 1080P），ratio 默认 adaptive；音轨走 metadata.generate_audio（默认 true）。Base URL 按控制台/部署域名填写（只填主机根地址，不要带 /v1）。",
+  "base_path_policy": "exact",
+  "asset_family": "direct",
+  "base_url": "",
+  "requires_base_url": true,
+  "video_model": "wan3.0-video",
+  "video_resolution": "720p",
+  "definition": {
+    "version": 1,
+    "auth": {
+      "plugin": "bearer"
+    },
+    "video": {
+      "supports_image": true,
+      "submit": {
+        "method": "POST",
+        "path": "/v1/video/generations",
+        "body": {
+          "model": {
+            "$from": "model"
+          },
+          "prompt": {
+            "$from": "prompt"
+          },
+          "duration": {
+            "$from": "duration_s",
+            "type": "integer"
+          },
+          "resolution": {
+            "$from": "resolution",
+            "map": {
+              "480p": "480P",
+              "720p": "720P",
+              "1080p": "1080P"
+            }
+          },
+          "ratio": {
+            "$from": "aspect_ratio"
+          },
+          "images": {
+            "$when": "reference",
+            "value": [
+              {
+                "$from": "reference"
+              }
+            ]
+          },
+          "metadata": {
+            "generate_audio": true,
+            "watermark": false,
+            "video_image_mode": {
+              "$when": "reference",
+              "value": "reference"
+            }
+          }
+        },
+        "response": {
+          "task_id": "/id",
+          "error": "/error/message"
+        }
+      },
+      "poll": {
+        "method": "GET",
+        "path": "/v1/video/generations/{task_id}",
+        "response": {
+          "task_id": "/id",
+          "status": "/status",
+          "state_map": {
+            "queued": "WAITING",
+            "in_progress": "WAITING",
+            "completed": "SUCCESS",
+            "failed": "FAILED"
+          },
+          "video_url": "/output/video_url",
+          "usage": "/usage",
+          "error": "/error/message"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "profile": "tokease-wan3",
+  "base_url": "https://gateway.tokease.example",
+  "inputs": {
+    "model": "wan3.0-video",
+    "prompt": "一只小猫在月光下的屋顶上奔跑，电影级画质，流畅运镜",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/v1/video/generations",
+  "submit_body": {
+    "model": "wan3.0-video",
+    "prompt": "一只小猫在月光下的屋顶上奔跑，电影级画质，流畅运镜",
+    "duration": 5,
+    "resolution": "720P",
+    "ratio": "16:9",
+    "metadata": {
+      "generate_audio": true,
+      "watermark": false
+    }
+  },
+  "submit_response": {
+    "id": "task_8f14e45fceea167a5a36dedd",
+    "object": "video.generation",
+    "model": "wan3.0-video",
+    "status": "queued",
+    "progress": 0,
+    "created_at": "2026-12-10T02:00:00Z",
+    "error": null
+  },
+  "poll_method": "GET",
+  "poll_path": "/v1/video/generations/task_8f14e45fceea167a5a36dedd",
+  "poll_response": {
+    "id": "task_8f14e45fceea167a5a36dedd",
+    "object": "video.generation",
+    "model": "wan3.0-video",
+    "status": "completed",
+    "progress": 100,
+    "created_at": "2026-12-10T02:00:00Z",
+    "completed_at": "2026-12-10T02:05:12Z",
+    "output": {
+      "video_url": "https://static.tokease.example/videos/task_8f14e45fceea167a5a36dedd.mp4"
+    },
+    "usage": {
+      "duration": 5,
+      "output_video_duration": 5,
+      "video_count": 1,
+      "SR": 720,
+      "ratio": "16:9"
+    },
+    "error": null
+  },
+  "expected": {
+    "task_id": "task_8f14e45fceea167a5a36dedd",
+    "state": "SUCCESS",
+    "video_url": "https://static.tokease.example/videos/task_8f14e45fceea167a5a36dedd.mp4",
+    "usage": {
+      "duration": 5,
+      "output_video_duration": 5,
+      "video_count": 1,
+      "SR": 720,
+      "ratio": "16:9"
+    }
+  }
+}

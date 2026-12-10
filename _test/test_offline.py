@@ -916,6 +916,23 @@ def test_authenticity():
     check("openai_video 直查请求档位 720p 仍报疑（须先映射）",
           authenticity.size_issue("openai_video", "720p", 1366, 768) is not None)
 
+    # tokease-wan3 声明式渠道：文本报文（resolution 大写下发、无 images）
+    # 与参考图报文（images + metadata.video_image_mode=reference）两条形态
+    from seedance_tester.protocol_generation import ChannelProfile
+    _tk = ChannelProfile.resolve("tokease-wan3")
+    _tk_text = _tk.payload("wan3.0-video", "p",
+                           {"duration_s": 5, "resolution": "720p", "aspect_ratio": "16:9"})
+    check("tokease-wan3 文本报文 720P 且不带 images",
+          _tk_text["resolution"] == "720P" and "images" not in _tk_text
+          and _tk_text["metadata"] == {"generate_audio": True, "watermark": False})
+    _tk_ref = _tk.payload("wan3.0-video", "p",
+                          {"duration_s": 5, "resolution": "1080p", "aspect_ratio": "adaptive"},
+                          image_url="https://example.com/a.png")
+    check("tokease-wan3 参考图报文 images + reference 模式",
+          _tk_ref["resolution"] == "1080P"
+          and _tk_ref["images"] == ["https://example.com/a.png"]
+          and _tk_ref["metadata"]["video_image_mode"] == "reference")
+
     # 视频指纹：对 mock 合成视频算 dHash——形状与值域校验
     from seedance_tester.config import Target, ApiConf
     from seedance_tester.client import make_client

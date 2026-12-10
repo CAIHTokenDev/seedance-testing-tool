@@ -147,7 +147,7 @@ python -X utf8 _test/test_asset_smoke.py
 
 失败语义（2026-10-20 起）：**失败不中止**。某步失败只记该步 FAIL，依赖它的后续步骤记 SKIP（`detail` 注明前置原因，不计失败），自包含步骤（11/12 隔离删除）照常执行——一次运行暴露所有独立问题。退出码 `1` 表示有步骤失败。
 
-**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，注册表共 14 档：
+**接口协议**（2026-10-21 起）：`protocol` 配置项（或 `--protocol` / 环境变量 `PROTOCOL`）决定端点形态，注册表共 17 档：
 
 | 协议 | 素材库 | 视频生成 | 默认 base_url | 默认模型 |
 |---|---|---|---|---|
@@ -166,6 +166,7 @@ python -X utf8 _test/test_asset_smoke.py
 | `sky-video`（昆仑万维 SP AI） | 直出（文档仅说明"素材 active 后可用 `asset://`"，无上传端点） | 方舟报文同族：`/openapi/v1/videos/generations`（`content[]`+`role`+`ratio`，创建回 **202**，出片在 **`data[].url`**）；提交**必须带 `Idempotency-Key` 头**（客户端自动生成 uuid）；终态含 **`timeout`**；文档默认 720p | `https://api-v6.skyproduction.cn`（海外 `.ai`） | `sky-video-2` |
 | `happywan`（千问AI HappyWan，DashScope 兼容） | 直出（声明式 `definition`：首帧参考走 `input.media[].url`，仅支持 first_frame 形态） | DashScope 异步格式：`POST /api/v1/services/aigc/video-generation/video-synthesis`（**必须带 `X-DashScope-Async: enable` 头**，`parameters.resolution` 大写 P、`duration` 整数秒、`audio`/`reference_task_type` 官方默认直填）；查询 `GET /api/v1/tasks/{task_id}`，状态 `PENDING/RUNNING/SUCCEEDED/FAILED/CANCELED/UNKNOWN`（**UNKNOWN=失败终态**，该接口以 200+UNKNOWN 代替 404）。最长 45s、按秒计费（480P/720P/1080P = ¥0.3/0.6/1.2 每秒）。质检/压测也可不走本渠道，直接用接口模式 `wan-dashscope`（同一报文，零适配） | `https://cn-beijing.maas.qianwenaiapi.com` | `happywan` |
 | `skywork-h3`（昆仑万维 Skywork H3，video_generations 新接口） | 直出（content[] 支持首帧/尾帧/参考图/参考视频/参考音频；冒烟用 `reference_image`） | `POST /openapi/v1/videos/skywork-h3/video_generations` 返回 `{task_id}`；查询同路径 `/{id}` 返回嵌套 `task`：状态 `queued/running/succeeded/failed/timeout`，出片 `task.content.url`，计费 `task.usage`（cost/total_seconds/output_seconds）。分辨率仅 480P/720P/768P/1080P（**大写下发**），ratio 必填、纯文本须固定比例，`Idempotency-Key` 可选（不传由服务端生成）。另有 MiniMax 形态兼容路径 `POST /openapi/v1/videos/skywork-h3/v2/video_generation` + `GET /v2/query/video_generation/{id}`（参数与返回一致） | 国内 `https://api-v6.skyproduction.cn`（海外 `.ai`） | `skywork-h3` |
+| `tokease-wan3`（Tokease / TokenFactory 中转的万相 3.0） | 直出（参考图走 `images[]` + `metadata.video_image_mode=reference`） | `POST /v1/video/generations` 返回 `{id, status: queued, progress}`；查询 `GET /v1/video/generations/{id}` → 状态 `queued/in_progress/completed/failed`，出片 `output.video_url`，计费 `usage`（duration/output_video_duration/SR/ratio）。模型 `wan3.0-video` / `wan3.0-video-prime`；分辨率 480P/720P/1080P（**大写下发**），ratio 默认 `adaptive`；音轨由 `metadata.generate_audio` 控制（默认 true）。Base URL 按控制台/部署域名填主机根（**不要带 `/v1`**） | 无默认（自部署，按租户填） | `wan3.0-video` |
 | `custom`（自定义协议档案） | 由 `protocol_profile` 档案提供 | 由 `protocol_profile` 档案提供 | 档案必填 | 档案必填 |
 
 素材库 Action 同族协议（gateway/ztuo/xinlingxi/tokenlio/ark-assets）的信封完全同族（PascalCase + `Result`/`ResponseMetadata`），只有路径与列表过滤字段形态不同；`seedance-max`/`doubao-seedance-max` 为 REST 句柄族，`ark`/`lumi` 直出不触素材面，`sandai`/`sandai-native` 为 multipart 文件直传族（同一素材面、两套视频报文族）。`custom` 的全部维度来自 `protocol_profile`（平台只读探测 `POST /api/v1/asset-smoke/probe` 可回填档案，CLI 也可 `--protocol-profile` 传内联 JSON）。**协议清单与维度声明的唯一权威是 `seedance_tester/protocols/channels/*.json` 渠道包（公共模板继承在 `templates/`；声明式收发映射与鉴权插件见 `seedance_tester/protocols/README.md`）**：新增同族协议只需增加一个渠道文件（端点路径、素材族、视频报文族、默认 base_url/模型，可用 `extends` 继承模板或 `definition` 声明差异），客户端代码零改动；平台侧协议名只做格式校验、前端协议下拉随运行时目录自动出现，均不随协议发版。`base_url` 与 `video.model` 未显式配置时跟随协议取默认，显式配置则覆盖（声明式渠道的 `base_path_policy` 固定 exact、保留全部路径前缀）。
