@@ -35,6 +35,7 @@ from .video_client import upstream_task_id
 from .settings import Settings
 from ..protocol_assets import AssetCapabilities, ResourceLedger
 from ..protocol_urls import profile_base
+from ..protocol_plugins import HeaderValueError
 from .video_client import VideoClient, make_video_client
 
 EXIT_OK = 0
@@ -1894,6 +1895,10 @@ def main(argv=None) -> int:
         return EXIT_OK
     try:
         return run_smoke(args)
+    except HeaderValueError as exc:
+        # 凭据/请求头编码错误：消息只含字段名与位置，不含密钥原文，可直接展示
+        print(f"❌ {exc}", file=sys.stderr)
+        return EXIT_CONFIG
     except (ValueError, TypeError, OSError) as exc:
         # 配置错误保持 CLI 的退出码约定；不打印配置原文或可能包含密钥的异常值。
         print(f"❌ 配置加载失败（{type(exc).__name__}），请检查 YAML 字段类型与文件权限", file=sys.stderr)

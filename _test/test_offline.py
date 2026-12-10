@@ -933,6 +933,23 @@ def test_authenticity():
           and _tk_ref["images"] == ["https://example.com/a.png"]
           and _tk_ref["metadata"]["video_image_mode"] == "reference")
 
+    # 凭据编码：HTTP 头只支持 latin-1。中文/全角 Key 必须在发包前转成可读错误，
+    # 而不是让 requests 抛裸 UnicodeEncodeError（'latin-1' codec can't encode ...）
+    try:
+        _tk.request("https://gateway.tokease.example", api_key="你的API密钥请填写在这里",
+                    payload=_tk_text)
+        check("中文 API Key 在发包前拦截", False)
+    except ValueError as exc:
+        check("中文 API Key 在发包前拦截并说明非 ASCII",
+              "非 ASCII" in str(exc) and "api_key" in str(exc), str(exc))
+    try:
+        _tk.request("https://gateway.tokease.example", api_key="sk-good\nX-Bad: 1",
+                    payload=_tk_text)
+        check("API Key 控制字符在发包前拦截", False)
+    except ValueError as exc:
+        check("API Key 控制字符在发包前拦截并说明控制字符",
+              "控制字符" in str(exc), str(exc))
+
     # 视频指纹：对 mock 合成视频算 dHash——形状与值域校验
     from seedance_tester.config import Target, ApiConf
     from seedance_tester.client import make_client

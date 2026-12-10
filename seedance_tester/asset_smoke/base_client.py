@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 import requests
 from ..protocol_urls import join_endpoint
 from ..protocol_transport import ChannelSession
+from ..protocol_plugins import require_latin1
 
 _HDR_DROP = {"set-cookie"}
 _HDR_VALUE_LIMIT = 256
@@ -138,6 +139,7 @@ class BaseClient:
                  request_signer=None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key.strip()
+        require_latin1("API Key", self.api_key)
         self.timeout = timeout
         self.recorder = recorder or ExchangeRecorder()
         # 请求签名钩子（火山官方素材库 AK/SK 签名等）：callable(method, url,

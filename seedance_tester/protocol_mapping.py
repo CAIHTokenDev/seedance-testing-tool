@@ -132,7 +132,7 @@ def context_for(model="", prompt="", params=None, **extra):
 
 def build_request(operation, base, context, auth, credentials, extra_headers=None, *, body_override=MISSING):
     """方法、路径、查询和请求体同源生成；签名覆盖实际发送的 UTF-8 字节。"""
-    from .protocol_plugins import apply_auth
+    from .protocol_plugins import apply_auth, require_latin1
     context = {"operation_id": uuid.uuid4().hex, **context}
     path = operation["path"]
     for key in re.findall(r"\{([a-z_]+)\}", path):
@@ -155,6 +155,10 @@ def build_request(operation, base, context, auth, credentials, extra_headers=Non
     else:
         data = b""
     headers = apply_auth(auth, credentials, method, url, data, headers)
+    # 声明的自定义头可能把 prompt 等输入放进头里；HTTP 头只能 latin-1，
+    # 提前报可读错误，避免 requests 抛裸 UnicodeEncodeError。
+    for name, value in headers.items():
+        require_latin1(f"请求头 {name}", value)
     wire = {"method": method, "url": url, "headers": headers}
     if body is not None:
         wire["data"] = data if operation.get("encoding", "json") == "json" else body

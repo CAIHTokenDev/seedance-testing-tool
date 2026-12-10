@@ -15,6 +15,7 @@ import time
 from typing import Any
 import httpx
 from ..protocol_transport import RETRYABLE_POLL_STATUSES, fetch_media_async
+from ..protocol_plugins import require_latin1
 
 from .billing import audit_billing
 from .config import BenchmarkConfig
@@ -29,6 +30,11 @@ class T2VRunner:
     def __init__(self, config: BenchmarkConfig, client: httpx.AsyncClient):
         self.config = config
         self.client = client
+        # 压测协议在各自适配器里手工拼 Authorization；这里统一先校验编码，
+        # 中文/全角 Key 直接给可读错误，而不是 httpx/requests 的 latin-1 异常。
+        require_latin1("API Key", config.endpoint.api_key)
+        for name, value in (config.endpoint.headers or {}).items():
+            require_latin1(f"请求头 {name}", value)
         # 根据配置获取协议适配器实例
         self.protocol_name = config.endpoint.protocol or "standard_t2v"
         self.protocol: BaseT2VProtocol = get_t2v_protocol(self.protocol_name,

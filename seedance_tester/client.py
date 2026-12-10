@@ -32,6 +32,7 @@ from .protocol_urls import origin, legacy_base, join_endpoint
 from .protocol_transport import ChannelSession, fetch_media, RETRYABLE_POLL_STATUSES
 
 from .config import VALID_API_TYPES, Target
+from .protocol_plugins import require_latin1
 
 
 class ApiError(RuntimeError):
@@ -258,6 +259,9 @@ class BaseClient:
 
     def __init__(self, target: Target):
         self.t = target
+        # HTTP 头发包前先校验凭据：中文/全角字符会让 requests 抛裸
+        # UnicodeEncodeError（'latin-1' codec ...），平台只看到编码错误难以定位。
+        require_latin1("API Key", target.api_key)
         self.session = ChannelSession()
         if target.api_key:
             self.session.headers.update({"Authorization": f"Bearer {target.api_key}"})
