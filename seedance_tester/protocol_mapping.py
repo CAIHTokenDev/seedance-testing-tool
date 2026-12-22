@@ -135,11 +135,12 @@ def build_request(operation, base, context, auth, credentials, extra_headers=Non
     from .protocol_plugins import apply_auth, require_latin1
     context = {"operation_id": uuid.uuid4().hex, **context}
     path = operation["path"]
+    literal = operation.get("path_quote") == "literal"
     for key in re.findall(r"\{([a-z_]+)\}", path):
         value = context.get(key, MISSING)
         if value is MISSING or value in (None, ""):
             raise ValueError(f"端点缺少必需输入：{key}")
-        path = path.replace("{" + key + "}", quote(str(value), safe=""))
+        path = path.replace("{" + key + "}", str(value) if literal else quote(str(value), safe=""))
     url = join_endpoint(base, path, mode=operation.get("path_mode", "append"))
     query = render(operation.get("query", {}), context)
     if query:
@@ -172,13 +173,22 @@ def extract_response(operation, raw, status_code):
     if not isinstance(raw, dict):
         return {"error": "响应须为 JSON 对象"}
     code = mapping.get("business_code")
+    business_ok = False
     if code:
         actual = pointer(raw, code["path"])
         if actual is MISSING or not any(type(actual) is type(accepted) and actual == accepted for accepted in code["accepted"]):
             error = pointer(raw, mapping.get("error", "/error/message"), "业务错误")
             return {"error": str(error)}
-    fields = ("task_id", "status", "video_url", "usage", "error", "asset_id", "name")
+        business_ok = True  # 业务码是权威成功信号：body 自带的 message 字段不算错误
+    fields = ("task_id", "status", "video_url", "usage", "error", "asset_id", "name", "done")
     result = {key: pointer(raw, mapping[key], None) for key in fields if key in mapping}
+    # done 布尔态（Gemini/Veo 一类 LRO 协议没有 status 字符串，只有 done+error）：
+    # done=true 视为成功（错误信封由 mapped_task 按 error 降级），否则仍在运行。
+    if "done" in mapping:
+        if pointer(raw, mapping["done"], None) is True:
+            result["state"] = "SUCCESS"
+        else:
+            result["state"] = "WAITING"
     if "state_map" in mapping:
         status = result.get("status")
         if status is None:
@@ -191,6 +201,8 @@ def extract_response(operation, raw, status_code):
                 result["state"] = state
         else:
             result["error"] = "响应状态须为字符串或整数"
+    if business_ok:
+        result.pop("error", None)
     return result
 
 
@@ -207,11 +219,20 @@ def mapped_task(definition, raw, status_code=200, *, submit=False):
     if submit and task_id in (None, ""):
         state, error = "FAILED", error or "提交未返回配置路径对应的任务号"
     video_url = fields.get("video_url")
+    if not video_url and state == "SUCCESS" and not submit:
+        # 成功响应不带视频地址的协议（Sora 2 content 端点一类）：按模板生成，
+        # {task_id} 取任务号；相对路径由客户端按 Base URL 补全。
+        template = definition["video"]["poll"].get("video_url_template")
+        if template and task_id:
+            video_url = template.replace("{task_id}", str(task_id))
     if state == "SUCCESS" and not submit:
-        try:
-            http_url(video_url)
-        except (TypeError, ValueError, AttributeError):
-            state, error = "FAILED", "任务成功但视频地址缺失或无效"
+        if video_url and str(video_url).startswith("/"):
+            pass  # 相对路径：合法，交由下载方拼接 Base URL
+        else:
+            try:
+                http_url(video_url)
+            except (TypeError, ValueError, AttributeError):
+                state, error = "FAILED", "任务成功但视频地址缺失或无效"
     usage = fields.get("usage") or {}
     if not isinstance(usage, dict):
         state, error = "FAILED", "usage 须为对象"

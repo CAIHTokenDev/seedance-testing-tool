@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "id": "openai-sora2",
+  "label": "OpenAI Sora 2（/v1/videos）",
+  "description": "OpenAI Sora 2 官方视频接口：创建 POST /v1/videos（Bearer，model/prompt/seconds/size）；查询 GET /v1/videos/{id}，status=queued/in_progress/completed/failed；成功响应不含视频地址，成片经 video_url_template 指向 GET /v1/videos/{id}/content（同源携带鉴权下载）。模型 sora-2 / sora-2-pro；seconds 仅 4/8/12（其余时长就近取短档）；size 1280x720 等；input_reference 为 multipart 二进制上传，本渠道未覆盖图生视频。",
+  "base_path_policy": "exact",
+  "asset_family": "direct",
+  "base_url": "https://api.openai.com",
+  "video_model": "sora-2",
+  "video_resolution": "720p",
+  "definition": {
+    "version": 1,
+    "auth": {
+      "plugin": "bearer"
+    },
+    "video": {
+      "submit": {
+        "method": "POST",
+        "path": "/v1/videos",
+        "body": {
+          "model": {
+            "$from": "model"
+          },
+          "prompt": {
+            "$from": "prompt"
+          },
+          "seconds": {
+            "$from": "duration_s",
+            "map": {
+              "4": "4",
+              "5": "4",
+              "6": "4",
+              "8": "8",
+              "10": "8",
+              "12": "12",
+              "16": "12",
+              "20": "12"
+            },
+            "default": "4"
+          },
+          "size": {
+            "$from": "resolution",
+            "map": {
+              "480p": "854x480",
+              "720p": "1280x720",
+              "1080p": "1920x1080"
+            },
+            "default": "1280x720"
+          }
+        },
+        "response": {
+          "task_id": "/id",
+          "error": "/error/message"
+        }
+      },
+      "poll": {
+        "method": "GET",
+        "path": "/v1/videos/{task_id}",
+        "response": {
+          "task_id": "/id",
+          "status": "/status",
+          "state_map": {
+            "queued": "WAITING",
+            "in_progress": "WAITING",
+            "completed": "SUCCESS",
+            "failed": "FAILED"
+          },
+          "usage": "/usage",
+          "error": "/error/message"
+        },
+        "video_url_template": "/v1/videos/{task_id}/content"
+      }
+    }
+  }
+}

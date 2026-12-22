@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import dataclasses
 import json
 from typing import Any
 from urllib.parse import urlparse
@@ -1263,6 +1264,7 @@ class ChannelT2VProtocol(BaseT2VProtocol):
         from ..protocol_generation import ChannelProfile
         self.profile = ChannelProfile.resolve(name, profile)
         self.access_key, self.secret_key = access_key, secret_key
+        self._last_base = ""
 
     def build_submit_request(self, base_url, model, prompt, extra, api_key, headers, submit_path=None):
         if submit_path:
@@ -1282,12 +1284,16 @@ class ChannelT2VProtocol(BaseT2VProtocol):
     def build_poll_request(self, base_url, job_id, api_key, headers, query_path=None):
         if query_path:
             raise ValueError("渠道档案端点请在 protocol_profile 中配置")
+        self._last_base = base_url
         wire = self.profile.request(base_url, api_key=api_key, headers=headers, task_id=job_id,
                                     access_key=self.access_key, secret_key=self.secret_key)
         return PollRequestSpec(wire["url"], wire["headers"], wire.get("method", "GET"), wire.get("data"))
 
     def parse_poll_response(self, response_json, status_code):
         result = self.profile.parse(response_json, status_code)
+        if result.video_url and result.video_url.startswith("/") and self._last_base:
+            from urllib.parse import urljoin
+            result = dataclasses.replace(result, video_url=urljoin(self._last_base.rstrip("/") + "/", result.video_url.lstrip("/")))
         node = response_json.get("task") or response_json.get("data") or response_json
         if not isinstance(node, dict):
             node = response_json

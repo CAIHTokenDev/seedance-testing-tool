@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "id": "vidu",
+  "label": "Vidu（生数科技开放 API）",
+  "description": "生数科技 Vidu 官方开放 API（Bearer）：创建 POST /ent/v2/text2video（model 如 viduq2/viduq1，prompt/duration/images）；响应 data.task_id；查询 GET /ent/v2/tasks/{id}/creations，data.status=processing/success/failed，出片 data.creations[0].url。图生视频走独立 /ent/v2/img2video 端点，本渠道未覆盖参考图。",
+  "base_path_policy": "exact",
+  "asset_family": "direct",
+  "base_url": "https://api.vidu.cn",
+  "video_model": "viduq2",
+  "video_resolution": "720p",
+  "definition": {
+    "version": 1,
+    "auth": {
+      "plugin": "bearer"
+    },
+    "video": {
+      "supports_image": false,
+      "submit": {
+        "method": "POST",
+        "path": "/ent/v2/text2video",
+        "body": {
+          "model": {
+            "$from": "model"
+          },
+          "prompt": {
+            "$from": "prompt"
+          },
+          "duration": {
+            "$from": "duration_s",
+            "type": "integer"
+          }
+        },
+        "response": {
+          "task_id": "/data/task_id",
+          "error": "/err_msg"
+        }
+      },
+      "poll": {
+        "method": "GET",
+        "path": "/ent/v2/tasks/{task_id}/creations",
+        "response": {
+          "task_id": "/data/task_id",
+          "status": "/data/status",
+          "state_map": {
+            "created": "WAITING",
+            "queued": "WAITING",
+            "waiting": "WAITING",
+            "processing": "WAITING",
+            "success": "SUCCESS",
+            "failed": "FAILED"
+          },
+          "video_url": "/data/creations/0/url",
+          "error": "/err_msg"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "profile": "openai-sora2",
+  "base_url": "https://api.openai.com",
+  "inputs": {
+    "model": "sora-2",
+    "prompt": "A cat playing piano in a jazz bar",
+    "duration_s": 8,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/v1/videos",
+  "submit_body": {
+    "model": "sora-2",
+    "prompt": "A cat playing piano in a jazz bar",
+    "seconds": "8",
+    "size": "1280x720"
+  },
+  "submit_response": {
+    "id": "video_68f10c5428708190a98980c2d2b21a78",
+    "object": "video",
+    "model": "sora-2",
+    "status": "queued",
+    "progress": 0,
+    "seconds": "8",
+    "size": "1280x720",
+    "error": null
+  },
+  "poll_method": "GET",
+  "poll_path": "/v1/videos/video_68f10c5428708190a98980c2d2b21a78",
+  "poll_response": {
+    "id": "video_68f10c5428708190a98980c2d2b21a78",
+    "object": "video",
+    "model": "sora-2",
+    "status": "completed",
+    "progress": 100,
+    "seconds": "8",
+    "size": "1280x720",
+    "error": null
+  },
+  "expected": {
+    "task_id": "video_68f10c5428708190a98980c2d2b21a78",
+    "state": "SUCCESS",
+    "video_url": "/v1/videos/video_68f10c5428708190a98980c2d2b21a78/content",
+    "usage": {}
+  }
+}

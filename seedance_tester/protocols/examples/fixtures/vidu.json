@@ -1,0 +1,48 @@
+{
+  "profile": "vidu",
+  "base_url": "https://api.vidu.cn",
+  "inputs": {
+    "model": "viduq2",
+    "prompt": "A cinematic sunrise over the ocean, slow camera push-in",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/ent/v2/text2video",
+  "submit_body": {
+    "model": "viduq2",
+    "prompt": "A cinematic sunrise over the ocean, slow camera push-in",
+    "duration": 5
+  },
+  "submit_response": {
+    "state": "success",
+    "data": {
+      "task_id": "task-9f8e7d6c",
+      "state": "queued"
+    }
+  },
+  "poll_method": "GET",
+  "poll_path": "/ent/v2/tasks/task-9f8e7d6c/creations",
+  "poll_response": {
+    "state": "success",
+    "data": {
+      "task_id": "task-9f8e7d6c",
+      "state": "success",
+      "status": "success",
+      "creations": [
+        {
+          "id": "c-001",
+          "url": "https://cdn.vidu.cn/output/task-9f8e7d6c.mp4",
+          "cover_url": "https://cdn.vidu.cn/cover/task-9f8e7d6c.jpg"
+        }
+      ]
+    }
+  },
+  "expected": {
+    "task_id": "task-9f8e7d6c",
+    "state": "SUCCESS",
+    "video_url": "https://cdn.vidu.cn/output/task-9f8e7d6c.mp4",
+    "usage": {}
+  }
+}

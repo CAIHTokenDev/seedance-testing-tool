@@ -933,6 +933,42 @@ def test_authenticity():
           and _tk_ref["images"] == ["https://example.com/a.png"]
           and _tk_ref["metadata"]["video_image_mode"] == "reference")
 
+    # 2026-12-22 新增主流渠道：kling_jwt 插件、veo done 布尔态、sora 模板地址
+    from seedance_tester.protocol_plugins import apply_auth
+    _kh = apply_auth({'plugin': 'kling_jwt'},
+                     {'access_key': 'AKTEST', 'secret_key': 'SKTEST'},
+                     'POST', 'https://api.klingai.com/v1/videos/text2video', b'', {})
+    _ktok = _kh['Authorization'].removeprefix('Bearer ')
+    check('kling_jwt 三段 JWT 且头部 HS256',
+          len(_ktok.split('.')) == 3
+          and __import__('base64').urlsafe_b64decode(_ktok.split('.')[0] + '==')
+          == b'{"alg":"HS256","typ":"JWT"}')
+
+    from seedance_tester.protocol_generation import ChannelProfile
+    _veo = ChannelProfile.resolve('google-veo')
+    _veo_fx = _veo.parse({
+        'name': 'models/veo-3.1-generate-preview/operations/x1',
+        'done': False,
+    }, 200)
+    check('veo done=false → WAITING', _veo_fx.state == 'WAITING')
+    _veo_fx2 = _veo.parse({
+        'name': 'models/veo-3.1-generate-preview/operations/x1',
+        'done': True,
+        'response': {'generateVideoResponse': {'generatedSamples': [
+            {'video': {'uri': 'https://generativelanguage.googleapis.com/v1beta/files/f:download?alt=media'}}]}},
+    }, 200)
+    check('veo done=true → SUCCESS 且出片 uri',
+          _veo_fx2.state == 'SUCCESS'
+          and _veo_fx2.video_url.endswith('files/f:download?alt=media'))
+
+    _sora = ChannelProfile.resolve('openai-sora2')
+    _sora_fx = _sora.parse({
+        'id': 'video_x', 'object': 'video', 'status': 'completed',
+    }, 200)
+    check('sora 模板生成相对 content 地址',
+          _sora_fx.state == 'SUCCESS'
+          and _sora_fx.video_url == '/v1/videos/video_x/content')
+
     # 凭据编码：HTTP 头只支持 latin-1。中文/全角 Key 必须在发包前转成可读错误，
     # 而不是让 requests 抛裸 UnicodeEncodeError（'latin-1' codec can't encode ...）
     try:

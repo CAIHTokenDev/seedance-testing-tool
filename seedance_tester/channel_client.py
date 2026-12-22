@@ -4,8 +4,17 @@ from __future__ import annotations
 import requests
 import json
 
+from urllib.parse import urljoin
+
 from .client import ApiError, BaseClient, SubmitResult
 from .protocol_generation import ChannelProfile, error_message, task_node
+
+
+def _join_relative(base: str, url: str | None) -> str | None:
+    """模板生成的相对视频地址（/开头）按 Base URL 补全；绝对地址原样返回。"""
+    if url and url.startswith("/") and base:
+        return urljoin(base.rstrip("/") + "/", url.lstrip("/"))
+    return url
 
 
 class ProfileClient(BaseClient):
@@ -76,6 +85,7 @@ class ProfileClient(BaseClient):
         except ValueError as exc:
             raise ApiError("查询返回非 JSON", response.status_code, stage="poll") from exc
         result = self.profile.parse(raw, response.status_code)
+        video_url = _join_relative(self.t.base_url, result.video_url)
         return {**task_node(raw), "status": {"SUCCESS": "succeeded", "FAILED": "failed"}.get(result.state, "running"),
-                "video_url": result.video_url, "usage": result.usage,
+                "video_url": video_url, "usage": result.usage,
                 "error": result.error, "raw": raw, "id": task_id}

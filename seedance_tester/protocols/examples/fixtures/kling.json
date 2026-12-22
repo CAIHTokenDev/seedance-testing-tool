@@ -1,0 +1,52 @@
+{
+  "profile": "kling",
+  "base_url": "https://api.klingai.com",
+  "inputs": {
+    "model": "kling-v2-1-master",
+    "prompt": "一只小猫在月光下的屋顶上奔跑，电影级画质",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/v1/videos/text2video",
+  "submit_body": {
+    "model_name": "kling-v2-1-master",
+    "prompt": "一只小猫在月光下的屋顶上奔跑，电影级画质",
+    "duration": "5",
+    "aspect_ratio": "16:9"
+  },
+  "submit_response": {
+    "code": 0,
+    "message": "SUCCEED",
+    "data": {
+      "task_id": "klv21m123456789",
+      "task_status": "submitted"
+    }
+  },
+  "poll_method": "GET",
+  "poll_path": "/v1/videos/text2video/klv21m123456789",
+  "poll_response": {
+    "code": 0,
+    "message": "SUCCEED",
+    "data": {
+      "task_id": "klv21m123456789",
+      "task_status": "succeed",
+      "task_result": {
+        "videos": [
+          {
+            "id": "vid-001",
+            "url": "https://cdn.klingai.com/video/klv21m123456789.mp4",
+            "duration": "5"
+          }
+        ]
+      }
+    }
+  },
+  "expected": {
+    "task_id": "klv21m123456789",
+    "state": "SUCCESS",
+    "video_url": "https://cdn.klingai.com/video/klv21m123456789.mp4",
+    "usage": {}
+  }
+}

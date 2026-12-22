@@ -1,0 +1,50 @@
+{
+  "profile": "google-veo",
+  "base_url": "https://generativelanguage.googleapis.com",
+  "inputs": {
+    "model": "veo-3.1-generate-preview",
+    "prompt": "A cinematic sunrise over the ocean, slow camera push-in",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/v1beta/models/veo-3.1-generate-preview:predictLongRunning",
+  "submit_body": {
+    "instances": [
+      {
+        "prompt": "A cinematic sunrise over the ocean, slow camera push-in"
+      }
+    ],
+    "parameters": {
+      "aspectRatio": "16:9",
+      "resolution": "720p"
+    }
+  },
+  "submit_response": {
+    "name": "models/veo-3.1-generate-preview/operations/p9a8b7c6"
+  },
+  "poll_method": "GET",
+  "poll_path": "/v1beta/models/veo-3.1-generate-preview/operations/p9a8b7c6",
+  "poll_response": {
+    "name": "models/veo-3.1-generate-preview/operations/p9a8b7c6",
+    "done": true,
+    "response": {
+      "generateVideoResponse": {
+        "generatedSamples": [
+          {
+            "video": {
+              "uri": "https://generativelanguage.googleapis.com/v1beta/files/abc123:download?alt=media"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expected": {
+    "task_id": "models/veo-3.1-generate-preview/operations/p9a8b7c6",
+    "state": "SUCCESS",
+    "video_url": "https://generativelanguage.googleapis.com/v1beta/files/abc123:download?alt=media",
+    "usage": {}
+  }
+}

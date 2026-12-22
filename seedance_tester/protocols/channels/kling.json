@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "id": "kling",
+  "label": "可灵 Kling（快手开放 API）",
+  "description": "快手可灵官方开放 API：JWT 鉴权（access_key/secret_key 经 HS256 签名，kling_jwt 插件生成 30 分钟 token）；创建 POST /v1/videos/text2video（model_name/prompt/duration/aspect_ratio，model 如 kling-v2-1-master、kling-v2-master、kling-v1-6）；响应 data.task_id；查询 GET /v1/videos/text2video/{id}，task_status=submitted/processing/succeed/failed，出片 data.task_result.videos[0].url。分辨率经 mode/aspect_ratio 控制，平台分辨率要求不透传（默认 720p）。",
+  "base_path_policy": "exact",
+  "asset_family": "direct",
+  "base_url": "https://api.klingai.com",
+  "video_model": "kling-v2-1-master",
+  "video_resolution": "720p",
+  "definition": {
+    "version": 1,
+    "auth": {
+      "plugin": "kling_jwt"
+    },
+    "video": {
+      "supports_image": false,
+      "submit": {
+        "method": "POST",
+        "path": "/v1/videos/text2video",
+        "body": {
+          "model_name": {
+            "$from": "model"
+          },
+          "prompt": {
+            "$from": "prompt"
+          },
+          "duration": {
+            "$from": "duration_s",
+            "map": {
+              "4": "5",
+              "5": "5",
+              "6": "5",
+              "8": "10",
+              "10": "10",
+              "12": "10"
+            },
+            "type": "string",
+            "default": "5"
+          },
+          "aspect_ratio": {
+            "$from": "aspect_ratio"
+          }
+        },
+        "response": {
+          "task_id": "/data/task_id",
+          "error": "/message",
+          "business_code": {
+            "path": "/code",
+            "accepted": [
+              0
+            ]
+          }
+        }
+      },
+      "poll": {
+        "method": "GET",
+        "path": "/v1/videos/text2video/{task_id}",
+        "response": {
+          "task_id": "/data/task_id",
+          "status": "/data/task_status",
+          "state_map": {
+            "submitted": "WAITING",
+            "processing": "WAITING",
+            "succeed": "SUCCESS",
+            "failed": "FAILED"
+          },
+          "video_url": "/data/task_result/videos/0/url",
+          "error": "/data/task_status_message",
+          "business_code": {
+            "path": "/code",
+            "accepted": [
+              0
+            ]
+          }
+        }
+      }
+    }
+  }
+}

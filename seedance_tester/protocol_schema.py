@@ -14,7 +14,7 @@ def text(title="", **extra):
 
 POINTER = text(pattern=r"^(?:/(?:[^~]|~[01])*)*$")
 RESPONSE = obj({
-    **{key: POINTER for key in ("task_id", "status", "video_url", "usage", "error", "asset_id", "name")},
+    **{key: POINTER for key in ("task_id", "status", "video_url", "usage", "error", "asset_id", "name", "done")},
     "http_success": {"type": "array", "items": {"type": "integer", "minimum": 200, "maximum": 299}, "minItems": 1},
     "state_map": {"type": "object", "additionalProperties": {"enum": ["WAITING", "SUCCESS", "FAILED"]}, "minProperties": 1},
     "business_code": obj({"path": POINTER, "accepted": {"type": "array", "minItems": 1}}, ("path", "accepted")),
@@ -26,6 +26,12 @@ OPERATION = obj({
     "encoding": {"enum": ["json", "multipart"]},
     "body": {"type": "object"}, "query": {"type": "object"}, "headers": {"type": "object"},
     "file_field": text(pattern=r"^[A-Za-z0-9_-]{1,64}$"), "response": RESPONSE,
+    # video_url_template：成功响应不携带视频地址的协议（如 Sora 2 的 content
+    # 端点）用模板生成，{task_id} 取任务号；相对路径由客户端按 Base URL 补全。
+    "video_url_template": text(pattern=r"^/(?!/)[A-Za-z0-9/_.{}:-]*$", maxLength=256),
+    # path_quote：路径变量默认百分号编码；资源名含路径分隔符的协议（如 Gemini
+    # operations）选 literal 原样拼接。
+    "path_quote": {"enum": ["encode", "literal"]},
 }, ("method", "path", "response"))
 DEFINITION_SCHEMA = obj({
     "version": {"enum": [1]},
@@ -136,8 +142,9 @@ def definition_errors(definition):
     poll = definition["video"]["poll"]["response"]
     if definition["video"].get("requires_reference") and not definition["video"].get("supports_image"):
         errors.append("video.requires_reference：须同时声明 supports_image")
-    if not {"status", "state_map", "video_url"} <= set(poll):
-        errors.append("video.poll.response：须配置 status、state_map、video_url")
+    has_url = ("video_url" in poll or "video_url_template" in definition["video"]["poll"])
+    if not (({"status", "state_map"} <= set(poll) and has_url) or ("done" in poll and has_url)):
+        errors.append("video.poll.response：须配置 status、state_map、video_url（或 LRO done + video_url / 模板）")
     assets = definition.get("assets")
     if assets:
         if not definition["video"].get("supports_image"):

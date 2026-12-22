@@ -21,6 +21,8 @@
 """
 from __future__ import annotations
 
+import dataclasses
+
 import random
 import time
 import uuid
@@ -477,6 +479,9 @@ class MappedVideoClient(VideoClient):
             message = "提交返回非 JSON，结果未知，未自动重发" if task_id is None else "查询返回非 JSON"
             raise AssetApiError(message, status_code=response.status_code) from exc
         result = self.profile.parse(raw, response.status_code, submit=task_id is None)
+        if result.video_url and result.video_url.startswith("/") and self.base_url:
+            from urllib.parse import urljoin
+            result = dataclasses.replace(result, video_url=urljoin(self.base_url.rstrip("/") + "/", result.video_url.lstrip("/")))
         if result.state == "FAILED":
             raise AssetApiError(result.error, status_code=response.status_code, response_body=raw)
         return raw, result, self.extract_request_id(response, raw)

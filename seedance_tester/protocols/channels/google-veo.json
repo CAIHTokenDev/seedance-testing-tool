@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "google-veo",
+  "label": "Google Veo（Gemini API predictLongRunning）",
+  "description": "Gemini API 的 Veo 视频接口：创建 POST /v1beta/models/{model}:predictLongRunning（x-goog-api-key 头，instances[].prompt + parameters.aspectRatio/resolution）；响应 {name: models/<model>/operations/<id>}；轮询 GET /v1beta/{name}（path_quote=literal，资源名含路径分隔符不编码），done=true 完成、error 为失败信封，出片 response.generateVideoResponse.generatedSamples[0].video.uri（同源需带 key 下载）。模型 veo-3.1-generate-preview 等；固定 4~8 秒，分辨率 720p/1080p。",
+  "base_path_policy": "exact",
+  "asset_family": "direct",
+  "base_url": "https://generativelanguage.googleapis.com",
+  "video_model": "veo-3.1-generate-preview",
+  "video_resolution": "720p",
+  "definition": {
+    "version": 1,
+    "auth": {
+      "plugin": "header",
+      "header": "x-goog-api-key"
+    },
+    "video": {
+      "supports_image": false,
+      "submit": {
+        "method": "POST",
+        "path": "/v1beta/models/{model}:predictLongRunning",
+        "body": {
+          "instances": [
+            {
+              "prompt": {
+                "$from": "prompt"
+              }
+            }
+          ],
+          "parameters": {
+            "aspectRatio": {
+              "$from": "aspect_ratio"
+            },
+            "resolution": {
+              "$from": "resolution",
+              "map": {
+                "480p": "720p",
+                "720p": "720p",
+                "1080p": "1080p"
+              },
+              "default": "720p"
+            }
+          }
+        },
+        "response": {
+          "task_id": "/name",
+          "error": "/error/message"
+        }
+      },
+      "poll": {
+        "method": "GET",
+        "path": "/v1beta/{task_id}",
+        "path_quote": "literal",
+        "response": {
+          "task_id": "/name",
+          "done": "/done",
+          "video_url": "/response/generateVideoResponse/generatedSamples/0/video/uri",
+          "error": "/error/message"
+        }
+      }
+    }
+  }
+}
