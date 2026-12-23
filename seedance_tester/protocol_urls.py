@@ -68,6 +68,14 @@ def legacy_base(base: str, family: str) -> str:
     return normalize_base(base, strip_suffixes=suffixes.get(family, ()))
 
 
+def validate_sora_compat_base(base: str) -> None:
+    """旧版 Sora 2 只接受显式兼容网关，不请求已退役的官方服务。"""
+    if not base or not base.strip():
+        raise ValueError("Sora 2 旧版兼容协议必须显式提供兼容网关 Base URL")
+    if http_url(base.strip()).hostname.lower().rstrip(".") == "api.openai.com":
+        raise ValueError("OpenAI 官方 Sora API 已于 2026-09-24 停止服务，请填写兼容网关 Base URL")
+
+
 def profile_base(base: str, spec: dict) -> str:
     policy = spec.get("base_path_policy", "exact")
     if policy == "exact":
