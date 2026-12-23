@@ -7,7 +7,7 @@ from urllib.parse import quote
 import uuid
 
 from .channel_profiles import effective_protocol, validate_profile
-from .protocol_urls import join_endpoint, profile_base
+from .protocol_urls import join_endpoint, profile_base, validate_sora_compat_base
 
 
 @dataclass(frozen=True)
@@ -130,8 +130,13 @@ class ChannelProfile:
             raise ValueError("；".join(errors))
         return cls(name, effective_protocol(name, overrides))
 
+    def _base(self, base: str) -> str:
+        if self.name == "openai-sora2":
+            validate_sora_compat_base(base)
+        return profile_base(base or self.spec.get("base_url", ""), self.spec)
+
     def endpoint(self, base: str, key: str, task_id: str = "") -> str:
-        root = profile_base(base or self.spec.get("base_url", ""), self.spec)
+        root = self._base(base)
         path = self.spec[key].format(task_id=quote(task_id, safe=""))
         operation = self.spec.get("definition", {}).get("video", {}).get("submit" if key == "video_submit_endpoint" else "poll", {})
         return join_endpoint(root, path, mode=operation.get("path_mode", "append"))
@@ -178,7 +183,7 @@ class ChannelProfile:
             definition = self.spec["definition"]
             context = getattr(payload, "context", {}) if submit else {"task_id": task_id}
             wire = build_request(definition["video"]["submit" if submit else "poll"],
-                profile_base(base or self.spec.get("base_url", ""), self.spec), context,
+                self._base(base), context,
                 definition["auth"], {"api_key": api_key, "access_key": access_key, "secret_key": secret_key}, headers,
                 body_override=payload if submit and "body" in definition["video"]["submit"] else MISSING)
             if submit and self.spec.get("requires_idempotency_key"):

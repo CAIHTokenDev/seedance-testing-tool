@@ -34,7 +34,7 @@ from .protocols import (DEFAULT_REFERENCE_IMAGE, PROFILE_FIELDS, PROTOCOL_NAMES,
 from .video_client import upstream_task_id
 from .settings import Settings
 from ..protocol_assets import AssetCapabilities, ResourceLedger
-from ..protocol_urls import profile_base
+from ..protocol_urls import profile_base, validate_sora_compat_base
 from ..protocol_plugins import HeaderValueError
 from .video_client import VideoClient, make_video_client
 
@@ -223,6 +223,14 @@ def run_smoke(args: argparse.Namespace) -> int:
     errors = []
     spec = settings.effective_spec
     family = spec.get("asset_family")
+    if settings.protocol == "openai-sora2":
+        try:
+            # 与其他要求地址的渠道一致，必须由本次调用提供，不能沿用模板占位。
+            explicit = (getattr(args, "base_url", None) or "").strip() or (os.getenv("BASE_URL") or "").strip()
+            validate_sora_compat_base(explicit)
+        except ValueError as exc:
+            print(f"❌ 配置检查失败：{exc}", file=sys.stderr)
+            return EXIT_CONFIG
     if not valid_base_url(settings.base_url):
         errors.append("Base URL 须为无凭据/查询/片段的 http(s) 地址")
     if family == "direct" and getattr(args, "skip_video", False):
@@ -252,7 +260,7 @@ def run_smoke(args: argparse.Namespace) -> int:
     # 里的部署配置，而租户网关地址不可能写进检出代码的 yaml；套件/模板 cfg 里
     # 常见的占位值（如 http://127.0.0.1:0）若被当"已提供"，检查就形同虚设，
     # 请求会打到占位地址上报出一个 404，而不是"缺 Base URL"。
-    if settings.effective_spec.get("requires_base_url"):
+    if settings.effective_spec.get("requires_base_url") and settings.protocol != "openai-sora2":
         explicit = (getattr(args, "base_url", None) or "").strip() \
             or (os.getenv("BASE_URL") or "").strip()
         if not explicit:

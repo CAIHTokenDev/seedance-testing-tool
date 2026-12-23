@@ -54,6 +54,26 @@ class SharedProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             join_endpoint(base, "//unexpected.test/tasks")
 
+    def test_sora_legacy_rejects_direct_or_missing_base_and_preserves_fixture(self):
+        profile = ChannelProfile.resolve("openai-sora2")
+        payload = profile.payload("sora-2", "offline", PARAMS)
+        for url in ("", "https://api.openai.com", "https://API.OPENAI.COM.:443/"):
+            with self.subTest(url=url):
+                for call in (
+                    lambda: profile.endpoint(url, "video_submit_endpoint"),
+                    lambda: profile.request(url, api_key="sk-test", payload=payload),
+                    lambda: profile.request(url, api_key="sk-test", task_id="video_x"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "兼容网关"):
+                        call()
+        base = "https://compat.example.test/tenant"
+        wire = profile.request(base, api_key="sk-test", payload=payload)
+        self.assertEqual(wire["url"], base + "/v1/videos")
+        poll = profile.request(base, api_key="sk-test", task_id="video_x")
+        self.assertEqual(poll["url"], base + "/v1/videos/video_x")
+        result = profile.parse({"id": "video_x", "status": "completed"})
+        self.assertEqual((result.state, result.video_url), ("SUCCESS", "/v1/videos/video_x/content"))
+
     def test_media_drops_all_credential_headers_across_origins(self):
         headers = {"Authorization":"secret", "X-Api-Key":"secret", "api-key":"secret",
                    "Cookie":"secret", "X-Date":"signed", "X-Security-Token":"secret",

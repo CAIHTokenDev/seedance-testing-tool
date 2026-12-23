@@ -1,11 +1,12 @@
 {
   "schema_version": 1,
   "id": "openai-sora2",
-  "label": "OpenAI Sora 2（/v1/videos）",
-  "description": "OpenAI Sora 2 官方视频接口：创建 POST /v1/videos（Bearer，model/prompt/seconds/size）；查询 GET /v1/videos/{id}，status=queued/in_progress/completed/failed；成功响应不含视频地址，成片经 video_url_template 指向 GET /v1/videos/{id}/content（同源携带鉴权下载）。模型 sora-2 / sora-2-pro；seconds 仅 4/8/12（其余时长就近取短档）；size 1280x720 等；input_reference 为 multipart 二进制上传，本渠道未覆盖图生视频。",
+  "label": "Sora 2 旧版兼容（需显式网关）",
+  "description": "Sora 2 旧版兼容报文（OpenAI 官方 Sora API 已于 2026-09-24 停止服务；仅用于离线回放或显式配置且确认兼容的网关，未保证任何网关可用）：创建 POST /v1/videos（Bearer，model/prompt/seconds/size）；查询 GET /v1/videos/{id}，status=queued/in_progress/completed/failed；成功响应不含视频地址，成片经 video_url_template 指向 GET /v1/videos/{id}/content（同源携带鉴权下载）。模型 sora-2 / sora-2-pro；seconds 仅 4/8/12（其余时长就近取短档）；size 1280x720 等；input_reference 为 multipart 二进制上传，本渠道未覆盖图生视频。",
   "base_path_policy": "exact",
   "asset_family": "direct",
-  "base_url": "https://api.openai.com",
+  "base_url": "",
+  "requires_base_url": true,
   "video_model": "sora-2",
   "video_resolution": "720p",
   "definition": {

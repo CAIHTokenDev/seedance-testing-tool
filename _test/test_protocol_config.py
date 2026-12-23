@@ -36,6 +36,25 @@ class ProtocolConfigTests(unittest.TestCase):
         self.assertEqual(by_id["lumi"]["auth_mode"], "aksk")
         self.assertTrue(by_id["magi-doubao"]["requires_base_url"])
 
+    def test_sora_legacy_requires_explicit_gateway(self):
+        by_id = {p["id"]: p for p in protocol_catalog()["items"]}
+        sora = by_id["openai-sora2"]
+        self.assertTrue(sora["requires_base_url"])
+        self.assertEqual(sora["base_url"], "")
+        self.assertIn("旧版兼容", sora["label"])
+        args = ["--no-config", "--protocol", "openai-sora2", "--api-key", "sk-test", "--dry-run"]
+        with patch("requests.sessions.Session.request", side_effect=AssertionError("network called")):
+            for extra in ([], ["--base-url", "https://api.openai.com"], ["--base-url", "https://API.OPENAI.COM.:443/"]):
+                with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(main(args + extra), 2)
+                    self.assertIn("兼容网关", err.getvalue())
+            for extra, env in ((["--base-url", "https://compat.example.test/tenant"], {}),
+                               ([], {"BASE_URL": "https://compat.example.test/tenant"})):
+                with self.subTest(extra=extra), patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(main(args + extra), 0)
+                    plan = json.loads(output.getvalue())
+                    self.assertEqual(plan["base_url"], "https://compat.example.test/tenant")
+
     def test_profile_accepts_native_video_and_separate_origin(self):
         self.assertEqual(validate_profile({"video_style": "sandai_native",
             "asset_base_url": "https://assets.example.test"}), [])
