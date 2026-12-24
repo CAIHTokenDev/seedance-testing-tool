@@ -43,8 +43,14 @@ def validate_profile(profile):
                 errors.append(f"{key}：须为无凭据/查询/片段的 http(s) 地址")
     for key, value in profile.items():
         if key.endswith("endpoint") and ("{" in value or "}" in value):
-            allowed = {"video_status_endpoint": "{task_id}", "asset_query_endpoint": "{asset_id}"}.get(key, "")
-            remainder = value.replace(allowed, "") if allowed else value
+            # 提交路径允许 {model}：Gemini/Veo 把模型名嵌在路径里
+            # （/v1beta/models/{model}:predictLongRunning）。
+            allowed = {"video_submit_endpoint": ("{model}",),
+                       "video_status_endpoint": ("{task_id}",),
+                       "asset_query_endpoint": ("{asset_id}",)}.get(key, ())
+            remainder = value
+            for token in allowed:
+                remainder = remainder.replace(token, "")
             if "{" in remainder or "}" in remainder:
                 errors.append(f"{key}：不支持的占位符")
     if "definition" in profile:

@@ -182,6 +182,11 @@ def extract_response(operation, raw, status_code):
         business_ok = True  # 业务码是权威成功信号：body 自带的 message 字段不算错误
     fields = ("task_id", "status", "video_url", "usage", "error", "asset_id", "name", "done")
     result = {key: pointer(raw, mapping[key], None) for key in fields if key in mapping}
+    if business_ok:
+        # 业务码已确认成功时，body 自带的 message 字段不算错误。必须在校验状态
+        # 之前清掉——放到函数末尾会把后面「未声明的任务状态」等真实错误一并吞掉，
+        # 未知状态静默变 WAITING（2026-12-23 回归）。
+        result.pop("error", None)
     # done 布尔态（Gemini/Veo 一类 LRO 协议没有 status 字符串，只有 done+error）：
     # done=true 视为成功（错误信封由 mapped_task 按 error 降级），否则仍在运行。
     if "done" in mapping:
@@ -201,8 +206,6 @@ def extract_response(operation, raw, status_code):
                 result["state"] = state
         else:
             result["error"] = "响应状态须为字符串或整数"
-    if business_ok:
-        result.pop("error", None)
     return result
 
 

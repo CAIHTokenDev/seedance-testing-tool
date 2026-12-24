@@ -1,0 +1,54 @@
+{
+  "profile": "topview-ark-cn",
+  "inputs": {
+    "model": "doubao-seedance-2-5-260628",
+    "prompt": "A cinematic sunrise over the ocean, slow camera push-in",
+    "duration_s": 5,
+    "resolution": "720p",
+    "aspect_ratio": "16:9"
+  },
+  "submit_method": "POST",
+  "submit_path": "/cn/api/v3/contents/generations/tasks",
+  "submit_body": {
+    "model": "doubao-seedance-2-5-260628",
+    "content": [
+      {
+        "type": "text",
+        "text": "A cinematic sunrise over the ocean, slow camera push-in"
+      }
+    ],
+    "duration": 5,
+    "resolution": "720p",
+    "ratio": "16:9"
+  },
+  "submit_response": {
+    "id": "task_914dc8a3a1cc45f4b7e678082d6647e6",
+    "upstream_task_id": "cgt-20261224000000-probe"
+  },
+  "poll_method": "GET",
+  "poll_path": "/cn/api/v3/contents/generations/tasks/task_914dc8a3a1cc45f4b7e678082d6647e6",
+  "poll_response": {
+    "id": "task_914dc8a3a1cc45f4b7e678082d6647e6",
+    "model": "doubao-seedance-2-5-260628",
+    "status": "succeeded",
+    "content": {
+      "video_url": "https://cdn.topview.ai/output/task_914dc8a3a1cc45f4b7e678082d6647e6.mp4"
+    },
+    "usage": {
+      "completion_tokens": 108000,
+      "total_tokens": 108000
+    },
+    "upstream_task_id": "cgt-20261224000000-probe",
+    "created_at": 1792723380,
+    "updated_at": 1792723510
+  },
+  "expected": {
+    "task_id": "task_914dc8a3a1cc45f4b7e678082d6647e6",
+    "state": "SUCCESS",
+    "video_url": "https://cdn.topview.ai/output/task_914dc8a3a1cc45f4b7e678082d6647e6.mp4",
+    "usage": {
+      "completion_tokens": 108000,
+      "total_tokens": 108000
+    }
+  }
+}

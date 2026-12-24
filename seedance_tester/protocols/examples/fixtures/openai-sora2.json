@@ -1,6 +1,6 @@
 {
   "profile": "openai-sora2",
-  "base_url": "https://api.openai.com",
+  "base_url": "https://gateway.example.com",
   "inputs": {
     "model": "sora-2",
     "prompt": "A cat playing piano in a jazz bar",

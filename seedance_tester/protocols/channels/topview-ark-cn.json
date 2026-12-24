@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "topview-ark-cn",
+  "label": "Topview 中国区（素材库 + Seedance）",
+  "description": "Topview 代理火山方舟中国区：视频报文与 ark 同构，但路径必须带 /cn 前缀（提交 POST /cn/api/v3/contents/generations/tasks，查单 GET .../{id}）；创建返回 {id:task_*, upstream_task_id:cgt-*}，只有 task_* 可查单（cgt-* 仅诊断）；状态 queued/running/succeeded/failed/cancelled/expired；成片在 content.video_url（24 小时有效，任务保留 7 天）。素材面 Action 家族挂在 POST /cn?Action=...&Version=2024-01-01（信封 ResponseMetadata/Result，Service=ark、Region=cn-beijing）。鉴权仅 Bearer sk-*，响应头 X-Topview-Request-Id 为平台内部任务号。Base URL 保持 https://api.topview.ai（不要自带 /cn，路径已内置）。4k 必须写 4k（2160p 会被拒），本档案把 2160p 映射为 4k。国际区（BytePlus、dreamina-seedance-*）账号/任务/素材全隔离，不在此档案。",
+  "extends": "ark-video",
+  "base_path_policy": "exact",
+  "asset_family": "ark_action",
+  "asset_action_endpoint": "/cn",
+  "asset_list_style": "filter_wrapped",
+  "base_url": "https://api.topview.ai",
+  "video_model": "doubao-seedance-2-5-260628",
+  "video_resolution": "720p",
+  "definition": {
+    "video": {
+      "submit": {
+        "path": "/cn/api/v3/contents/generations/tasks",
+        "body": {
+          "resolution": {
+            "$from": "resolution",
+            "omit_if_empty": true,
+            "map": {
+              "480p": "480p",
+              "720p": "720p",
+              "1080p": "1080p",
+              "2160p": "4k"
+            }
+          }
+        }
+      },
+      "poll": {
+        "path": "/cn/api/v3/contents/generations/tasks/{task_id}"
+      }
+    }
+  }
+}

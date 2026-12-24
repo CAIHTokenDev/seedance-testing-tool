@@ -58,7 +58,9 @@ PROFILE_SCHEMA = obj({
     "video_style": {"title": "视频报文", "enum": VIDEO_STYLES},
     "video_client_style": {"enum": ["lumi"]},
     "base_path_policy": {"title": "地址前缀", "enum": ["exact", "strip_known_version"]},
-    **{key: text(title, pattern=r"^/[A-Za-z0-9/_.{}-]*$", maxLength=256) for key, title in (
+    # 端点路径允许冒号：Gemini/Veo 一类把方法挂在路径上
+    # （{model}:predictLongRunning），与 OPERATION.path 同口径。
+    **{key: text(title, pattern=r"^/[A-Za-z0-9/_.{}:-]*$", maxLength=256) for key, title in (
         ("asset_action_endpoint", "素材 Action 路径"), ("handle_endpoint", "句柄路径"),
         ("asset_upload_endpoint", "文件上传路径"), ("asset_query_endpoint", "素材查询路径"),
         ("video_submit_endpoint", "视频提交路径"), ("video_status_endpoint", "视频查单路径"))},
