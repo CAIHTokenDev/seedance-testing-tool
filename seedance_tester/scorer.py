@@ -81,9 +81,13 @@ def score_capability(meta: Dict[str, Any], case: Dict[str, Any]) -> Dict[str, An
 def score_quality(meta: Dict[str, Any], quality: Dict[str, Any],
                   bitrate_ref: Optional[float], sharp_ref: Optional[float]) -> Dict[str, Any]:
     """清晰度 + 码率 vs 满血基线。无基线时用内置满血参考值。"""
-    # 内置满血参考（1080p/10s/24fps 高质量源的经验值），可被 config/baseline 覆盖
+    # 内置满血参考，可被 config/baseline 覆盖。码率 8000 kbps 是 1080p 高质量源
+    # 经验值；清晰度 120 是 2026-12-25 按实测重校准——旧值 500 对 AI 生成视频
+    # 不可达（官方直连满血锚点实测 Laplacian 方差仅 28~141，8 帧采样 + 生成
+    # 内容天然低高频），导致清晰度半区近乎全零、官方渠道质量分也只拿 50~60
+    # （两单官方锚点 50.1/59.5，数据宝 49.4，完全失去区分度）。
     BITRATE_REF = bitrate_ref or 8000.0     # kbps
-    SHARP_REF = sharp_ref or 500.0          # Laplacian 方差
+    SHARP_REF = sharp_ref or 120.0          # Laplacian 方差
     br = meta.get("bitrate_kbps")
     sh = quality.get("sharpness")
     br_ratio = _ratio(br, BITRATE_REF)
