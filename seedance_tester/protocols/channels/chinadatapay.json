@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "chinadatapay",
+  "label": "数据宝 T-OpenRouter（Seedance 方舟）",
+  "description": "数据宝（chinadatapay.com）网关，火山方舟同构报文：视频提交 POST /api/v3/contents/generations/tasks、查单 GET .../{id}（与 ark 模板默认路径完全一致，无需覆盖）；创建返回 {id:task_*（兼容 cgt- 前缀）, task_id?, upstream_id?}，按原值查单；状态 queued/running/succeeded/failed/expired/cancelled（网关可能把超时/取消归并为 failed，以 error 为准）；成片在 content.video_url（24 小时有效、任务保留 7 天），return_last_frame 时另有 content.last_frame_url。素材 Action 族挂在 POST /v1/api/assets/?Version=2024-01-01&Action=...（ ark 风格 /api/v3/assets 不存在）；信封 Result 大驼峰（ResponseMetadata 可能省略，请求 ID 取响应头 X-Oneapi-Request-Id——工具已采集）；ListAssets 过滤形态未实测，默认按 ark 官方 Filter 包裹口径，如该步失败可用档案覆盖 asset_list_style=top_level。鉴权 Bearer <数据宝 API Token>；错误信封顶层 error（code 可能为空串）。模型：doubao-seedance-2-6-261215（720p/1080p/4k）、doubao-seedance-2-6-flash-261115（720p/1080p）、doubao-seedance-2-5-flash-261115（仅 480p/720p）等；4k 必须字面 4k，本档案把 2160p 映射为 4k。网关 HTTPS 端口 8000；账号可用专属域名时按账号地址改 Base URL。",
+  "extends": "ark-video",
+  "base_path_policy": "exact",
+  "asset_family": "ark_action",
+  "asset_action_endpoint": "/v1/api/assets/",
+  "asset_list_style": "filter_wrapped",
+  "base_url": "https://tp-api.chinadatapay.com:8000",
+  "video_model": "doubao-seedance-2-6-261215",
+  "video_resolution": "720p",
+  "definition": {
+    "video": {
+      "submit": {
+        "body": {
+          "resolution": {
+            "$from": "resolution",
+            "omit_if_empty": true,
+            "map": {
+              "480p": "480p",
+              "720p": "720p",
+              "1080p": "1080p",
+              "2160p": "4k"
+            }
+          }
+        }
+      }
+    }
+  }
+}
